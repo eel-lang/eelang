@@ -69,16 +69,12 @@ def test_unsupported_type_is_loud():
 def test_forms_from_etf_equal_text_forms(tmp_path):
     """The oracle: `binary_to_term(ETF)` =:= `file:consult(the textual forms)`."""
     source = (
-        "class T(AtomPrefixed):\n"
-        "    a: int\n"
-        "    b: int\n"
-        "\n"
         "def f(xs, d):\n"
         "    if xs:\n"
         "        r = [x * 2 for x in xs if x > 1]\n"
         "    else:\n"
         "        r = []\n"
-        '    (r, "привет", 2.5, 1000000000000000000000000000000, d, T(1, 2))\n'
+        '    (r, "привет", 2.5, 1000000000000000000000000000000, d, (Ok, 1, 2))\n'
     )
     forms = compile_source(source, "src/m.eel", "m")
     text = tmp_path / "m.abstr"

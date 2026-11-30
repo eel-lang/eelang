@@ -37,12 +37,14 @@ def test_def_compiles_to_named_fun():
 
 
 def test_class_registers_and_erases():
+    import pytest
+    from eel.errors import EelError
     s = Session()
-    forms, _ = compile_cell("class T(AtomPrefixed):\n    x: int\n", s)
-    assert forms == []
-    assert "T" in s.classes
-    forms, _ = compile_cell("T(1)\n", s)
-    assert forms[0][0] == "tuple"  # the constructor is inlined
+    with pytest.raises(EelError, match="classes are not supported"):
+        compile_cell("class T(AtomPrefixed):\n    x: int\n", s)
+    # the session survives and keeps working
+    forms, _ = compile_cell("(Ok, 1)\n", s)
+    assert forms[0][0] == "tuple"
 
 
 def test_repl_persistence():
@@ -122,16 +124,19 @@ def test_shell_mode_pow_and_comprehension():
         forms, _ = compile_cell("[x * 2 for x in [1, 2, 3]]\n", s)
         assert repl.eval_forms(forms) == ("ok", "[2,4,6]")
         forms, _ = compile_cell("{k: 1 for k in {'a': 9}}\n", s)
-        assert repl.eval_forms(forms) == ("ok", "#{a => 1}")
+        assert repl.eval_forms(forms) == ('ok', '#{<<"a">> => 1}')
     finally:
         repl.close()
 
 
 def test_class_redefinition_across_cells_is_allowed():
+    import pytest
+    from eel.errors import EelError
     s = Session()
-    src = "class T(AtomPrefixed):\n    x: int\n"
-    assert compile_cell(src, s)[0] == []
-    assert compile_cell(src, s)[0] == []  # re-running the cell is not an error
+    with pytest.raises(EelError, match="classes are not supported"):
+        compile_cell("class T(AtomPrefixed):\n    x: int\n", s)
+    with pytest.raises(EelError, match="classes are not supported"):
+        compile_cell("class T(AtomPrefixed):\n    x: int\n", s)
 
 
 def test_class_duplicate_within_cell_errors():
@@ -146,9 +151,9 @@ def test_class_duplicate_within_cell_errors():
 
 def test_session_builtin_ok_error():
     s = Session()
-    forms, _ = compile_cell("Ok(1)\n", s)
+    forms, _ = compile_cell("(Ok, 1)\n", s)
     assert forms[0][0] == "tuple" and forms[0][2][0] == ("atom", 1, "ok")
-    forms, _ = compile_cell("Error('boom')\n", s)
+    forms, _ = compile_cell("(Error, 'boom')\n", s)
     assert forms[0][2][0] == ("atom", 1, "error")
 
 
@@ -174,7 +179,7 @@ def test_repl_pattern_assign():
     s = Session()
     repl = ErlangRepl()
     try:
-        forms, _ = compile_cell("def fun(x):\n    'ok', x\n\nOk(val) = fun(3)\n", s)
+        forms, _ = compile_cell("def fun(x):\n    (Ok, x)\n\n(Ok, val) = fun(3)\n", s)
         assert repl.eval_forms(forms) == ("ok", "{ok,3}")
         forms, _ = compile_cell("val\n", s)
         assert repl.eval_forms(forms) == ("ok", "3")
@@ -191,7 +196,7 @@ def test_hook_accepts_pattern_assign():
     nb.load_ipython_extension(shell)
     try:
         with capture_output() as c1:
-            shell.run_cell("def fun(x):\n    'ok', x\n\nOk(val) = fun(3)")
+            shell.run_cell("def fun(x):\n    (Ok, x)\n\n(Ok, val) = fun(3)")
         with capture_output() as c2:
             shell.run_cell("val")
         assert c2.stdout.strip() == "3"
@@ -209,7 +214,7 @@ def test_repl_pp_comprehension():
         forms, _ = compile_cell("[x * 2 for x in [1, 2, 3]]\n", s)
         assert compact(repl.pp(forms[0])) == "[X * 2 || X <- eel_iter([1, 2, 3])]"
         forms, _ = compile_cell("{k: 1 for k in {'a': 9}}\n", s)
-        assert compact(repl.pp(forms[0])) == "#{K => 1 || K <- eel_iter(#{a => 9})}"
+        assert compact(repl.pp(forms[0])) == '#{K => 1 || K <- eel_iter(#{<<"a"/utf8>> => 9})}'
     finally:
         repl.close()
 
@@ -248,9 +253,9 @@ def test_repl_arity_overloading():
     repl = ErlangRepl()
     try:
         forms, _ = compile_cell(
-            "def fib(N, current, next):\n    match N:\n        case 0:\n            ret = current\n"
-            "        case _ if N > 0:\n            ret = fib(N - 1, next, current + next)\n    ret\n\n"
-            "def fib(N):\n    fib(N, 0, 1)\n", s)
+            "def fib(n, current, next):\n    match n:\n        case 0:\n            ret = current\n"
+            "        case _ if n > 0:\n            ret = fib(n - 1, next, current + next)\n    ret\n\n"
+            "def fib(n):\n    fib(n, 0, 1)\n", s)
         assert repl.eval_forms(forms)[0] == "ok"
         forms, _ = compile_cell("(fib(10), fib(10, 0, 1))\n", s)
         assert repl.eval_forms(forms) == ("ok", "{55,55}")
@@ -373,14 +378,17 @@ def test_repl_methods():
 
 
 def test_builtin_result_classes_can_be_redefined_in_shell():
+    import pytest
+    from eel.errors import EelError
     s = Session()
     repl = ErlangRepl()
     try:
-        forms, _ = compile_cell("Ok(1)\n", s)
+        forms, _ = compile_cell("(Ok, 1)\n", s)
         assert repl.eval_forms(forms) == ("ok", "{ok,1}")
-        forms, _ = compile_cell("class Ok(AtomPrefixed):\n    a: int\n    b: int\n", s)
-        repl.eval_forms(forms)
-        forms, _ = compile_cell("Ok(1, 2)\n", s)
+        with pytest.raises(EelError, match="classes are not supported"):
+            compile_cell("class Ok(AtomPrefixed):\n    a: int\n    b: int\n", s)
+        # Ok stays the atom: a tagged tuple of any shape
+        forms, _ = compile_cell("(Ok, 1, 2)\n", s)
         assert repl.eval_forms(forms) == ("ok", "{ok,1,2}")
     finally:
         repl.close()

@@ -43,13 +43,18 @@ def test_pow_emits_helper():
     assert names == [Atom("m"), Atom("_eel_pow"), Atom("_eel_pow_loop")]
 
 
-def test_dict_atom_and_string_keys():
+def test_dict_string_keys():
     body = _body("def m():\n    {'a': 1}\n")
-    assert body == (Atom("map"), 2, [(Atom("map_field_assoc"), 2, (Atom("atom"), 2, Atom("a")), (Atom("integer"), 2, 1))])
+    assert body == (Atom("map"), 2, [(Atom("map_field_assoc"), 2, (Atom("bin"), 2, [(Atom("bin_element"), 2, (Atom("string"), 2, "a"), Atom("default"), [Atom("utf8")])]), (Atom("integer"), 2, 1))])
 
+    # both quote styles are strings; an atom key is a capitalized name
     body = _body("def m():\n    {\"a\": 1}\n")
     key = body[2][0][2]
-    assert key[0] == Atom("bin")             # binary key
+    assert key[0] == Atom("bin")
+
+    body = _body("def m():\n    {Ok: 1}\n")
+    key = body[2][0][2]
+    assert key == (Atom("atom"), 2, Atom("ok"))
 
 
 def test_eq_form():
@@ -69,7 +74,7 @@ def test_semantics_in_erl():
         "def eq(a, b):\n    a == b\n"
         "def d1():\n    {'a': 1}\n"
         "def d2():\n    {\"a\": 1}\n"
-        "def atom():\n    'ok'\n"
+        "def atom():\n    Ok\n"
     )
     cli_build(tmp)
     ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
@@ -81,7 +86,7 @@ def test_semantics_in_erl():
         ("power(2,-1)", "0.5"),
         ("fdiv(7,2)", "3.5"),
         ("eq(1,1.0)", "true"),
-        ("d1()", "#{a => 1}"),
+        ("d1()", '#{<<"a">> => 1}'),
         ("d2()", '#{<<"a">> => 1}'),
         ("atom()", "ok"),
     ]
@@ -141,13 +146,13 @@ def test_assignment_semantics_in_erl():
         "def reassign():\n    x = 1\n    x = x + 1\n    x\n"
         "def destructure(l):\n    head, *rest = l\n    head\n"
         "def tupd(t):\n    a, b = t\n    a + b\n"
-        "def merge(m):\n    m |= {'k': 1}\n    m\n"
+        "def merge(m):\n    m |= {Ok: 1}\n    m\n"
     )
     cli_build(tmp)
     ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
     expr = (
         'io:format("~p ~p ~p ~p ~p~n", [v:reassign(), v:destructure([1,2,3]), '
-        'v:tupd({10,20}), maps:get(k, v:merge(#{a => 9})), maps:get(a, v:merge(#{a => 9}))]), '
+        'v:tupd({10,20}), maps:get(ok, v:merge(#{a => 9})), maps:get(a, v:merge(#{a => 9}))]), '
         'halt().'
     )
     out = subprocess.run(
@@ -182,7 +187,7 @@ def test_or_pattern_expands():
 
 
 def test_capture_pattern():
-    body = _clause_body("def f(v):\n    match v:\n        case n:\n            r = n\n    r\n")
+    body = _clause_body("def f(v):\n    match v:\n        case n:\n            r = n\n        case _:\n            r = 0\n    r\n")
     case = body[0][3]
     assert case[3][0][2] == [(Atom("var"), 3, Atom("N"))]
 
@@ -209,8 +214,8 @@ def test_branching_semantics_and_crash():
         "def mc(v, x, y):\n    match v:\n        case 1:\n            value = x\n        case 2:\n            value = x\n        case _:\n            value = y\n    value\n"
         "def guarded(v):\n    match v:\n        case n if n > 0:\n            value = n\n        case _:\n            value = 0\n    value\n"
         "def orp(v, x):\n    match v:\n        case 1 | 2:\n            value = x\n        case _:\n            value = 0\n    value\n"
-        "def cap(v):\n    match v:\n        case n:\n            value = n\n    value\n"
-        "def crashy(v):\n    match v:\n        case 1:\n            value = 'ok'\n    value\n"
+        "def cap(v):\n    match v:\n        case n:\n            value = n\n        case _:\n            value = 0\n    value\n"
+        "def crashy(v):\n    match v:\n        case 1:\n            value = 'ok'\n        case 2:\n            value = 'no'\n    value\n"
     )
     cli_build(tmp)
     ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
@@ -227,7 +232,7 @@ def test_branching_semantics_and_crash():
 
     crash = subprocess.run(
         [ERL, "-noshell", "-pa", str(ebin), "-eval",
-         'io:format("~p~n", [branch:crashy(2)]), halt().'],
+         'io:format("~p~n", [branch:crashy(3)]), halt().'],
         capture_output=True, text=True,
     )
     assert crash.returncode != 0
@@ -256,91 +261,22 @@ def test_cli_error_exit_code():
     assert "Traceback" not in r.stderr
 
 
-_SRC_CLASS = "class CustomType(AtomPrefixed):\n    x: int\n    y: int\n"
+_SRC_TAG = "def make():\n    (Ok, 1, 2)\ndef total(v):\n    match v:\n        case (Ok, a, b):\n            r = a + b\n        case _:\n            r = 0\n    r\n"
 
 
-def test_constructor_form():
-    body = _clause_body(_SRC_CLASS + "def make():\n    CustomType(1, 2)\n")
-    t = body[0]
-    assert t[0] == Atom("tuple")
-    assert t[2][0][0] == Atom("atom") and t[2][0][2] == Atom("custom_type")
-    assert t[2][1][2] == 1 and t[2][2][2] == 2
-
-
-def test_class_pattern_form():
-    body = _clause_body(
-        _SRC_CLASS + "def f(t):\n    match t:\n        case CustomType(x, y):\n            r = (x, y)\n    r\n"
-    )
-    case = body[0][3]
-    pat = case[3][0][2][0]
-    assert pat[0] == Atom("tuple")
-    assert pat[2][0][2] == Atom("custom_type")
-    assert pat[2][1][0] == Atom("var")
-    assert pat[2][2][0] == Atom("var")
-
-
-def test_class_base_errors():
-    import pytest
-    from eel.errors import EelError
-    for source in [
-        "class Foo(NativeRecord):\n    x: int\n",
-        "class Foo:\n    x: int\n",
-        "class Foo(StartingWithAtom):\n    x: int\n",   # the old name was removed
-        "class Foo(AtomPrefixed):\n    x = 1\n",
-    ]:
-        with pytest.raises(EelError):
-            compile_source(source, "src/m.eel", "m")
-
-
-def test_builtin_result_classes_can_be_redefined():
-    import pytest
-    from eel.errors import EelError
-
-    src = (
-        "class Ok(AtomPrefixed):\n    value: int\n    code: int\n\n"
-        "def make(x):\n    Ok(x, 7)\n\n"
-        "def total(v):\n    match v:\n        case Ok(a, b):\n            r = a + b\n    r\n"
-    )
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    (tmp / "src").mkdir()
-    (tmp / "src" / "m.eel").write_text(src)
-    cli_build(tmp)
-    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
-    out = subprocess.run(
-        [ERL, "-noshell", "-pa", str(ebin), "-eval",
-         'io:format("~p ~p~n", [m:make(1), m:total(m:make(1))]), halt().'],
-        capture_output=True, text=True, check=True,
-    )
-    assert out.stdout.strip() == "{ok,1,7} 8"
-
-    # without an override the prelude works
-    assert compile_source("def f():\n    Ok(1)\n", "src/m.eel", "m")
-    # redefining a user class is still an error
-    with pytest.raises(EelError, match="duplicate definition of class Ok"):
-        compile_source(
-            "class Ok(AtomPrefixed):\n    a: int\n\n"
-            "class Ok(AtomPrefixed):\n    a: int\n",
-            "src/m.eel", "m",
-        )
-
-
-def test_class_semantics_in_erl():
+def test_tagged_tuple_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
     src.mkdir()
-    (src / "klass.eel").write_text(
-        _SRC_CLASS
-        + "def make():\n    CustomType(1, 2)\n"
-        + "def get(t):\n    match t:\n        case CustomType(x, _):\n            r = x\n    r\n"
-    )
+    (src / "m.eel").write_text(_SRC_TAG)
     cli_build(tmp)
     ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
     out = subprocess.run(
         [ERL, "-noshell", "-pa", str(ebin), "-eval",
-         'io:format("~p ~p~n", [klass:make(), klass:get({custom_type,5,6})]), halt().'],
+         'io:format("~p ~p~n", [m:make(), m:total(m:make())]), halt().'],
         capture_output=True, text=True, check=True,
     )
-    assert out.stdout.strip() == "{custom_type,1,2} 5"
+    assert out.stdout.strip() == "{ok,1,2} 3"
 
 
 def _expr_form(source: str):
@@ -511,7 +447,7 @@ def test_import_errors():
     from eel.errors import EelError
     for source in [
         "from a.b import *\ndef f():\n    1\n",
-        "import a.b\ndef f():\n    1\n",
+        "from .a import b\ndef f():\n    1\n",
     ]:
         with pytest.raises(EelError):
             compile_source(source, "src/m.eel", "m")
@@ -593,21 +529,17 @@ def test_bare_tuple_pattern():
     assert pat[0] == Atom("tuple")             # not cons
 
 
-def test_constructor_arity():
+def test_constructor_arity_gone():
     import pytest
     from eel.errors import EelError
-    for src in [
-        "class T(AtomPrefixed):\n    x: int\ndef f():\n    T(1, 2)\n",
-        "class T(AtomPrefixed):\n    x: int\ndef f(v):\n    match v:\n        case T(x, y):\n            r = x\n        case _:\n            r = 0\n    r\n",
-    ]:
-        with pytest.raises(EelError):
-            compile_source(src, "src/m.eel", "m")
+    with pytest.raises(EelError, match="take no arguments"):
+        compile_source("def f():\n    T(1, 2)\n", "src/m.eel", "m")
 
 
-def test_duplicate_class_error():
+def test_duplicate_class_error_gone():
     import pytest
     from eel.errors import EelError
-    with pytest.raises(EelError):
+    with pytest.raises(EelError, match="classes are not supported"):
         compile_source(
             "class T(AtomPrefixed):\n    x: int\nclass T(AtomPrefixed):\n    y: int\n",
             "src/m.eel", "m")
@@ -649,39 +581,26 @@ def test_listcomp_over_dict_keys():
     assert out.stdout.strip() == "[a]"
 
 
-def test_builtin_ok_error():
-    body = _expr_form("def f():\n    Ok(1)\n")
-    assert body == (Atom("tuple"), 2, [(Atom("atom"), 2, Atom("ok")), (Atom("integer"), 2, 1)])
-    body = _expr_form("def f():\n    Error('boom')\n")
-    assert body == (Atom("tuple"), 2, [(Atom("atom"), 2, Atom("error")), (Atom("atom"), 2, Atom("boom"))])
-
-
-def test_builtin_ok_error_pattern():
-    body = _clause_body(
-        "def f(r):\n    match r:\n        case Ok(v):\n            x = v\n        case Error(e):\n            x = 0\n    x\n"
-    )
-    case = body[0][3]
-    assert case[3][0][2][0][2][0] == (Atom("atom"), 3, Atom("ok"))
-    assert case[3][1][2][0][2][0] == (Atom("atom"), 5, Atom("error"))
-
-
-def test_builtin_ok_arity_error():
+def test_builtin_ok_error_gone():
     import pytest
     from eel.errors import EelError
-    with pytest.raises(EelError):
-        compile_source("def f():\n    Ok(1, 2)\n", "src/m.eel", "m")
+    # capitalized names are atoms and take no arguments
+    with pytest.raises(EelError, match="take no arguments"):
+        compile_source("def f():\n    Ok(1)\n", "src/m.eel", "m")
 
 
-def test_rewrite_pattern_assignments():
-    from eel.frontend import rewrite_pattern_assignments
-    assert rewrite_pattern_assignments("Ok(v) = f(1)\n") == "__pattern_match__(Ok(v), f(1))\n"
-    assert rewrite_pattern_assignments("x = 1\n") == "x = 1\n"
-    assert rewrite_pattern_assignments("a, b = (1, 2)\n") == "a, b = (1, 2)\n"
-    assert rewrite_pattern_assignments("f(x)\n") == "f(x)\n"
+def test_rewrite_dict_targets():
+    from eel.frontend import rewrite_dict_targets
+    assert rewrite_dict_targets("{\"k\": x} = f(1)\n") == "__eel_match__({\"k\": x}, f(1))\n"
+    assert rewrite_dict_targets("x = 1\n") == "x = 1\n"
+    assert rewrite_dict_targets("a, b = (1, 2)\n") == "a, b = (1, 2)\n"
+    assert rewrite_dict_targets("f(x)\n") == "f(x)\n"
+    assert rewrite_dict_targets("x = {'a': 1}\n") == "x = {'a': 1}\n"
+    assert rewrite_dict_targets("x == {'a': 1}\n") == "x == {'a': 1}\n"
 
 
-def test_pattern_assign_constructor():
-    body = _clause_body("def f(v):\n    Ok(x) = v\n    x\n")
+def test_pattern_assign_tagged_tuple():
+    body = _clause_body("def f(v):\n    (Ok, x) = v\n    x\n")
     assert body[0][0] == Atom("match")
     assert body[0][2] == (
         Atom("tuple"), 2,
@@ -690,30 +609,14 @@ def test_pattern_assign_constructor():
     assert body[1] == (Atom("var"), 3, Atom("X"))
 
 
-def test_pattern_assign_errors():
-    import pytest
-    from eel.errors import EelError
-    with pytest.raises(EelError):
-        compile_source("def f(v):\n    f(x) = v\n", "src/m.eel", "m")      # not a class
-    with pytest.raises(EelError):
-        compile_source("def f(v):\n    Ok(x, y) = v\n", "src/m.eel", "m")   # arity
-
-
-def test_pattern_assign_duplicate_name_errors():
-    import pytest
-    from eel.errors import EelError
-    with pytest.raises(EelError):
-        compile_source("def f(v):\n    Ok(x, x) = v\n", "src/m.eel", "m")
-
-
 def test_arity_overloading_in_module():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
     src.mkdir()
     (src / "fib.eel").write_text(
-        "def fib(N):\n    fib(N, 0, 1)\n\n"
-        "def fib(N, current, next):\n    match N:\n        case 0:\n            ret = current\n"
-        "        case _ if N > 0:\n            ret = fib(N - 1, next, current + next)\n    ret\n"
+        "def fib(n):\n    fib(n, 0, 1)\n\n"
+        "def fib(n, current, next):\n    match n:\n        case 0:\n            ret = current\n"
+        "        case _ if n > 0:\n            ret = fib(n - 1, next, current + next)\n    ret\n"
     )
     cli_build(tmp)
     ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
@@ -765,7 +668,7 @@ def test_tail_case_semantics_in_erl():
         [ERL, "-noshell", "-pa", str(ebin), "-eval",
          'io:format("~p ~p ~p~n", [t:pick(true), t:pick(false), t:num(1)]), halt().'],
         capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "yes no 10"
+    assert out.stdout.strip() == "<<\"yes\">> <<\"no\">> 10"
 
 
 def test_float_mod_and_floordiv():
@@ -783,31 +686,20 @@ def test_float_mod_and_floordiv():
     assert out.stdout.strip() == "1.5 0.5 3.0 -4.0"
 
 
-def test_source_chars_quotes_with_unicode():
-    import ast
-    from eel.frontend import _source_chars
+def test_source_chars_recovers_brackets():
+    from eel.frontend import _SourceChars
 
-    src = 'привет = "b"\nz = \'a\'\n'
-    chars = _source_chars(src)
-    got = {}
-    for node in ast.walk(ast.parse(src)):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            got[node.value] = chars.get((node.lineno, node.col_offset))
-    assert got == {"b": '"', "a": "'"}
+    src = "def f(v):\n    match v:\n        case [a]:\n            r = 1\n        case (a,):\n            r = 2\n        case _:\n            r = 0\n    r\n"
+    chars = _SourceChars(src)
+    assert chars.get((3, 13)) == "["
+    assert chars.get((5, 13)) == "("
 
 
-def test_params_differing_only_by_case():
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    src = tmp / "src"
-    src.mkdir()
-    (src / "nm.eel").write_text("def f(N, n):\n    (N, n)\n")
-    cli_build(tmp)
-    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
-    out = subprocess.run(
-        [ERL, "-noshell", "-pa", str(ebin), "-eval",
-         'io:format("~p~n", [nm:f(1, 2)]), halt().'],
-        capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "{1,2}"
+def test_params_must_be_lowercase():
+    import pytest
+    from eel.errors import EelError
+    with pytest.raises(EelError, match="capitalized"):
+        compile_source("def f(N, n):\n    (N, n)\n", "src/m.eel", "m")
 
 
 def test_decorators_in_module():

@@ -4,4 +4,5 @@ def main():
     print(-7)
     print("hi")
     print("")
-    print('ok')
+    print(Ok)
+    print(MyError)

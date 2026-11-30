@@ -1,18 +1,27 @@
-"""Frontend: Python AST → IR.
+"""Frontend: rewrite → ast.parse → IR.
 
 The stock ``ast.parse`` from CPython 3.15; ``compile()`` is not called, so Python's
 checks do not get in the way of eel's semantics (see specs/architecture.md).
 
-Atoms and strings are told apart by the source quotes: ``'ok'`` (single) is an atom,
-``"ok"`` (double) is a string. Lists and tuples in match patterns are told apart by
-their brackets. ``ast`` keeps neither, so the frontend recovers them with the tokenizer.
+The language rules this file owns:
+
+- a capitalized name is an **atom literal** (``Ok`` → the atom ``ok``, ``MyError`` →
+  ``my_error``), in expression and in pattern position alike; quotes never matter —
+  ``'a'`` and ``"a"`` are the same string;
+- a dictionary pattern as an assignment target is not valid Python, so it is rewritten
+  into the marker call ``__eel_match__(Target, Expr)`` before parsing (the only place
+  eel syntax leaves Python);
+- list and tuple *match* patterns are told apart by their brackets — the AST does not
+  keep them, so the frontend recovers the bracket with the tokenizer;
+- ``match x, y:`` matches a pair of values; ``case 1, list():`` uses a type pattern
+  (a check, not a binding);
+- ``receive``, ``Timeout`` and ``__eel_match__`` are reserved.
 """
 
 from __future__ import annotations
 
 import ast
 import io
-import keyword
 import tokenize
 
 from . import ir
@@ -38,15 +47,12 @@ _CMP = {
 _BOOL = {ast.And: "And", ast.Or: "Or"}
 _UNARY = {ast.USub: "USub", ast.UAdd: "UAdd", ast.Not: "Not"}
 
-# Built-in constructors (the prelude, as in Gleam): Result = Ok(a) | Error(e).
-BUILTIN_CLASSES = {"Ok": ("value",), "Error": ("value",)}
+#: The type patterns: `list()` … — a type check that binds nothing.
+TYPE_CHECKERS = ("int", "float", "bool", "str", "list", "tuple", "dict")
 
-#: The base class of user types (the tag atom in the tuple).
-BASE_CLASS = "AtomPrefixed"
-
-# The pattern-assignment marker: `Ctor(args) = expr` is rewritten into
-# `__pattern_match__(Ctor(args), expr)`, because CPython rejects a call target.
-PATTERN_MARKER = "__pattern_match__"
+#: The pattern-assignment marker: `{"k": x} = expr` is rewritten into
+#: `__eel_match__({"k": x}, expr)`, because CPython rejects a dict literal as a target.
+MATCH_MARKER = "__eel_match__"
 
 
 def snake_case(name: str) -> str:
@@ -68,27 +74,37 @@ def snake_case(name: str) -> str:
 
 
 def parse_module(source: str, path: str, name: str) -> ir.Module:
-    source = rewrite_pattern_assignments(source)
-    toks = _source_chars(source)
+    source = rewrite_dict_targets(source)
+    toks = _SourceChars(source)
     tree = ast.parse(source)
-    classes = _collect_classes(tree)
     imports = _collect_imports(tree)
 
     functions = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
-            functions.append(_function(node, toks, classes))
-        elif isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom)):
-            continue  # classes/imports only resolve names
+            functions.append(_function(node, toks))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue  # imports only resolve names
+        elif isinstance(node, ast.ClassDef):
+            raise EelError(
+                f"{path}:{node.lineno}: classes are not supported — eel has no types"
+            )
         else:
             raise EelError(
-                f"{path}:{node.lineno}: only def/class/from…import are allowed at the top level"
+                f"{path}:{node.lineno}: only def/from…import/import are allowed at the top level"
             )
     return ir.Module(name=name, path=path, functions=tuple(functions), imports=imports)
 
 
 def _collect_imports(tree: ast.Module) -> dict:
-    """`from a.b.c import f, g` → {f: 'a@b@c', g: 'a@b@c'}."""
+    """Imports → {alias: kind}:
+
+    - ``from a.b import f as g`` → ``{g: ('fun', 'a@b', 'f')}`` — a function (all arities);
+    - ``import a.b.c as u`` → ``{u: ('mod', 'a@b@c')}`` — a module, calls ``u.f(...)``.
+
+    ``as`` may be omitted; a from-import alias is then the name, a module alias the last
+    component of the path.
+    """
     imports = {}
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
@@ -100,74 +116,26 @@ def _collect_imports(tree: ast.Module) -> dict:
                 if alias.name == "*":
                     raise EelError(f"{node.lineno}: import * is not supported")
                 imports[alias.asname or alias.name] = (
+                    "fun",
                     node.module.replace(".", "@"),
                     alias.name,
                 )
         elif isinstance(node, ast.Import):
-            raise EelError(f"{node.lineno}: plain import X is not supported — use from X import …")
+            for alias in node.names:
+                if alias.name.startswith("."):
+                    raise EelError(f"{node.lineno}: relative imports are not supported")
+                imports[alias.asname or alias.name.split(".")[-1]] = (
+                    "mod",
+                    alias.name.replace(".", "@"),
+                )
     return imports
 
 
-def _collect_classes(tree: ast.Module) -> dict:
-    classes = dict(BUILTIN_CLASSES)
-    tags = {snake_case(name): name for name in BUILTIN_CLASSES}
-    builtin_names = set(BUILTIN_CLASSES)  # these may be overridden by a user class
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            if node.decorator_list:
-                raise EelError(
-                f"{node.lineno}: decorators are only supported on functions"
-            )
-            fields = _class_fields(node)
-            base = _base_name(node)
-            if base != BASE_CLASS:
-                raise EelError(
-                    f"{node.lineno}: base class {base!r} is not supported — only "
-                    "AtomPrefixed (NativeRecord/Map come later)"
-                )
-            if node.name in classes and node.name not in builtin_names:
-                raise EelError(f"{node.lineno}: duplicate definition of class {node.name}")
-            tag = snake_case(node.name)
-            if tag in tags and tags[tag] != node.name:
-                raise EelError(
-                    f"{node.lineno}: classes {node.name} and {tags[tag]} produce the same tag {tag!r}"
-                )
-            tags[tag] = node.name
-            classes[node.name] = fields
-            builtin_names.discard(node.name)  # from now on it is a user class
-    return classes
+def rewrite_dict_targets(source: str) -> str:
+    """``{"key": x} = expr`` → ``__eel_match__({"key": x}, expr)``.
 
-
-def _class_fields(node: ast.ClassDef) -> tuple:
-    fields = []
-    for stmt in node.body:
-        if isinstance(stmt, ast.AnnAssign):
-            if stmt.value is not None:
-                raise EelError(f"{stmt.lineno}: a class field must be an annotation without a value")
-            if not isinstance(stmt.target, ast.Name):
-                raise EelError(f"{stmt.lineno}: a class field must be a name")
-            fields.append(stmt.target.id)
-        else:
-            raise EelError(
-                f"{stmt.lineno}: class body allows only field annotations "
-                f"(not {type(stmt).__name__})"
-            )
-    return tuple(fields)
-
-
-def _base_name(node: ast.ClassDef) -> str:
-    if not node.bases:
-        raise EelError(f"{node.lineno}: a class needs a base class (AtomPrefixed)")
-    if len(node.bases) != 1 or not isinstance(node.bases[0], ast.Name):
-        raise EelError(f"{node.lineno}: exactly one base class name")
-    return node.bases[0].id
-
-
-def rewrite_pattern_assignments(source: str) -> str:
-    """`Ctor(args) = expr` → `__pattern_match__(Ctor(args), expr)`.
-
-    CPython rejects a call as an assignment target, so patterns in the assignment
-    position are rewritten into a marker call. The line count is preserved.
+    CPython rejects a dict literal as an assignment target, so a statement whose target
+    side contains ``{`` is rewritten into a marker call. The line count is preserved.
     """
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
@@ -196,47 +164,53 @@ def rewrite_pattern_assignments(source: str) -> str:
     for beg, end in ranges():
         stmt = [t for t in tokens[beg:end] if t.type not in (
             tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)]
-        if len(stmt) < 5 or stmt[0].type != tokenize.NAME:
+        if len(stmt) < 3:
             continue
-        if keyword.iskeyword(stmt[0].string) or stmt[1].string != "(":
-            continue
-        depth, close = 0, None
-        for j in range(1, len(stmt)):
-            if stmt[j].string in "([{":
+        depth, eq, seen_brace = 0, None, False
+        for t in stmt:
+            if t.type != tokenize.OP:
+                continue
+            if t.string in "([{":
                 depth += 1
-            elif stmt[j].string in ")]}":
+                seen_brace = seen_brace or t.string == "{"
+            elif t.string in ")]}":
                 depth -= 1
-                if depth == 0:
-                    close = j
-                    break
-        if close is None or close + 1 >= len(stmt) or stmt[close + 1].string != "=":
+            elif t.string == "=" and depth == 0:
+                eq = t
+                break
+        if eq is None or not seen_brace:
             continue
         start_off = offset(stmt[0].start)
         end_off = offset(stmt[-1].end)
-        eq_off = offset(stmt[close + 1].start)
+        eq_off = offset(eq.start)
         lhs = source[start_off:eq_off].rstrip()
         rhs = source[eq_off + 1:end_off].strip()
-        edits.append((start_off, end_off, f"{PATTERN_MARKER}({lhs}, {rhs})"))
+        edits.append((start_off, end_off, f"{MATCH_MARKER}({lhs}, {rhs})"))
 
     for start_off, end_off, replacement in reversed(edits):
         source = source[:start_off] + replacement + source[end_off:]
     return source
 
 
-def _as_pattern_assign(node: ast.AST, toks: dict, classes: dict):
+def _as_match(node: ast.AST, toks: dict):
+    """The marker call from ``rewrite_dict_targets`` → an assignment with a pattern."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == PATTERN_MARKER
+        and node.func.id == MATCH_MARKER
         and len(node.args) == 2
         and not node.keywords
     ):
         return None
-    target = _expr_to_pattern(node.args[0], toks, classes)
+    if isinstance(node.args[0], ast.Constant):
+        raise EelError(
+            f"{node.lineno}: {MATCH_MARKER!r} is reserved by the compiler"
+        )
+    target = _expr_to_pattern(node.args[0], toks)
     _check_pattern_names(target)
     return ir.Assign(
         target=target,
-        value=_expr(node.args[1], toks, classes),
+        value=_expr(node.args[1], toks),
         line=node.lineno,
     )
 
@@ -258,49 +232,41 @@ def _check_pattern_names(pat, seen=None) -> set:
     return seen
 
 
-def _expr_to_pattern(node: ast.AST, toks: dict, classes: dict):
+def _expr_to_pattern(node: ast.AST, toks: dict):
+    """An expression parsed where a pattern belongs (the `=` target after the rewrite)."""
     if isinstance(node, ast.Name):
+        if node.id[0].isupper():
+            return ir.AtomLit(snake_case(node.id), node.lineno)
         return ir.Wildcard(node.lineno) if node.id == "_" else ir.PName(node.id, node.lineno)
     if isinstance(node, ast.Starred):
-        if not isinstance(node.value, ast.Name):
-            raise EelError(f"{node.lineno}: star is only allowed for a name")
+        if not isinstance(node.value, ast.Name) or node.value.id[0].isupper():
+            raise EelError(
+                f"{node.lineno}: star is only allowed for a lowercase name"
+            )
         return ir.PStar(node.value.id, node.lineno)
     if isinstance(node, ast.Tuple):
         return ir.PTuple(
-            tuple(_expr_to_pattern(e, toks, classes) for e in node.elts), node.lineno
+            tuple(_expr_to_pattern(e, toks) for e in node.elts), node.lineno
         )
     if isinstance(node, ast.List):
         return ir.PList(
-            tuple(_expr_to_pattern(e, toks, classes) for e in node.elts), node.lineno
+            tuple(_expr_to_pattern(e, toks) for e in node.elts), node.lineno
         )
+    if isinstance(node, ast.Dict):
+        items = tuple(
+            (_expr(k, toks), _expr_to_pattern(v, toks))
+            for k, v in zip(node.keys, node.values)
+        )
+        return ir.PMap(items=items, line=node.lineno)
     if isinstance(node, ast.Constant):
-        return _expr(node, toks, classes)
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name) or node.func.id not in classes:
-            raise EelError(
-                f"{node.lineno}: a pattern in a call assignment must be a eel class constructor"
-            )
-        if node.keywords:
-            raise EelError(f"{node.lineno}: named fields in a pattern are not supported")
-        fields = classes[node.func.id]
-        if len(node.args) != len(fields):
-            raise EelError(
-                f"{node.lineno}: constructor {node.func.id} expects {len(fields)} arguments, "
-                f"got {len(node.args)}"
-            )
-        tag = snake_case(node.func.id)
-        return ir.PTuple(
-            (ir.AtomLit(tag, node.lineno),)
-            + tuple(_expr_to_pattern(a, toks, classes) for a in node.args),
-            node.lineno,
-        )
+        return _expr(node, toks)
     raise EelError(f"{node.lineno}: unsupported assignment pattern: {type(node).__name__}")
 
 
 class _SourceChars:
-    """The source character at a node's position: a string quote (`'`/`"`) or a bracket (`[`/`(`/`{`).
+    """The source character at a node's position: the bracket of a match sequence (`[`/`(`).
 
-    The AST position (`col_offset`) is a UTF-8 byte offset, so the index is taken by bytes.
+    The AST position (``col_offset``) is a UTF-8 byte offset, so the index is taken by bytes.
     """
 
     def __init__(self, source: str):
@@ -314,17 +280,15 @@ class _SourceChars:
         return chr(line[col]) if 0 <= col < len(line) else default
 
 
-def _source_chars(source: str) -> _SourceChars:
-    return _SourceChars(source)
+def _decorators(node: ast.FunctionDef, toks: dict) -> tuple:
+    return tuple(_decorator(dec, toks) for dec in node.decorator_list)
 
 
-def _decorators(node: ast.FunctionDef, toks: dict, classes: dict) -> tuple:
-    return tuple(_decorator(dec, toks, classes) for dec in node.decorator_list)
-
-
-def _decorator(node: ast.AST, toks: dict, classes: dict):
+def _decorator(node: ast.AST, toks: dict):
     """An expression in a decorator position: `dec`, `mod.dec`, `dec(args)`, `mod.dec(args)`."""
     if isinstance(node, ast.Name):
+        if node.id[0].isupper():
+            raise EelError(f"{node.lineno}: capitalized names are atoms — not decorators")
         return ir.FunRef(name=node.id, line=node.lineno)
     if isinstance(node, ast.Attribute):
         if not isinstance(node.value, ast.Name):
@@ -333,9 +297,13 @@ def _decorator(node: ast.AST, toks: dict, classes: dict):
     if isinstance(node, ast.Call):
         if node.keywords:
             raise EelError(f"{node.lineno}: named decorator arguments are not supported")
-        args = tuple(_expr(a, toks, classes) for a in node.args)
+        args = tuple(_expr(a, toks) for a in node.args)
         func = node.func
         if isinstance(func, ast.Name):
+            if func.id[0].isupper():
+                raise EelError(
+                    f"{node.lineno}: capitalized names are atoms — not decorators"
+                )
             return ir.Call(name=func.id, args=args, line=node.lineno)
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             return ir.RemoteCall(
@@ -346,63 +314,79 @@ def _decorator(node: ast.AST, toks: dict, classes: dict):
     )
 
 
-def _function(node: ast.FunctionDef, toks: dict, classes: dict) -> ir.Function:
-    decorators = _decorators(node, toks, classes)
-    a = node.args
-    if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults:
+def _function(node: ast.FunctionDef, toks: dict) -> ir.Function:
+    decorators = _decorators(node, toks)
+    _check_params(node)
+    if node.name[0].isupper():
         raise EelError(
-            f"{node.lineno}: parameters with defaults/vararg are not supported yet"
+            f"{node.lineno}: capitalized names are atoms — a function name is lowercase"
         )
-    params = tuple(arg.arg for arg in a.args)
-    statements = _statements(node.body, toks, classes)
+    if node.name == "receive":
+        raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
+    statements = _statements(node.body, toks)
     if not statements:
         raise EelError(f"{node.lineno}: function {node.name} has no value")
     return ir.Function(
         name=node.name,
-        params=params,
+        params=tuple(arg.arg for arg in node.args.args),
         statements=statements,
         line=node.lineno,
         decorators=decorators,
     )
 
 
-def _nested_def(node: ast.FunctionDef, toks: dict, classes: dict) -> ir.NestedDef:
+def _nested_def(node: ast.FunctionDef, toks: dict) -> ir.NestedDef:
     """A `def` inside a function body: a closure value, not a module function."""
+    _check_params(node)
+    if node.name[0].isupper():
+        raise EelError(
+            f"{node.lineno}: capitalized names are atoms — a function name is lowercase"
+        )
+    if node.name == "receive":
+        raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
+    statements = _statements(node.body, toks)
+    if not statements:
+        raise EelError(f"{node.lineno}: function {node.name} has no value")
+    return ir.NestedDef(
+        name=node.name,
+        params=tuple(arg.arg for arg in node.args.args),
+        statements=statements,
+        line=node.lineno,
+        decorators=_decorators(node, toks),
+    )
+
+
+def _check_params(node: ast.FunctionDef) -> None:
     a = node.args
     if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults:
         raise EelError(
             f"{node.lineno}: parameters with defaults/vararg are not supported yet"
         )
-    statements = _statements(node.body, toks, classes)
-    if not statements:
-        raise EelError(f"{node.lineno}: function {node.name} has no value")
-    return ir.NestedDef(
-        name=node.name,
-        params=tuple(arg.arg for arg in a.args),
-        statements=statements,
-        line=node.lineno,
-        decorators=_decorators(node, toks, classes),
-    )
+    for arg in a.args:
+        if arg.arg[0].isupper():
+            raise EelError(
+                f"{node.lineno}: capitalized names are atoms — a parameter name is lowercase"
+            )
 
 
-def _statements(body: list, toks: dict, classes: dict) -> tuple:
+def _statements(body: list, toks: dict) -> tuple:
     out = []
     for stmt in body:
-        s = _statement(stmt, toks, classes)
+        s = _statement(stmt, toks)
         if s is not None:
             out.append(s)
     return tuple(out)
 
 
-def _statement(node: ast.stmt, toks: dict, classes: dict):
+def _statement(node: ast.stmt, toks: dict):
     if isinstance(node, ast.FunctionDef):
-        return _nested_def(node, toks, classes)
+        return _nested_def(node, toks)
     if isinstance(node, ast.Assign):
         if len(node.targets) != 1:
             raise EelError(f"{node.lineno}: chained assignment a = b = … is not supported")
         return ir.Assign(
             target=_target(node.targets[0]),
-            value=_expr(node.value, toks, classes),
+            value=_expr(node.value, toks),
             line=node.lineno,
         )
     if isinstance(node, ast.AnnAssign):
@@ -411,8 +395,8 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
         if not isinstance(node.target, ast.Name):
             raise EelError(f"{node.lineno}: annotation is only allowed on a name")
         return ir.Assign(
-            target=ir.PName(node.target.id, node.target.lineno),
-            value=_expr(node.value, toks, classes),
+            target=_target(node.target),
+            value=_expr(node.value, toks),
             line=node.lineno,
         )
     if isinstance(node, ast.AugAssign):
@@ -423,7 +407,7 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
                 target=ir.PName(node.target.id, node.target.lineno),
                 value=ir.Merge(
                     left=ir.Var(node.target.id, node.target.lineno),
-                    right=_expr(node.value, toks, classes),
+                    right=_expr(node.value, toks),
                     line=node.lineno,
                 ),
                 line=node.lineno,
@@ -432,27 +416,27 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
             f"{node.lineno}: mutating assignment {type(node.op).__name__} is not supported"
         )
     if isinstance(node, ast.Expr):
-        assign = _as_pattern_assign(node.value, toks, classes)
+        assign = _as_match(node.value, toks)
         if assign is not None:
             return assign
-        return ir.Expr(value=_expr(node.value, toks, classes), line=node.lineno)
+        return ir.Expr(value=_expr(node.value, toks), line=node.lineno)
     if isinstance(node, ast.Return):
-        value = ir.Nil(node.lineno) if node.value is None else _expr(node.value, toks, classes)
+        value = ir.Nil(node.lineno) if node.value is None else _expr(node.value, toks)
         return ir.Expr(value=value, line=node.lineno)
     if isinstance(node, ast.Pass):
         return None
     if isinstance(node, ast.If):
-        else_body = _statements(node.orelse, toks, classes)
+        else_body = _statements(node.orelse, toks)
         if not else_body:
             raise EelError(f"{node.lineno}: if without else has no value on the false path")
         return ir.If(
-            condition=_expr(node.test, toks, classes),
-            then_body=_statements(node.body, toks, classes),
+            condition=_expr(node.test, toks),
+            then_body=_statements(node.body, toks),
             else_body=else_body,
             line=node.lineno,
         )
     if isinstance(node, ast.Match):
-        subject = _expr(node.subject, toks, classes)
+        subject = _expr(node.subject, toks)
         cases = []
         after_timeout = None
         after_body = ()
@@ -467,16 +451,16 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
                     raise EelError(
                         f"{c.pattern.lineno}: the Timeout clause takes no guard"
                     )
-                after_timeout = _expr(timeout, toks, classes)
-                after_body = _statements(c.body, toks, classes)
+                after_timeout = _expr(timeout, toks)
+                after_body = _statements(c.body, toks)
                 if not after_body:
                     raise EelError(f"{c.pattern.lineno}: branch has no value (empty block)")
                 continue
             cases.append(
                 ir.Case(
-                    pattern=_match_pattern(c.pattern, toks, classes),
-                    guard=_expr(c.guard, toks, classes) if c.guard else None,
-                    body=_statements(c.body, toks, classes),
+                    pattern=_match_pattern(c.pattern, toks),
+                    guard=_expr(c.guard, toks) if c.guard else None,
+                    body=_statements(c.body, toks),
                     line=c.pattern.lineno,
                 )
             )
@@ -484,6 +468,11 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
             pass  # a bare `receive after T -> …` is allowed too
         elif not cases:
             raise EelError(f"{node.lineno}: match without case clauses")
+        elif len(cases) < 2 and not isinstance(subject, ir.Receive):
+            raise EelError(
+                f"{node.lineno}: match needs two or more branches — "
+                "for a single pattern use `Pattern = expr`"
+            )
         return ir.Match(
             subject=subject,
             cases=tuple(cases),
@@ -500,6 +489,8 @@ def _statement(node: ast.stmt, toks: dict, classes: dict):
 
 def _target(node: ast.AST) -> object:
     if isinstance(node, ast.Name):
+        if node.id[0].isupper():
+            return ir.AtomLit(snake_case(node.id), node.lineno)
         return ir.PName(node.id, node.lineno)
     if isinstance(node, ast.Tuple):
         items = tuple(_target_elt(e) for e in node.elts)
@@ -520,8 +511,10 @@ def _target(node: ast.AST) -> object:
 
 def _target_elt(node: ast.AST) -> object:
     if isinstance(node, ast.Starred):
-        if not isinstance(node.value, ast.Name):
-            raise EelError(f"{node.lineno}: star is only allowed for a name")
+        if not isinstance(node.value, ast.Name) or node.value.id[0].isupper():
+            raise EelError(
+                f"{node.lineno}: star is only allowed for a lowercase name"
+            )
         return ir.PStar(node.value.id, node.lineno)
     return _target(node)
 
@@ -544,9 +537,9 @@ def _timeout_clause(pattern: ast.AST) -> ast.AST | None:
     return inner.value
 
 
-def _match_pattern(node: ast.AST, toks: dict, classes: dict) -> object:
+def _match_pattern(node: ast.AST, toks: dict) -> object:
     if isinstance(node, ast.MatchValue):
-        return _expr(node.value, toks, classes)
+        return _expr(node.value, toks)
     if isinstance(node, ast.MatchSingleton):
         if node.value is None:
             return ir.Nil(node.lineno)
@@ -556,44 +549,53 @@ def _match_pattern(node: ast.AST, toks: dict, classes: dict) -> object:
             return ir.Wildcard(node.lineno)
         if node.pattern is not None:
             raise EelError(f"{node.lineno}: as-pattern is not supported")
+        if node.name[0].isupper():
+            return ir.AtomLit(snake_case(node.name), node.lineno)
         return ir.PName(node.name, node.lineno)
     if isinstance(node, ast.MatchStar):
         return ir.PStar(node.name, node.lineno)
     if isinstance(node, ast.MatchOr):
         return ir.OrPattern(
-            patterns=tuple(_match_pattern(p, toks, classes) for p in node.patterns),
+            patterns=tuple(_match_pattern(p, toks) for p in node.patterns),
             line=node.lineno,
         )
     if isinstance(node, ast.MatchSequence):
         bracket = toks.get((node.lineno, node.col_offset), "(")  # `1, 2` is a tuple
-        items = tuple(_match_pattern(p, toks, classes) for p in node.patterns)
+        items = tuple(_match_pattern(p, toks) for p in node.patterns)
         if bracket == "[":
             return ir.PList(items=items, line=node.lineno)
         return ir.PTuple(items=items, line=node.lineno)
     if isinstance(node, ast.MatchMapping):
-        keys = tuple(_expr(k, toks, classes) for k in node.keys)
-        pats = tuple(_match_pattern(p, toks, classes) for p in node.patterns)
+        if node.rest:
+            raise EelError(f"{node.lineno}: **rest in a pattern is not supported")
+        keys = tuple(_expr(k, toks) for k in node.keys)
+        pats = tuple(_match_pattern(p, toks) for p in node.patterns)
         return ir.PMap(items=tuple(zip(keys, pats)), line=node.lineno)
     if isinstance(node, ast.MatchClass):
-        if not isinstance(node.cls, ast.Name) or node.cls.id not in classes:
-            raise EelError(f"{node.lineno}: class pattern is only allowed for eel classes")
-        if node.kwd_patterns:
-            raise EelError(f"{node.lineno}: named fields in a class pattern are not supported")
-        fields = classes[node.cls.id]
-        if len(node.patterns) != len(fields):
+        if not isinstance(node.cls, ast.Name):
+            raise EelError(f"{node.lineno}: pattern {type(node.cls).__name__} is not supported")
+        name = node.cls.id
+        if name == "Timeout":
             raise EelError(
-                f"{node.lineno}: pattern {node.cls.id} expects {len(fields)} fields, "
-                f"got {len(node.patterns)}"
+                f"{node.lineno}: Timeout is only allowed inside `match receive():`"
             )
-        tag = snake_case(node.cls.id)
-        items = (ir.AtomLit(tag, node.lineno),) + tuple(
-            _match_pattern(p, toks, classes) for p in node.patterns
+        if name in TYPE_CHECKERS:
+            if node.patterns or node.kwd_patterns:
+                raise EelError(f"{node.lineno}: {name}() takes no arguments")
+            return ir.TypePattern(checker=name, line=node.lineno)
+        if name[0].isupper():
+            raise EelError(
+                f"{node.lineno}: capitalized pattern takes no arguments — "
+                "eel has no types in this release"
+            )
+        raise EelError(
+            f"{node.lineno}: unknown pattern {name}(…) — "
+            f"type patterns are {', '.join(TYPE_CHECKERS)}"
         )
-        return ir.PTuple(items=items, line=node.lineno)
     raise EelError(f"{node.lineno}: pattern {type(node).__name__} is not supported")
 
 
-def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
+def _expr(node: ast.AST, toks: dict) -> object:
     if isinstance(node, ast.Constant):
         v = node.value
         if isinstance(v, bool):
@@ -605,25 +607,28 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
         if v is None:
             return ir.Nil(line=node.lineno)
         if isinstance(v, str):
-            q = toks.get((node.lineno, node.col_offset), '"')
-            if q == "'":
-                return ir.AtomLit(name=v, line=node.lineno)
             return ir.String(value=v, line=node.lineno)
         raise EelError(f"{node.lineno}: unsupported literal {v!r}")
 
     if isinstance(node, ast.Name):
+        if node.id == "Timeout":
+            raise EelError(
+                f"{node.lineno}: Timeout is only allowed inside `match receive():`"
+            )
+        if node.id[0].isupper():
+            return ir.AtomLit(name=snake_case(node.id), line=node.lineno)
         return ir.Var(name=node.id, line=node.lineno)
     if isinstance(node, ast.Tuple):
         return ir.Tuple(
-            items=tuple(_expr(e, toks, classes) for e in node.elts), line=node.lineno
+            items=tuple(_expr(e, toks) for e in node.elts), line=node.lineno
         )
     if isinstance(node, ast.List):
         return ir.List(
-            items=tuple(_expr(e, toks, classes) for e in node.elts), line=node.lineno
+            items=tuple(_expr(e, toks) for e in node.elts), line=node.lineno
         )
     if isinstance(node, ast.Dict):
-        keys = tuple(_expr(k, toks, classes) for k in node.keys)
-        values = tuple(_expr(v, toks, classes) for v in node.values)
+        keys = tuple(_expr(k, toks) for k in node.keys)
+        values = tuple(_expr(v, toks) for v in node.values)
         return ir.Dict(items=tuple(zip(keys, values)), line=node.lineno)
 
     if isinstance(node, ast.UnaryOp):
@@ -631,7 +636,7 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
         if op is None:
             raise EelError(f"{node.lineno}: operator {type(node.op).__name__} is not supported")
         return ir.UnaryOp(
-            op=op, operand=_expr(node.operand, toks, classes), line=node.lineno
+            op=op, operand=_expr(node.operand, toks), line=node.lineno
         )
 
     if isinstance(node, ast.BinOp):
@@ -642,8 +647,8 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
             )
         return ir.BinOp(
             op=op,
-            left=_expr(node.left, toks, classes),
-            right=_expr(node.right, toks, classes),
+            left=_expr(node.left, toks),
+            right=_expr(node.right, toks),
             line=node.lineno,
         )
 
@@ -653,7 +658,7 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
             raise EelError(f"{node.lineno}: boolean operator is not supported")
         return ir.BoolOp(
             op=op,
-            operands=tuple(_expr(v, toks, classes) for v in node.values),
+            operands=tuple(_expr(v, toks) for v in node.values),
             line=node.lineno,
         )
 
@@ -665,8 +670,8 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
             raise EelError(f"{node.lineno}: comparison operator (is/in/…) is not supported")
         return ir.BinOp(
             op=op,
-            left=_expr(node.left, toks, classes),
-            right=_expr(node.comparators[0], toks, classes),
+            left=_expr(node.left, toks),
+            right=_expr(node.comparators[0], toks),
             line=node.lineno,
         )
 
@@ -677,9 +682,9 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
                     f"{node.lineno}: named method arguments are not supported"
                 )
             return ir.Method(
-                receiver=_expr(node.func.value, toks, classes),
+                receiver=_expr(node.func.value, toks),
                 name=node.func.attr,
-                args=tuple(_expr(a, toks, classes) for a in node.args),
+                args=tuple(_expr(a, toks) for a in node.args),
                 line=node.lineno,
             )
         if isinstance(node.func, ast.Name) and node.func.id == "receive":
@@ -688,28 +693,23 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
                     f"{node.lineno}: receive takes no arguments (use `case Timeout(ms):` for a timeout)"
                 )
             return ir.Receive(line=node.lineno)
-        if isinstance(node.func, ast.Name) and node.func.id in classes:
-            if node.keywords:
-                raise EelError(f"{node.lineno}: named constructor arguments are not supported")
-            fields = classes[node.func.id]
-            if len(node.args) != len(fields):
-                raise EelError(
-                    f"{node.lineno}: constructor {node.func.id} expects {len(fields)} arguments, "
-                    f"got {len(node.args)}"
-                )
-            tag = snake_case(node.func.id)
-            return ir.Tuple(
-                items=(ir.AtomLit(tag, node.lineno),)
-                + tuple(_expr(a, toks, classes) for a in node.args),
-                line=node.lineno,
+        if isinstance(node.func, ast.Name) and node.func.id == "Timeout":
+            raise EelError(
+                f"{node.lineno}: Timeout is only allowed inside `match receive():`"
             )
+        if isinstance(node.func, ast.Name) and node.func.id == MATCH_MARKER:
+            raise EelError(f"{node.lineno}: {MATCH_MARKER!r} is reserved by the compiler")
         if not isinstance(node.func, ast.Name):
             raise EelError(f"{node.lineno}: call through an attribute is not supported")
+        if node.func.id[0].isupper():
+            raise EelError(
+                f"{node.lineno}: capitalized names are atoms — they take no arguments"
+            )
         if node.keywords:
             raise EelError(f"{node.lineno}: named arguments are not supported")
         return ir.Call(
             name=node.func.id,
-            args=tuple(_expr(a, toks, classes) for a in node.args),
+            args=tuple(_expr(a, toks) for a in node.args),
             line=node.lineno,
         )
 
@@ -717,23 +717,28 @@ def _expr(node: ast.AST, toks: dict, classes: dict) -> object:
         a = node.args
         if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults:
             raise EelError(f"{node.lineno}: lambda parameters with defaults are not supported")
+        for arg in a.args:
+            if arg.arg[0].isupper():
+                raise EelError(
+                    f"{node.lineno}: capitalized names are atoms — a parameter name is lowercase"
+                )
         return ir.Lambda(
             params=tuple(arg.arg for arg in a.args),
-            body=_expr(node.body, toks, classes),
+            body=_expr(node.body, toks),
             line=node.lineno,
         )
 
     if isinstance(node, ast.ListComp):
         return ir.ListComp(
-            element=_expr(node.elt, toks, classes),
-            qualifiers=_comprehensions(node.generators, toks, classes),
+            element=_expr(node.elt, toks),
+            qualifiers=_comprehensions(node.generators, toks),
             line=node.lineno,
         )
     if isinstance(node, ast.DictComp):
         return ir.DictComp(
-            key=_expr(node.key, toks, classes),
-            value=_expr(node.value, toks, classes),
-            qualifiers=_comprehensions(node.generators, toks, classes),
+            key=_expr(node.key, toks),
+            value=_expr(node.value, toks),
+            qualifiers=_comprehensions(node.generators, toks),
             line=node.lineno,
         )
     if isinstance(node, ast.SetComp):
@@ -754,7 +759,7 @@ def _is_items_call(node: ast.AST) -> bool:
     )
 
 
-def _comprehensions(generators: list, toks: dict, classes: dict) -> tuple:
+def _comprehensions(generators: list, toks: dict) -> tuple:
     quals = []
     for c in generators:
         if c.is_async:
@@ -780,10 +785,10 @@ def _comprehensions(generators: list, toks: dict, classes: dict) -> tuple:
             quals.append(
                 ir.Gen(
                     target=target,
-                    iter=_expr(c.iter, toks, classes),
+                    iter=_expr(c.iter, toks),
                     line=c.target.lineno,
                 )
             )
         for f in c.ifs:
-            quals.append(ir.Filter(expr=_expr(f, toks, classes), line=f.lineno))
+            quals.append(ir.Filter(expr=_expr(f, toks), line=f.lineno))
     return tuple(quals)

@@ -47,14 +47,14 @@ def test_dict_methods_are_maps_calls():
 def test_dict_get_one_and_two_args():
     body = _body("def m(d):\n    d.get('a')\n")
     assert body[3] == [
-        (Atom("atom"), 2, Atom("a")),
+        (Atom("bin"), 2, [(Atom("bin_element"), 2, (Atom("string"), 2, "a"), Atom("default"), [Atom("utf8")])]),
         (Atom("var"), 2, Atom("D")),
         (Atom("atom"), 2, Atom("nil")),
     ]
 
     body = _body("def m(d, z):\n    d.get('a', z)\n")
     assert body[3] == [
-        (Atom("atom"), 2, Atom("a")),
+        (Atom("bin"), 2, [(Atom("bin_element"), 2, (Atom("string"), 2, "a"), Atom("default"), [Atom("utf8")])]),
         (Atom("var"), 2, Atom("D")),
         (Atom("var"), 2, Atom("Z")),
     ]
@@ -141,9 +141,9 @@ def test_methods_semantics_in_erl():
         ("keys(#{a => 1})", "[a]"),
         ("values(#{a => 1})", "[1]"),
         ("items(#{a => 1})", "[{a,1}]"),
-        ("get1(#{a => 1})", "1"),
+        ("get1(#{<<\"a\">> => 1})", "1"),
         ("get1(#{})", "nil"),
-        ("get2(#{a => 1})", "0"),
+        ("get2(#{<<\"a\">> => 1})", "0"),
         ('starts(<<"abcd">>)', "true"),
         ('starts(<<"xbcd">>)', "false"),
         ('ends(<<"xxyz">>)', "true"),

@@ -158,6 +158,14 @@ class PMap:
 
 
 @dataclass(frozen=True)
+class TypePattern:
+    """``int()`` … ``dict()`` in a case pattern — a type check that binds nothing."""
+
+    checker: str  # int|float|bool|str|list|tuple|dict
+    line: int
+
+
+@dataclass(frozen=True)
 class If:
     condition: object
     then_body: tuple  # statements

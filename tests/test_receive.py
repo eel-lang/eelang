@@ -36,7 +36,7 @@ def test_selective_receive_form():
     body = _body(
         "def m():\n"
         "    match receive():\n"
-        "        case Ok(v):\n"
+        "        case (Ok, v):\n"
         "            v\n"
         "        case _:\n"
         "            0\n"
@@ -54,14 +54,16 @@ def test_timeout_clause_becomes_after():
     body = _body(
         "def m():\n"
         "    match receive():\n"
-        "        case Ok(v):\n"
+        "        case (Ok, v):\n"
         "            v\n"
         "        case Timeout(50):\n"
         "            'slow'\n"
     )
     assert body[0] == Atom("receive") and len(body) == 5
     assert body[3] == (Atom("integer"), 5, 50)         # after 50 ->
-    assert body[4] == [(Atom("atom"), 6, Atom("slow"))]
+    assert body[4] == [
+        (Atom("bin"), 6, [(Atom("bin_element"), 6, (Atom("string"), 6, "slow"), Atom("default"), [Atom("utf8")])])
+    ]
 
 
 def test_send_self_spawn_forms():
@@ -98,7 +100,7 @@ def test_errors():
         ),
         (
             "def m(x):\n    match x:\n        case Timeout(5):\n            0\n",
-            "class pattern is only allowed for eel classes",
+            "Timeout is only allowed",
         ),
     ]
     for source, message in cases:
@@ -112,29 +114,29 @@ def test_semantics_in_erl():
     (tmp / "src" / "msg.eel").write_text(
         "def selective():\n"
         "    match receive():\n"
-        "        case Ok(v):\n"
+        "        case (Ok, v):\n"
         "            v\n"
         "\n"
         "def guarded():\n"
         "    match receive():\n"
-        "        case Error(e) if e > 0:\n"
+        "        case (Error, e) if e > 0:\n"
         "            e\n"
         "        case _:\n"
         "            0\n"
         "\n"
         "def timed():\n"
         "    match receive():\n"
-        "        case Ok(v):\n"
+        "        case (Ok, v):\n"
         "            v\n"
         "        case Timeout(50):\n"
-        "            'timeout'\n"
+        "            \"timeout\"\n"
         "\n"
         "def plain():\n"
         "    receive()\n"
         "\n"
         "def ping():\n"
         "    parent = self()\n"
-        "    pid = spawn(lambda: send(parent, 'hi'))\n"
+        "    pid = spawn(lambda: send(parent, \"hi\"))\n"
         "    match receive():\n"
         "        case msg:\n"
         "            (msg, pid)\n"
@@ -170,4 +172,4 @@ def test_semantics_in_erl():
         [ERL, "-noshell", "-pa", str(ebin), "-eval", script],
         capture_output=True, text=True, check=True,
     )
-    assert out.stdout.strip() == "7 5 timeout first hi true"
+    assert out.stdout.strip() == '7 5 <<"timeout">> first <<"hi">> true'

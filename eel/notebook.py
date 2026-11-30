@@ -49,8 +49,8 @@ def load_ipython_extension(ipython) -> None:
     state = {"session": Session(), "repl": None, "raw_cell": None}
 
     def let_cleanup(lines):
-        """Rewrite `Ctor(args) = expr` before Python's parser (otherwise a SyntaxError)."""
-        return frontend.rewrite_pattern_assignments("".join(lines)).splitlines(keepends=True)
+        """Rewrite `{"k": x} = expr` before Python's parser (otherwise a SyntaxError)."""
+        return frontend.rewrite_dict_targets("".join(lines)).splitlines(keepends=True)
 
     class _NoopTransformer(ast.NodeTransformer):
         """Replace the cell body with pass — Python executes nothing."""

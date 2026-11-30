@@ -43,11 +43,29 @@ class Atom:
         return self.name
 
 
+def snake_case(name: str) -> str:
+    """The same mapping eel applies to a capitalized atom name: `Ok` → `ok`."""
+    out = []
+    boundary = True
+    for ch in name:
+        if ch in "_ ":
+            boundary = True
+            continue
+        if ch.isupper():
+            boundary = True
+        if boundary:
+            if out:
+                out.append("_")
+            boundary = False
+        out.append(ch.lower())
+    return "".join(out)
+
+
 class _Atoms:
-    """`atoms.Ok` — the atom `ok`; any capitalized name resolves to itself."""
+    """`atoms.Ok` — the atom `ok`; any capitalized name resolves to its snake_case atom."""
 
     def __getattr__(self, name: str) -> Atom:
-        return Atom(name)
+        return Atom(snake_case(name))
 
 
 atoms = _Atoms()

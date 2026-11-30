@@ -385,7 +385,12 @@ class _Gen:
             if shell or dec.name in self._scope:
                 return _var(line, self._resolve(dec.name, line))
             if dec.name in self._imports:
-                module, fname = self._imports[dec.name]
+                entry = self._imports[dec.name]
+                if entry[0] != "fun":
+                    raise EelError(
+                        f"{line}: a decorator must be a function import, not a module"
+                    )
+                _, module, fname = entry
                 return self._remote_fun(line, module, fname)
             if (dec.name, 1) in self._module_defs or (dec.name, 1) in self._later_defs:
                 return (Atom("fun"), line, (Atom("function"), Atom(dec.name), 1))
@@ -533,16 +538,15 @@ class _Gen:
                 (Atom("clause"), node.line, [_atom(node.line, "false")], [], else_body),
             ])
         if isinstance(node.subject, ir.Receive):
-            form, _targets = self._receive_build(node, tail=True)
-            return form
+            return self._receive_form(node, tail=True)
         subject = self.expr_form(node.subject)
         clauses = []
         for c in node.cases:
             saved_scope = dict(self._scope)
             saved_taken = dict(self._taken)
             saved_defs = dict(self._defs)
-            patterns = self._case_patterns(c.pattern)
-            guard = [[self.expr_form(c.guard)]] if c.guard is not None else []
+            patterns, tp_guards = self._case_patterns(c.pattern)
+            guard = self._merge_guards(c.guard, tp_guards)
             body = self._branch_tail_body(c.body, c.line)
             self._scope = saved_scope
             self._taken = saved_taken
@@ -552,141 +556,6 @@ class _Gen:
         return (Atom("case"), node.line, subject, clauses)
 
     # --- statements ---
-
-    def stmt_form(self, stmt) -> tuple:
-        if isinstance(stmt, ir.Assign):
-            value = self.expr_form(stmt.value)
-            for name in _pattern_names(stmt.target):
-                self._drop_defs(name)  # an assignment shadows a function
-            pattern = self._pattern(stmt.target)
-            return (Atom("match"), stmt.line, pattern, value)
-        if isinstance(stmt, ir.Expr):
-            return self.expr_form(stmt.value)
-        if isinstance(stmt, ir.Def):
-            return self.def_form(stmt, self._bind_def(stmt.name, len(stmt.params)))
-        if isinstance(stmt, ir.NestedDef):
-            return self._nested_def_form(stmt)
-        if isinstance(stmt, (ir.If, ir.Match)):
-            target, case = self._case_value(stmt)
-            return (Atom("match"), stmt.line, _var(stmt.line, self._bind(target)), case)
-        raise EelError(f"cannot generate a statement for: {stmt!r}")
-
-    def def_form(self, stmt: ir.Def, name: Atom) -> tuple:
-        """`F = fun F(X) -> … end` — a named fun, so recursion works."""
-        line = stmt.line
-        self._later_defs.discard((stmt.name, len(stmt.params)))
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
-        param_forms = [_var(line, self._bind(p)) for p in stmt.params]
-        body = [self.stmt_form(s) for s in stmt.statements[:-1]]
-        body.append(self.tail_stmt_form(stmt.statements[-1]))
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
-        fun = (
-            Atom("named_fun"),
-            line,
-            name,
-            [(Atom("clause"), line, param_forms, [], body)],
-        )
-        return (Atom("match"), line, _var(line, name), fun)
-
-    def _nested_def_form(self, stmt: ir.NestedDef) -> tuple:
-        """A nested `def` — bind a name to a named_fun (recursion) plus decorators at once."""
-        line = stmt.line
-        if stmt.name in RESERVED_NAMES:
-            raise EelError(f"{line}: name {stmt.name!r} is reserved by the compiler")
-        self._drop_defs(stmt.name)  # a module/cell function name is shadowed by a variable
-        name = self._bind(stmt.name)
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
-        param_forms = [_var(line, self._bind(p)) for p in stmt.params]
-        body = [self.stmt_form(s) for s in stmt.statements[:-1]]
-        body.append(self.tail_stmt_form(stmt.statements[-1]))
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
-        value = (
-            Atom("named_fun"),
-            line,
-            name,
-            [(Atom("clause"), line, param_forms, [], body)],
-        )
-        for dec in reversed(stmt.decorators):
-            value = (Atom("call"), line,
-                     self._decorator_value(dec, shell=self._shell_mode), [value])
-        return (Atom("match"), line, _var(line, name), value)
-
-    def _receive_build(self, node, tail: bool) -> tuple:
-        """`match receive():` → an Erlang receive with clauses and, if present, an after branch.
-
-        Returns (form, branch targets) — the targets feed the "branches assign one variable" rule.
-        """
-        clauses = []
-        targets = []
-        for c in node.cases:
-            saved = (dict(self._scope), dict(self._taken), dict(self._defs))
-            patterns = self._case_patterns(c.pattern)
-            guard = [[self.expr_form(c.guard)]] if c.guard is not None else []
-            if tail:
-                body = self._branch_tail_body(c.body, c.line)
-            else:
-                c_target, branch_body, result = self._branch_body(c.body, c.line)
-                targets.append(c_target)
-                body = branch_body + [result]
-            self._scope, self._taken, self._defs = saved
-            for p in patterns:
-                clauses.append((Atom("clause"), c.line, [p], guard, body))
-
-        if node.after_timeout is None:
-            if not clauses:
-                raise EelError(f"{node.line}: receive without case clauses")
-            return (Atom("receive"), node.line, clauses), targets
-
-        timeout = self.expr_form(node.after_timeout)
-        saved = (dict(self._scope), dict(self._taken), dict(self._defs))
-        if tail:
-            after_body = self._branch_tail_body(node.after_body, node.line)
-        else:
-            a_target, a_body, a_result = self._branch_body(node.after_body, node.line)
-            targets.append(a_target)
-            after_body = a_body + [a_result]
-        self._scope, self._taken, self._defs = saved
-        return (Atom("receive"), node.line, clauses, timeout, after_body), targets
-
-    def _case_value(self, node):
-        if isinstance(node, ir.Match) and isinstance(node.subject, ir.Receive):
-            form, targets = self._receive_build(node, tail=False)
-            self._check_target(node.line, targets)
-            return targets[0], form
-        if isinstance(node, ir.If):
-            cond = self.expr_form(node.condition)
-            then_body = self._branch_tail(node.then_body, node.line)
-            else_body = self._branch_tail(node.else_body, node.line)
-            return (Atom("case"), node.line, cond, [
-                (Atom("clause"), node.line, [_atom(node.line, "true")], [], then_body),
-                (Atom("clause"), node.line, [_atom(node.line, "false")], [], else_body),
-            ])
-        if isinstance(node.subject, ir.Receive):
-            form, _targets = self._receive_build(node, tail=True)
-            return form
-        subject = self.expr_form(node.subject)
-        clauses = []
-        for c in node.cases:
-            saved_scope = dict(self._scope)
-            saved_taken = dict(self._taken)
-            saved_defs = dict(self._defs)
-            patterns = self._case_patterns(c.pattern)
-            guard = [[self.expr_form(c.guard)]] if c.guard is not None else []
-            body = self._branch_tail_body(c.body, c.line)
-            self._scope = saved_scope
-            self._taken = saved_taken
-            self._defs = saved_defs
-            for p in patterns:
-                clauses.append((Atom("clause"), c.line, [p], guard, body))
-        return (Atom("case"), node.line, subject, clauses)
 
     # --- statements ---
 
@@ -763,8 +632,8 @@ class _Gen:
             saved_scope = dict(self._scope)
             saved_taken = dict(self._taken)
             saved_defs = dict(self._defs)
-            patterns = self._case_patterns(c.pattern)
-            guard = [[self.expr_form(c.guard)]] if c.guard is not None else []
+            patterns, tp_guards = self._case_patterns(c.pattern)
+            guard = self._merge_guards(c.guard, tp_guards)
             if tail:
                 body = self._branch_tail_body(c.body, c.line)
             else:
@@ -815,8 +684,8 @@ class _Gen:
                 saved_scope = dict(self._scope)
                 saved_taken = dict(self._taken)
                 saved_defs = dict(self._defs)
-                patterns = self._case_patterns(c.pattern)  # binds the pattern variables
-                guard = [[self.expr_form(c.guard)]] if c.guard is not None else []
+                patterns, tp_guards = self._case_patterns(c.pattern)  # binds the pattern variables
+                guard = self._merge_guards(c.guard, tp_guards)
                 c_target, c_body, c_result = self._branch_body(c.body, c.line)
                 self._scope = saved_scope
                 self._taken = saved_taken
@@ -873,19 +742,97 @@ class _Gen:
             return any(self._has_bindings(p) for p in pat.patterns)
         return False
 
+    def _merge_guards(self, user_guard, tp_guards) -> list:
+        """The user guard and the type-pattern guards, ANDed in one guard sequence."""
+        seq = ([self.expr_form(user_guard)] if user_guard is not None else []) + list(tp_guards)
+        return [seq] if seq else []
+
     def _case_patterns(self, pattern):
+        """→ (pattern forms, guard expressions) — a type pattern adds a guard.
+
+        A type pattern (`int()`, `list()`, …) binds nothing: it becomes a fresh variable
+        and a guard BIF over it. Nested in a tuple/list/map pattern the guard is added
+        the same way.
+        """
         if isinstance(pattern, ir.OrPattern):
             if any(self._has_bindings(p) for p in pattern.patterns):
                 raise EelError(
                     f"{pattern.line}: or-pattern cannot bind variables"
                 )
+            if any(self._contains_type(p) for p in pattern.patterns):
+                raise EelError(
+                    f"{pattern.line}: a type pattern cannot be combined with |"
+                )
             out = []
             for p in pattern.patterns:
-                out.extend(self._case_patterns(p))
-            return out
-        return [self._pattern(pattern)]
+                out.extend(self._case_patterns(p)[0])
+            return out, []
+        form, guards = self._pattern_with_guards(pattern)
+        return [form], guards
+
+    def _contains_type(self, pat) -> bool:
+        if isinstance(pat, ir.TypePattern):
+            return True
+        if isinstance(pat, (ir.PList, ir.PTuple)):
+            return any(self._contains_type(i) for i in pat.items)
+        if isinstance(pat, ir.PMap):
+            return any(self._contains_type(v) for _, v in pat.items)
+        return False
+
+    def _pattern_with_guards(self, pat):
+        """A case pattern → (form, guard expressions); the only place type patterns live."""
+        if isinstance(pat, ir.TypePattern):
+            binder = self._fresh(pat.line, "_eel@tp")
+            guards = {
+                "int": "is_integer",
+                "float": "is_float",
+                "bool": "is_boolean",
+                "str": "is_binary",
+                "list": "is_list",
+                "tuple": "is_tuple",
+                "dict": "is_map",
+            }
+            check = _remote_call(pat.line, "erlang", guards[pat.checker], [binder])
+            return binder, [check]
+        if isinstance(pat, (ir.PList, ir.PTuple)):
+            forms, guards = [], []
+            for item in pat.items:
+                if isinstance(item, ir.PStar):
+                    forms.append(_var(item.line, self._bind(item.name)))
+                    continue
+                f, g = self._pattern_with_guards(item)
+                forms.append(f)
+                guards.extend(g)
+            if isinstance(pat, ir.PTuple):
+                return (Atom("tuple"), pat.line, forms), guards
+            return self._list_forms(pat, forms), guards
+        if isinstance(pat, ir.PMap):
+            fields, guards = [], []
+            for k, v in pat.items:
+                f, g = self._pattern_with_guards(v)
+                fields.append((Atom("map_field_exact"), pat.line, self.expr_form(k), f))
+                guards.extend(g)
+            return (Atom("map"), pat.line, fields), guards
+        if isinstance(pat, (ir.PName, ir.PStar, ir.Wildcard)):
+            return self._pattern(pat), []
+        return self._pattern(pat), []
+
+    def _list_forms(self, pat, item_forms) -> tuple:
+        """A list pattern's cons chain, built from item forms (a PStar tail last)."""
+        items = list(zip(pat.items, item_forms))
+        tail = None
+        if items and isinstance(items[-1][0], ir.PStar):
+            _, tail = items.pop()
+        form = tail if tail is not None else (Atom("nil"), pat.line)
+        for _, f in reversed(items):
+            form = (Atom("cons"), pat.line, f, form)
+        return form
 
     def _pattern(self, pat) -> tuple:
+        if isinstance(pat, ir.TypePattern):
+            raise EelError(
+                f"{pat.line}: a type pattern is only allowed in match/case"
+            )
         if isinstance(pat, ir.PName):
             return _var(pat.line, self._bind(pat.name))
         if isinstance(pat, ir.PTuple):
@@ -975,7 +922,12 @@ class _Gen:
             elif expr.name in self._scope:
                 callee = _var(expr.line, self._resolve(expr.name, expr.line))
             elif expr.name in self._imports:
-                module, fname = self._imports[expr.name]
+                entry = self._imports[expr.name]
+                if entry[0] != "fun":
+                    raise EelError(
+                        f"{expr.line}: {expr.name!r} is a module — call it as {expr.name}.function(...)"
+                    )
+                _, module, fname = entry
                 return (
                     Atom("call"), expr.line,
                     (Atom("remote"), expr.line,
@@ -1081,10 +1033,23 @@ class _Gen:
         raise EelError(f"{line}: unknown builtin {name}")
 
     def method_form(self, expr: ir.Method) -> tuple:
-        """An stdlib method: dispatch by name and receiver type at runtime."""
+        """An stdlib method: dispatch by name and receiver type at runtime.
+
+        ``u.f(...)`` where ``u`` is an ``import x as u`` alias is a remote call
+        ``x@y:f(...)`` — a variable of the same name shadows the import.
+        """
         line = expr.line
         name = expr.name
         arity = len(expr.args)
+        if (
+            isinstance(expr.receiver, ir.Var)
+            and expr.receiver.name not in self._scope
+            and expr.receiver.name in self._imports
+            and self._imports[expr.receiver.name][0] == "mod"
+        ):
+            module = self._imports[expr.receiver.name][1]
+            args = [self.expr_form(a) for a in expr.args]
+            return _remote_call(line, module, name, args)
         recv = self.expr_form(expr.receiver)
         args = [self.expr_form(a) for a in expr.args]
 

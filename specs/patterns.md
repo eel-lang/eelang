@@ -46,7 +46,7 @@ and checks) and the generator (forms).
 A type pattern takes no arguments; `case foo(x):` (any other pattern call) is a compile error
 listing the seven checkers: `int() float() bool() str() list() tuple() dict()`. `Ok(...)` with
 arguments is a compile error (no types in this release). `Timeout(ms)` is the timeout clause
-and only exists inside `match receive():`; elsewhere `Timeout` is the atom `timeout`.
+and only exists inside `match receive():`; the name `Timeout` is reserved everywhere else.
 
 ## Rules
 

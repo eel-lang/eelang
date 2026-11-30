@@ -1,0 +1,3 @@
+def main():
+    (Ok, x) = (Ok, 42)
+    print(x)
