@@ -1,0 +1,7 @@
+def main():
+    if 1 > 2:
+        print("a")
+    elif 3 > 2:
+        print("b")
+    else:
+        print("c")

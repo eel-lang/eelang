@@ -1,0 +1,7 @@
+def main():
+    print(42)
+    print(3.5)
+    print(-7)
+    print("hi")
+    print("")
+    print('ok')

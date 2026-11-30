@@ -1,0 +1,6 @@
+def main():
+    match 7:
+        case 1:
+            print("one")
+        case _:
+            print("other")
