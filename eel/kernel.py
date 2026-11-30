@@ -53,7 +53,9 @@ class Runner:
             # raises here instead): kill the running cell and drain its reply
             self.repl.interrupt(drain=True)
             return "error", "", "eel runtime error: interrupted"
-        printed = out.getvalue()
+        # Erlang's io:format turns a newline into CRLF on Windows; a stream
+        # message carries a plain newline
+        printed = out.getvalue().replace("\r\n", "\n")
         if status == "error":
             return "error", printed, f"eel runtime error: {value}"
         if only_definitions or value == "nil":
@@ -141,12 +143,30 @@ if __name__ == "__main__":
 
 
 def install_kernelspec() -> pathlib.Path:
-    """Write the kernelspec into the user's Jupyter data directory and return its path."""
+    """Write the kernelspec into the user's Jupyter data directory and return its path.
+
+    The kernel runs on this interpreter, with the package on `PYTHONPATH` (eel may be
+    used from a checkout) and Erlang's bin directory on `PATH` — Erlang is often
+    installed without being put on PATH.
+    """
     import json
+    import os
     import pathlib
     import sys
 
     from jupyter_core.paths import jupyter_data_dir
+
+    from .repl import erlang_bin
+
+    package_root = pathlib.Path(__file__).resolve().parent.parent
+    env = {"PYTHONPATH": os.pathsep.join(
+        [str(package_root)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
+    )}
+    directory_erl = erlang_bin()
+    if directory_erl is not None:
+        env["PATH"] = os.pathsep.join(
+            [str(directory_erl), os.environ.get("PATH", "")]
+        )
 
     directory = pathlib.Path(jupyter_data_dir()) / "kernels" / "eel"
     directory.mkdir(parents=True, exist_ok=True)
@@ -154,6 +174,7 @@ def install_kernelspec() -> pathlib.Path:
         "argv": [sys.executable, "-m", "eel.kernel", "-f", "{connection_file}"],
         "display_name": "Eel",
         "language": "python",
+        "env": env,
     }
     text = json.dumps(spec, indent=1) + chr(10)
     (directory / "kernel.json").write_text(text, encoding="utf-8")
