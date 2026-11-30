@@ -75,10 +75,10 @@ The first useful release is an eel → BEAM compiler for the language below.
   Imports: `from x.y import z as u` (a function, all arities) and `import x.y.z as u`
   (a module, calls `u.f(...)`); `as` may be omitted. Erlang's stdlib imports the same way:
   `from lists import reverse`.
-- **Basic operations.** `xs[0]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — as in Python:
-  negative indices; `len` of a string counts characters; `in` dispatches on the structure
-  (element for list/tuple, key for dict, substring for string); out-of-range indices and missing
-  keys crash the process.
+- **Basic operations.** `xs[0]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — mostly as in
+  Python: negative indices; `len` of a string counts characters; `in` dispatches on the
+  structure (element for list/tuple, key for dict, substring for string); out-of-range indices
+  and missing keys crash the process. `in` compares strictly, not by `==` (a deviation).
 - **print.** `print(x)` writes to stdout with Python-like display, returns `nil`.
 
 ## Deviations from Python
@@ -100,6 +100,9 @@ Each one is a documented decision, enforced by a differential or rejection test:
 9. A failed pattern match, a missing key, an out-of-range index crash the process (Python
    raises; eel has no exceptions).
 10. `match x, y:` matches a pair of values; type patterns (`list()`, …) exist only in eel.
+11. `y in x` compares **strictly**: lists and tuples use `=:=` (`1.0 in [1]` is false),
+    dict keys use `maps:is_key`. Python uses `==`. Exact Python membership is not a goal;
+    the strict rule matches how eel patterns compare.
 
 ## Technical notes
 

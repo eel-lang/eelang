@@ -819,3 +819,22 @@ def test_decorator_must_be_arity_one():
     ]:
         with pytest.raises(EelError, match="decorator"):
             compile_source(src, "src/m.eel", "m")
+
+
+def test_in_is_strict():
+    """`in` compares strictly (=:= / maps:is_key) — a deliberate deviation from Python
+    (specs/goal-and-requirements.md, deviation 11)."""
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    src = tmp / "src"
+    src.mkdir()
+    (src / "m.eel").write_text(
+        "def f():\n"
+        "    (1.0 in [1], 1 in [1.0], 1 in (1.0,), 1 in {1.0: 'a'}, 1 in {1: 'a'}, 'ab' in 'xaby')\n"
+    )
+    cli_build(tmp)
+    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
+    out = subprocess.run(
+        [ERL, "-noshell", "-pa", str(ebin), "-eval", 'io:format("~p~n", [m:f()]), halt().'],
+        capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == "{false,false,false,false,true,true}"

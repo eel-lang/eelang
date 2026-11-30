@@ -113,8 +113,9 @@ A pattern binds names and checks the value: names (lowercase), `_`, literals, at
   `eel_rt` (int and float; division by zero crashes). `==` compares like Python (`1 == 1.0`
   is true); comparing values of different types crashes the process (in a guard: false).
   `is`/`is not` are compile errors. `|=` merges maps (`maps:merge`).
-- `xs[i]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — as in Python, dispatched on the
-  runtime type by `eel_rt`:
+- `xs[i]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — dispatched on the
+  runtime type by `eel_rt` (Python semantics, with one deliberate deviation: `in`
+  compares strictly — see the deviations list):
 
   | Write | List | Tuple | Dict | String |
   |---|---|---|---|---|
