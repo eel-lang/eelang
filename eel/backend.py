@@ -537,12 +537,15 @@ class _Gen:
         )
 
     def decorated_def_forms(self, stmt: ir.Def) -> list:
-        """Shell mode: a placeholder through the process dictionary plus the decorators."""
+        """Shell mode: a placeholder through persistent_term plus the decorators.
+
+        persistent_term, not the process dictionary: a cell evaluates in its own
+        process now, so per-process state would not survive it."""
         line = stmt.line
         arity = len(stmt.params)
         name = self._bind_def(stmt.name, arity)
         key = self._key_form(line, "eel", stmt.name, arity)
-        get_call = _remote_call(line, "erlang", "get", [key])
+        get_call = _remote_call(line, "persistent_term", "get", [key])
         params = [_var(line, f"P{i}") for i in range(arity)]
         placeholder_body = (Atom("call"), line, get_call, list(params))
         placeholder = (
@@ -565,7 +568,7 @@ class _Gen:
         decorated = raw
         for dec in reversed(stmt.decorators):
             decorated = (Atom("call"), line, self._decorator_value(dec, shell=True), [decorated])
-        put = _remote_call(line, "erlang", "put", [key, decorated])
+        put = _remote_call(line, "persistent_term", "put", [key, decorated])
         return [(Atom("match"), line, _var(line, name), placeholder), put]
 
     # --- statements ---
@@ -656,6 +659,49 @@ class _Gen:
         self._restore(pre)
         return (Atom("case"), line, subject, clauses)
 
+    def _join_slots(self, pre, results, live, line) -> list:
+        """The live names a mid-body branch must join: (name, fresh version) pairs; the
+        fresh names are already bound into the post-branch environment."""
+        slots = []
+        for name in sorted(live):
+            versions = [r[2][0].get(name) for r in results]
+            if all(v is None for v in versions):
+                if name not in pre[0] and not self._is_callable_global(name):
+                    raise EelError(
+                        f"{line}: {name!r} is read after this branch but never assigned"
+                    )
+                continue  # untouched: the pre-branch version lives on
+            if any(v is None for v in versions) and name not in pre[0]:
+                raise EelError(
+                    f"{line}: {name!r} is assigned only in some branches "
+                    "and may be unbound after"
+                )
+            fresh = self._allocate(name)
+            self._scope[name] = fresh
+            slots.append((name, fresh))
+        return slots
+
+    def _slot_tail(self, env, pre, slots, line) -> list:
+        """The forms a branch ends with: the slot names' versions — a bare value for one,
+        a tuple for several."""
+        if not slots:
+            return []
+        if len(slots) == 1:
+            name, _ = slots[0]
+            return [_var(line, env[0].get(name) or pre[0][name])]
+        return [
+            (Atom("tuple"), line, [_var(line, env[0].get(n) or pre[0][n]) for n, _ in slots])
+        ]
+
+    def _join_wrap(self, slots, form, line) -> tuple:
+        """Match the join result into the fresh names: a match form, or the case itself."""
+        if not slots:
+            return form
+        if len(slots) == 1:
+            return (Atom("match"), line, _var(line, slots[0][1]), form)
+        pattern = (Atom("tuple"), line, [_var(line, fresh) for _, fresh in slots])
+        return (Atom("match"), line, pattern, form)
+
     def _join_branch(self, node, live) -> tuple:
         """A branch in the middle of a body. Every branch falls through and ends with the
         live names' current versions; the case value is matched into fresh names.
@@ -687,43 +733,16 @@ class _Gen:
             forms = self._gen_block(body, live)
             results.append((patterns, guard, self._snapshot(), forms))
         self._restore_branch(pre)
-        slots = []
-        for name in sorted(live):
-            versions = [r[2][0].get(name) for r in results]
-            if all(v is None for v in versions):
-                if name not in pre[0] and not self._is_callable_global(name):
-                    raise EelError(
-                        f"{line}: {name!r} is read after this branch but never assigned"
-                    )
-                continue  # untouched: the pre-branch version lives on
-            if any(v is None for v in versions) and name not in pre[0]:
-                raise EelError(
-                    f"{line}: {name!r} is assigned only in some branches "
-                    "and may be unbound after"
-                )
-            fresh = self._allocate(name)
-            self._scope[name] = fresh
-            slots.append((name, fresh))
+        slots = self._join_slots(pre, results, live, line)
         clause_forms = []
         for patterns, guard, env, forms in results:
-            if slots:
-                tail = [
-                    (Atom("tuple"), line, [_var(line, env[0].get(n) or pre[0][n]) for n, _ in slots])
-                    if len(slots) > 1
-                    else _var(line, env[0].get(slots[0][0]) or pre[0][slots[0][0]])
-                ]
-            else:
-                tail = []
-            body = forms + tail or [(Atom("atom"), line, Atom("nil"))]
+            body = forms + self._slot_tail(env, pre, slots, line) or [
+                (Atom("atom"), line, Atom("nil"))
+            ]
             for p in patterns:
                 clause_forms.append((Atom("clause"), line, [p], guard, body))
         case = (Atom("case"), line, subject, clause_forms)
-        if not slots:
-            return case
-        if len(slots) == 1:
-            return (Atom("match"), line, _var(line, slots[0][1]), case)
-        pattern = (Atom("tuple"), line, [_var(line, fresh) for _, fresh in slots])
-        return (Atom("match"), line, pattern, case)
+        return self._join_wrap(slots, case, line)
 
     def _receive_form(self, node, live: set) -> tuple:
         """`match receive():` → an Erlang receive; `case Timeout(ms):` → the after branch.
@@ -744,35 +763,13 @@ class _Gen:
             forms = self._gen_block(node.after_body, live)
             results.append((None, None, self._snapshot(), forms))
         self._restore_branch(pre)
-        slots = []
-        for name in sorted(live):
-            versions = [r[2][0].get(name) for r in results]
-            if all(v is None for v in versions):
-                if name not in pre[0] and not self._is_callable_global(name):
-                    raise EelError(
-                        f"{line}: {name!r} is read after this branch but never assigned"
-                    )
-                continue
-            if any(v is None for v in versions) and name not in pre[0]:
-                raise EelError(
-                    f"{line}: {name!r} is assigned only in some branches "
-                    "and may be unbound after"
-                )
-            fresh = self._allocate(name)
-            self._scope[name] = fresh
-            slots.append((name, fresh))
+        slots = self._join_slots(pre, results, live, line)
         clauses = []
         after_body = None
         for patterns, guard, env, forms in results:
-            if slots:
-                tail = [
-                    (Atom("tuple"), line, [_var(line, env[0].get(n) or pre[0][n]) for n, _ in slots])
-                    if len(slots) > 1
-                    else _var(line, env[0].get(slots[0][0]) or pre[0][slots[0][0]])
-                ]
-            else:
-                tail = []
-            body = forms + tail or [(Atom("atom"), line, Atom("nil"))]
+            body = forms + self._slot_tail(env, pre, slots, line) or [
+                (Atom("atom"), line, Atom("nil"))
+            ]
             if patterns is None:
                 after_body = body  # the Timeout branch
                 continue
@@ -785,12 +782,7 @@ class _Gen:
             if not clauses:
                 raise EelError(f"{line}: receive without case clauses")
             form = (Atom("receive"), line, clauses)
-        if not slots:
-            return form
-        if len(slots) == 1:
-            return (Atom("match"), line, _var(line, slots[0][1]), form)
-        pattern = (Atom("tuple"), line, [_var(line, fresh) for _, fresh in slots])
-        return (Atom("match"), line, pattern, form)
+        return self._join_wrap(slots, form, line)
 
     # --- statements ---
 
@@ -875,9 +867,10 @@ class _Gen:
         if expr is None:
             return
         if isinstance(expr, (ir.Call, ir.Method, ir.RemoteCall, ir.Lambda,
-                             ir.ListComp, ir.DictComp, ir.Merge)):
+                             ir.ListComp, ir.DictComp, ir.Merge,
+                             ir.Compare, ir.Subscript, ir.IfExp)):
             raise EelError(
-                f"{expr.line}: a guard cannot compute — move the call into the branch body"
+                f"{expr.line}: a guard cannot compute — move it into the branch body"
             )
         if isinstance(expr, ir.BinOp):
             if expr.op not in self._GUARD_BINOPS:
@@ -1592,7 +1585,7 @@ def calls_of(function) -> list:
         if e is None:
             return
         if isinstance(e, ir.Call):
-            out.append((e.name, len(e.args), e.line))
+            out.append(("call", e.name, len(e.args), e.line))
             for a in e.args:
                 walk(a)
         elif isinstance(e, (ir.Tuple, ir.List)):
@@ -1611,6 +1604,8 @@ def calls_of(function) -> list:
             for v in e.operands:
                 walk(v)
         elif isinstance(e, ir.Method):
+            if isinstance(e.receiver, ir.Var):
+                out.append(("method", e.receiver.name, e.name, len(e.args), e.line))
             walk(e.receiver)
             for a in e.args:
                 walk(a)

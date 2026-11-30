@@ -82,6 +82,9 @@ def _ebin(root) -> "pathlib.Path":
     return root / "build" / "dev" / "erlang" / root.name / "ebin"
 
 
+_MODULE_NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@"
+
+
 def _run(args) -> int:
     """`eel run DIR MODULE FUNCTION [ARG …]` — build, then call the function with erl."""
     import shutil
@@ -90,10 +93,20 @@ def _run(args) -> int:
     from .compiler import build
     from .errors import EelError
 
+    if not args.module or not all(c in _MODULE_NAME for c in args.module):
+        print(f"eel: invalid module name {args.module!r}", file=sys.stderr)
+        return 1
+    if not args.function or not all(c in _MODULE_NAME and not c.isupper() for c in args.function):
+        print(f"eel: invalid function name {args.function!r}", file=sys.stderr)
+        return 1
     try:
         build(args.dir, daemon=not args.no_daemon, force=args.force)
     except EelError as exc:
         print(f"eel: {exc}", file=sys.stderr)
+        return 1
+    ebin = _ebin(args.dir)
+    if not (ebin / f"{args.module}.beam").exists():
+        print(f"eel: no module {args.module!r} in {args.dir}", file=sys.stderr)
         return 1
     erl = shutil.which("erl")
     if erl is None:
@@ -126,6 +139,9 @@ def _shell(args) -> int:
         while True:
             try:
                 line = input("eel> ")
+            except KeyboardInterrupt:
+                print("interrupted", file=sys.stderr)
+                continue
             except EOFError:
                 print()
                 return 0
@@ -143,9 +159,18 @@ def _shell(args) -> int:
                 continue
             if not forms:
                 continue
-            status, value = repl.eval_forms(forms)
+            try:
+                status, value = repl.eval_forms(forms)
+            except KeyboardInterrupt:
+                # the blocked cell dies, its bindings stay, the session survives
+                repl.interrupt(drain=True)
+                print("interrupted", file=sys.stderr)
+                continue
             if status == "error":
-                print(f"eel: {value}", file=sys.stderr)
+                if value == "interrupted":
+                    print("interrupted", file=sys.stderr)
+                else:
+                    print(f"eel: {value}", file=sys.stderr)
             elif not only_definitions and value != "nil":
                 print(value)
     finally:

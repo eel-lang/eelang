@@ -76,7 +76,13 @@ def snake_case(name: str) -> str:
 def parse_module(source: str, path: str, name: str) -> ir.Module:
     source = rewrite_dict_targets(source)
     toks = _SourceChars(source)
-    tree = ast.parse(source)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        # the error contract: `eel: path:line: text`, never a Python traceback (REVIEW §1.4)
+        raise EelError(
+            f"{path}:{exc.lineno or 0}: {exc.msg}"
+        ) from exc
     imports = _collect_imports(tree)
 
     functions = []

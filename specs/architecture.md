@@ -110,8 +110,10 @@ A pattern binds names and checks the value: names (lowercase), `_`, literals, at
 
 - `+` adds numbers and concatenates two strings or two lists; anything else crashes.
   `- * /` — as in Erlang; `/` is float division. `// % **` — Python semantics through
-  `eel_rt` (int and float; division by zero crashes). `==` compares like Python (`1 == 1.0`
-  is true); comparing values of different types crashes the process (in a guard: false).
+  `eel_rt` (int and float; division by zero crashes). `==`/`!=` are total, as in Python:
+  `1 == 1.0` is true, mixed types are simply unequal (`1 == "a"` is false). Ordering
+  comparisons (`< <= > >=`) of values of different types crash the process (in a guard:
+  false).
   `is`/`is not` are compile errors. `|=` merges maps (`maps:merge`).
 - `xs[i]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — dispatched on the
   runtime type by `eel_rt` (Python semantics, with one deliberate deviation: `in`

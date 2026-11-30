@@ -110,28 +110,16 @@ def test_print_can_be_shadowed():
 
 
 def test_print_in_notebook():
-    from IPython.core.interactiveshell import InteractiveShell
-    from IPython.utils.capture import capture_output
-    import eel.notebook as nb
+    from eel.kernel import Runner
 
-    shell = InteractiveShell.instance()
-    nb.load_ipython_extension(shell)
+    runner = Runner()
     try:
-        with capture_output() as out:
-            shell.run_cell('print("hi")')
         # neither the cell value (nil) nor any extra noise
-        assert out.stdout.strip() == "hi"
-
-        with capture_output() as out:
-            shell.run_cell("print([1, 2])")
-        assert out.stdout.strip() == "[1, 2]"
-
-        with capture_output() as out:
-            shell.run_cell("x = 5")
-        assert out.stdout.strip() == "5"
+        assert runner.run('print("hi")') == ("ok", "hi\n", "")
+        assert runner.run("print([1, 2])") == ("ok", "[1, 2]\n", "")
+        assert runner.run("x = 5") == ("ok", "", "5")
     finally:
-        nb.unload_ipython_extension(shell)
-        InteractiveShell.clear_instance()
+        runner.close()
 
 
 def test_print_order_in_repl(capsys):

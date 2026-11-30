@@ -1,5 +1,0 @@
-{
- "argv": ["python", "-m", "eel.kernel", "-f", "{connection_file}"],
- "display_name": "Eel",
- "language": "python"
-}

@@ -64,9 +64,17 @@ class Session:
         line = tree.body[0].lineno if tree.body else 1
         stmts = frontend._normalize(tuple(stmts), True, line)
         forms = []
-        for stmt in stmts:
+        for i, stmt in enumerate(stmts):
             if isinstance(stmt, ir.Def) and stmt.decorators:
                 forms.extend(self._gen.decorated_def_forms(stmt))
+                continue
+            rest = stmts[i + 1:]
+            if isinstance(stmt, (ir.If, ir.Match)) and not rest:
+                forms.append(self._gen._tail_branch(stmt))
+            elif isinstance(stmt, (ir.If, ir.Match)):
+                forms.append(
+                    self._gen._join_branch(stmt, backend._live_after(rest, set()))
+                )
             else:
                 forms.append(self._gen.stmt_form(stmt))
         return forms, last_is_definition

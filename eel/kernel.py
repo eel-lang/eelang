@@ -45,8 +45,14 @@ class Runner:
         if not forms:
             return "ok", "", ""
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            status, value = self.repl.eval_forms(forms)
+        try:
+            with contextlib.redirect_stdout(out):
+                status, value = self.repl.eval_forms(forms)
+        except KeyboardInterrupt:
+            # the signal itself never reaches the REPL (the kernel's default handler
+            # raises here instead): kill the running cell and drain its reply
+            self.repl.interrupt(drain=True)
+            return "error", "", "eel runtime error: interrupted"
         printed = out.getvalue()
         if status == "error":
             return "error", printed, f"eel runtime error: {value}"
@@ -78,6 +84,17 @@ def _kernel_class():
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.runner = Runner()
+            # The app's SIGINT handler raises KeyboardInterrupt in the main thread — the
+            # blocked shell thread would never see it. Route the interrupt into the REPL
+            # instead: the running cell's process dies, its reply reports the interrupt,
+            # and the session survives. `__init__` runs on the main thread, after the
+            # app has installed its own handler.
+            import signal
+
+            signal.signal(signal.SIGINT, self._sigint)
+
+        def _sigint(self, _signum, _frame):
+            self.runner.repl.interrupt()
 
         def do_execute(self, code, silent, store_history=True,
                        user_expressions=None, allow_stdin=False):

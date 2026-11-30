@@ -67,3 +67,48 @@ def test_shell_keeps_state_and_reports_errors():
 def test_shell_prints_nothing_for_definitions():
     out = _cli("shell", stdin="def f(x):\n    x + 1\nquit\n")
     assert "#Fun" not in out.stdout
+
+
+def test_a_python_syntax_error_is_a_clean_compile_error():
+    root = _project({"bad": "def f(x):\n    x +\n"})
+    out = _cli("build", str(root), check=False)
+    assert out.returncode == 1
+    assert out.stderr.startswith("eel: ")
+    assert "SyntaxError" not in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+def test_a_directory_without_src_is_an_error(tmp_path):
+    out = _cli("build", str(tmp_path), check=False)
+    assert out.returncode == 1
+    assert out.stderr.startswith("eel: ")
+    assert "src/" in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+@pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+def test_shell_sigint_interrupts_the_cell_and_survives():
+    import os
+    import signal
+    import time
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "eel", "shell"],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        # a cell that blocks in a selective receive
+        proc.stdin.write("match receive():\n    case 1:\n        'one'\n    case _:\n        0\n")
+        proc.stdin.flush()
+        time.sleep(1.0)
+        os.kill(proc.pid, signal.SIGINT)
+        time.sleep(0.5)
+        proc.stdin.write("40 + 2\n")
+        proc.stdin.write("quit\n")
+        proc.stdin.flush()
+        out, err = proc.communicate(timeout=60)
+        assert "interrupted" in err, err
+        assert any(line.endswith("eel> 42") for line in out.splitlines()), out
+    finally:
+        proc.kill()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ class ErlangRepl:
             ["escript", str(ESCRIPT), str(runtime_src)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
         )
@@ -36,12 +37,15 @@ class ErlangRepl:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                raise RuntimeError("repl process exited")
+                stderr = self.proc.stderr.read().strip() if self.proc.stderr else ""
+                raise RuntimeError("repl process exited" + (f": {stderr}" if stderr else ""))
             if line.startswith("OUT "):
                 # whatever the cell printed goes to stdout before the value
                 sys.stdout.write(base64.b64decode(line[4:]).decode("utf-8"))
                 sys.stdout.flush()
                 continue
+            if line.startswith("INT no cell running"):
+                continue  # a stale interrupt reply — nothing was running
             return line.rstrip("\n")
 
     def eval_forms(self, forms: list) -> tuple[str, str]:
@@ -50,11 +54,27 @@ class ErlangRepl:
         What `print` printed is written to stdout before the value is returned.
         """
         line = self._send(forms)
+        if line.startswith("INT"):
+            # an interrupt killed this very cell — the session is alive
+            return "error", "interrupted"
         if line.startswith("OK "):
             return "ok", line[3:]
         if line.startswith("ERR "):
             return "error", line[4:]
         raise RuntimeError(f"unexpected repl reply: {line!r}")
+
+    def interrupt(self, drain: bool = False) -> None:
+        """Kill the running cell (its process dies, the bindings stay at the pre-cell
+        state). With `drain`, the escript's `INT` reply is consumed here — for callers
+        with no concurrent reader (the shell); the kernel's signal handler leaves the
+        reply for the blocked `eval_forms`, which reports the interruption."""
+        try:
+            self.proc.stdin.write(term_to_erlang(Atom("$interrupt")) + ".\n")
+            self.proc.stdin.flush()
+        except OSError:
+            return
+        if drain:
+            self.proc.stdout.readline()
 
     def pp(self, form) -> str:
         """The Erlang source of a form (through erl_pp), for printing the equivalent."""
@@ -64,6 +84,10 @@ class ErlangRepl:
         return base64.b64decode(line[3:]).decode("utf-8")
 
     def close(self) -> None:
+        try:
+            shutil.rmtree(self._runtime_dir, ignore_errors=True)
+        except OSError:
+            pass
         try:
             self.proc.stdin.close()
         except OSError:

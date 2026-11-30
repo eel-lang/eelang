@@ -144,3 +144,87 @@ def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch)
     finally:
         kc.stop_channels()
         km.shutdown_kernel(now=True)
+
+
+@needs_erl
+def test_interrupt_kills_the_cell_but_not_the_session(runner):
+    import threading
+    import time
+
+    # a cell that blocks forever in a receive
+    forms, _ = runner.session.compile("match receive():\n    case 1:\n        'one'\n    case _:\n        0\n")
+    result = {}
+
+    def evaluate():
+        result["reply"] = runner.repl.eval_forms(forms)
+
+    thread = threading.Thread(target=evaluate)
+    thread.start()
+    time.sleep(0.5)
+    runner.repl.interrupt()          # like the kernel's SIGINT handler: write, no drain
+    thread.join(30)
+    assert not thread.is_alive()
+    assert result["reply"] == ("error", "interrupted")
+    # the session survived: a fresh cell still evaluates
+    assert runner.run("40 + 2")[2] == "42"
+
+
+@needs_erl
+def test_interrupt_with_no_cell_running_is_harmless(runner):
+    runner.repl.interrupt()          # the reply is drained by the next evaluation
+    assert runner.run("1 + 1")[2] == "2"
+
+
+@needs_erl
+def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
+    """A real SIGINT to the kernel process kills the running cell, not the kernel."""
+    pytest.importorskip("jupyter_client")
+    import os
+    import queue
+    import signal
+    import time
+
+    from jupyter_client.manager import KernelManager
+
+    from platform_support import ROOT
+
+    monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "jupyter"))
+    from eel.kernel import install_kernelspec
+
+    install_kernelspec()
+    environ = dict(os.environ, PYTHONPATH=str(ROOT))
+    km = KernelManager(kernel_name="eel")
+    km.start_kernel(env=environ)
+    kc = km.client()
+    kc.start_channels()
+    kc.wait_for_ready(timeout=120)
+
+    def drain(msg_id, timeout=30):
+        messages = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                msg = kc.get_iopub_msg(timeout=5)
+            except queue.Empty:
+                continue
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            kind = msg["msg_type"]
+            if kind == "stream":
+                messages.append(("stream", msg["content"]["name"], msg["content"]["text"]))
+            elif kind == "execute_result":
+                messages.append(("result", msg["content"]["data"]["text/plain"]))
+            elif kind == "status" and msg["content"]["execution_state"] == "idle":
+                return messages
+        return messages
+
+    try:
+        msg_id = kc.execute("match receive():\n    case 1:\n        'one'\n    case _:\n        0\n")
+        time.sleep(1.0)
+        os.kill(km.provisioner.process.pid, signal.SIGINT)
+        messages = drain(msg_id)
+        assert any(m[0] == "stream" and "interrupted" in m[2] for m in messages), messages
+        assert ("result", "42") in drain(kc.execute("21 * 2"))  # the session survived
+    finally:
+        kc.stop_channels()
+        km.shutdown_kernel(now=True)

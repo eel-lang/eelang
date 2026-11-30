@@ -23,7 +23,7 @@ RUNTIME = pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl"
 PROTOCOL = 2
 
 #: The build-artefact format version: bump it and the old manifest is invalidated.
-BUILD_FORMAT = 1
+BUILD_FORMAT = 2
 
 #: Sources that affect the build result: their hash invalidates the manifest.
 _BUILDER_SOURCES = (
@@ -369,28 +369,42 @@ def _with_dependents(changed: set, entries: dict) -> set:
         result |= more
 
 
-def _check_cross_module_calls(sources: dict, entries: dict) -> None:
-    """A call of a project module's function is checked against the export index."""
-    for name, (path, source_path, source) in sources.items():
-        try:
-            module = parse_source(source, str(source_path), name)
-        except EelError:
-            continue  # the compile step reports it
+def _check_cross_module_calls(parsed: dict, entries: dict) -> None:
+    """A call of a project module's function is checked against the export index:
+    both `from a import f` → `f(...)` and `import a as u` → `u.f(...)`.
+
+    ``parsed`` — {name: ir.Module}, one parse per module per build."""
+    for name, module in parsed.items():
+        source_path = entries[name]["source"]
         for f in module.functions:
-            for call, arity, line in backend.calls_of(f):
-                for alias, entry in module.imports.items():
-                    if entry[0] != "fun":
+            for record in backend.calls_of(f):
+                if record[0] == "call":
+                    _, call, arity, line = record
+                    for entry in module.imports.values():
+                        if entry[0] != "fun" or entry[1] not in entries:
+                            continue
+                        if entry[2] != call:
+                            continue
+                        _check_export(entries[entry[1]], entry[1], call, arity,
+                                      source_path, line)
+                else:
+                    _, receiver, call, arity, line = record
+                    entry = module.imports.get(receiver)
+                    if entry is None or entry[0] != "mod" or entry[1] not in entries:
                         continue
-                    target = entry[1]
-                    if target not in entries or entry[2] != call:
-                        continue
-                    have = entries[target]["exports"].get(call, [])
-                    if arity not in have:
-                        listing = ", ".join(f"{call}/{a}" for a in have) or "none"
-                        raise EelError(
-                            f"{source_path}:{line}: module {target} has no function "
-                            f"{call}/{arity} (has: {listing})"
-                        )
+                    _check_export(entries[entry[1]], entry[1], call, arity,
+                                  source_path, line)
+
+
+def _check_export(target_entry: dict, module: str, call: str, arity: int,
+                  source_path: str, line: int) -> None:
+    have = target_entry["exports"].get(call, [])
+    if arity not in have:
+        listing = ", ".join(f"{call}/{a}" for a in have) or "none"
+        raise EelError(
+            f"{source_path}:{line}: module {module} has no function "
+            f"{call}/{arity} (has: {listing})"
+        )
 
 
 def _compile_runtime(source: str, ebin: str, daemon: bool) -> None:
@@ -420,6 +434,8 @@ def build(
     """
     root = pathlib.Path(root).resolve()
     src = root / "src"
+    if not src.is_dir():
+        raise EelError(f"no src/ directory in {root}")
     app = root.name
     out = root / "build" / "dev" / "erlang" / app
     artefacts = out / "_eel_artefacts"
@@ -440,10 +456,12 @@ def build(
     current = {}
     jobs = []
     entries = {}
+    parsed = {}
     for name in modules:
         path, source_path, source = sources[name]
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        module = parse_source(source, str(source_path), name)
+        module = parse_source(source, str(source_path), name)   # one parse per module per build
+        parsed[name] = module
         imports = _project_deps(module, sources)
         exports = {f.name: sorted({len(g.params) for g in module.functions if g.name == f.name})
                    for f in module.functions}
@@ -464,15 +482,15 @@ def build(
 
     for name in modules:
         if name in changed:
-            path, source_path, source = sources[name]
-            forms = compile_source(source, str(source_path), name)
+            _, source_path, _ = sources[name]
+            forms = backend.module_forms(parsed[name])
             jobs.append((name, forms, str(source_path)))
             if dump_forms:
                 (artefacts / f"{name}.abstr").write_text(
                     "".join(term_to_erlang(form) + ".\n" for form in forms)
                 )
 
-    _check_cross_module_calls(sources, entries)
+    _check_cross_module_calls(parsed, entries)
 
     for gone in sorted(set(previous) - set(current)):   # the module was removed or renamed
         for stale in (ebin / f"{gone}.beam", ebin / f"{gone}.erl", artefacts / f"{gone}.abstr"):

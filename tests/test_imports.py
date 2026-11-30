@@ -130,3 +130,20 @@ def test_two_module_build_after_rename():
         capture_output=True, text=True, check=True,
     )
     assert out.stdout.strip() == "42"
+
+
+def test_module_alias_call_is_checked():
+    root = _project({
+        "a": "def f(x):\n    x\n",
+        "b": "import a as u\ndef g(x):\n    u.f(x, x)\n",
+    })
+    with pytest.raises(EelError, match=r"module a has no function f/2 \(has: f/1\)"):
+        build(root, daemon=False)
+
+
+def test_module_alias_call_with_right_arity_passes():
+    root = _project({
+        "a": "def f(x):\n    x\n",
+        "b": "import a as u\ndef g(x):\n    u.f(x)\n",
+    })
+    build(root, daemon=False)  # no error

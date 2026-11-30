@@ -95,11 +95,13 @@ Each one is a documented decision, enforced by a differential or rejection test:
    functions (Python keeps the last).
 6. Capture is by value; rebinding a captured name is a compile error.
 7. `match..case` with a single branch is a compile error — use `=`.
-8. Comparison of values of different types crashes the process (in a guard: false); Python
-   orders types.
+8. Ordering comparisons (`< <= > >=`) of values of different types crash the process (in a
+   guard: false); `==`/`!=` are total — mixed types are simply unequal, as in Python.
 9. A failed pattern match, a missing key, an out-of-range index crash the process (Python
    raises; eel has no exceptions).
 10. `match x, y:` matches a pair of values; type patterns (`list()`, …) exist only in eel.
+12. `True`/`False`/`None` are atoms, so arithmetic on them (`True + 1`) crashes instead of
+    Python's bool arithmetic.
 11. `y in x` compares **strictly**: lists and tuples use `=:=` (`1.0 in [1]` is false),
     dict keys use `maps:is_key`. Python uses `==`. Exact Python membership is not a goal;
     the strict rule matches how eel patterns compare.

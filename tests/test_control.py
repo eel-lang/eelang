@@ -251,3 +251,37 @@ def test_atom_pattern_mismatch_crashes():
     )
     assert out.returncode != 0
     assert "badmatch" in out.stderr
+
+
+def test_guard_with_computations_is_rejected():
+    for source in [
+        "def f(xs):\n    match xs:\n        case x if 1 in x:\n            1\n        case _:\n            0\n",
+        "def f(xs):\n    match xs:\n        case x if xs[0] > 0:\n            1\n        case _:\n            0\n",
+        "def f(c):\n    match c:\n        case x if 1 if x else 2:\n            1\n        case _:\n            0\n",
+    ]:
+        with pytest.raises(EelError, match="a guard cannot compute"):
+            compile_source(source, "src/m.eel", "m")
+
+
+@pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+def test_equality_is_total_like_python():
+    src = (
+        "def f():\n"
+        "    (1 == 1.0, 1 == 'a', 'a' == 'a', [] == (), 1 != 'a')\n"
+    )
+    assert _run(src, "f()") == "{true,false,true,false,true}"
+
+
+@pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+def test_ordering_of_mixed_types_crashes():
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    (tmp / "src").mkdir()
+    (tmp / "src" / "m.eel").write_text("def f():\n    1 < 'a'\n")
+    cli_build(tmp)
+    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
+    out = subprocess.run(
+        [ERL, "-noshell", "-pa", str(ebin), "-eval", 'm:f(), halt().'],
+        capture_output=True, text=True,
+    )
+    assert out.returncode != 0
+    assert "bad_compare" in out.stderr
