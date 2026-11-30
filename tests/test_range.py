@@ -37,7 +37,7 @@ def _function_names(source: str, name: str = "m") -> list:
 
 def test_range_arities_become_start_stop_step():
     body = _body("def m():\n    range(5)\n")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_range"))
+    assert body[2] == (Atom("remote"), 2, (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("range")))
     assert body[3] == [ZERO, (Atom("integer"), 2, 5), ONE]
 
     body = _body("def m(a):\n    range(2, a)\n")
@@ -47,9 +47,9 @@ def test_range_arities_become_start_stop_step():
     assert body[3] == [ZERO, (Atom("var"), 2, Atom("A")), (Atom("integer"), 2, 3)]
 
 
-def test_helper_emitted_on_demand():
-    assert _function_names("def m():\n    range(3)\n")[1:] == [Atom("eel_range")]
-    assert _function_names("def m(x):\n    x\n") == [Atom("m")]
+def test_no_helpers_are_generated():
+    # range lives in eel_rt: the module carries only its own functions
+    assert _function_names("def m():\n    range(3)\n") == [Atom("m")]
 
 
 def test_arity_errors():
@@ -107,7 +107,7 @@ def test_semantics_in_erl():
 
 def test_range_can_be_shadowed():
     src = "def range(n):\n    n * 2\n\ndef m():\n    range(21)\n"
-    assert Atom("eel_range") not in _function_names(src)
+    assert _function_names(src) == [Atom("range"), Atom("m")]
     tmp = pathlib.Path(tempfile.mkdtemp())
     (tmp / "src").mkdir()
     (tmp / "src" / "m.eel").write_text(src)

@@ -101,11 +101,10 @@ def test_module_semantics():
         '            "done"\n'
         "    down(n)\n"
         "\n"
-        "def captured():\n"
+        "def captured_ok():\n"
         "    y = 1\n"
         "    def f(x):\n"
         "        x + y\n"
-        "    y = 100\n"
         "    f(1)\n"
         "\n"
         "def rebind():\n"
@@ -133,10 +132,31 @@ def test_module_semantics():
         "    f(0)\n"
     )
     assert _run(ebin, 'io:format("~p ~p ~p ~p ~p ~p ~p ~p", '
-                      '[n:g(1), n:rec(3), n:captured(), n:rebind(), '
+                      '[n:g(1), n:rec(3), n:captured_ok(), n:rebind(), '
                       'n:branch(true), n:branch(false), n:shadow(), n:f(0)])') == (
         '102 <<"done">> 2 2 1 2 2 1'
     )
+
+
+def test_captured_name_cannot_be_rebound():
+    import pytest
+    from eel.errors import EelError
+
+    with pytest.raises(EelError, match="captured by a closure"):
+        compile_source(
+            "def captured():\n"
+            "    y = 1\n"
+            "    def f(x):\n"
+            "        x + y\n"
+            "    y = 100\n"
+            "    f(1)\n",
+            "src/m.eel", "m",
+        )
+    with pytest.raises(EelError, match="captured by a closure"):
+        compile_source(
+            "def lam():\n    y = 1\n    f = lambda: y\n    y = 2\n    f()\n",
+            "src/m.eel", "m",
+        )
 
 
 def test_nested_decorator_inside_function():

@@ -61,12 +61,12 @@ class Session:
                     stmts.append(stmt)
                     last_is_definition = False
 
+        line = tree.body[0].lineno if tree.body else 1
+        stmts = frontend._normalize(tuple(stmts), True, line)
         forms = []
-        for i, stmt in enumerate(stmts):
+        for stmt in stmts:
             if isinstance(stmt, ir.Def) and stmt.decorators:
                 forms.extend(self._gen.decorated_def_forms(stmt))
-            elif i == len(stmts) - 1:
-                forms.append(self._gen.tail_stmt_form(stmt))
             else:
                 forms.append(self._gen.stmt_form(stmt))
         return forms, last_is_definition
@@ -83,9 +83,7 @@ class Session:
             )
         if node.name == "receive":
             raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
-        body = frontend._statements(node.body, toks)
-        if not body:
-            raise EelError(f"{node.lineno}: function {node.name} has no value")
+        body = frontend._normalize(frontend._statements(node.body, toks), True, node.lineno)
         return ir.Def(
             name=node.name,
             params=tuple(arg.arg for arg in node.args.args),

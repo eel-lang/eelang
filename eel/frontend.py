@@ -323,13 +323,10 @@ def _function(node: ast.FunctionDef, toks: dict) -> ir.Function:
         )
     if node.name == "receive":
         raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
-    statements = _statements(node.body, toks)
-    if not statements:
-        raise EelError(f"{node.lineno}: function {node.name} has no value")
     return ir.Function(
         name=node.name,
         params=tuple(arg.arg for arg in node.args.args),
-        statements=statements,
+        statements=_normalize(_statements(node.body, toks), True, node.lineno),
         line=node.lineno,
         decorators=decorators,
     )
@@ -344,13 +341,10 @@ def _nested_def(node: ast.FunctionDef, toks: dict) -> ir.NestedDef:
         )
     if node.name == "receive":
         raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
-    statements = _statements(node.body, toks)
-    if not statements:
-        raise EelError(f"{node.lineno}: function {node.name} has no value")
     return ir.NestedDef(
         name=node.name,
         params=tuple(arg.arg for arg in node.args.args),
-        statements=statements,
+        statements=_normalize(_statements(node.body, toks), True, node.lineno),
         line=node.lineno,
         decorators=_decorators(node, toks),
     )
@@ -370,12 +364,82 @@ def _check_params(node: ast.FunctionDef) -> None:
 
 
 def _statements(body: list, toks: dict) -> tuple:
+    """Build the IR of a block, raw: the tail normalization and the `return` position
+    check run later, in :func:`_normalize`, once the block's position is known."""
     out = []
     for stmt in body:
         s = _statement(stmt, toks)
         if s is not None:
             out.append(s)
     return tuple(out)
+
+
+def _check_returns(stmts: tuple, tail: bool, line: int) -> None:
+    """`return` is allowed only as the last statement of a tail block (or of a branch
+    that is itself in tail position). The check runs once the block's position is known."""
+    for i, s in enumerate(stmts):
+        sub_tail = tail and i == len(stmts) - 1
+        if isinstance(s, ir.Return):
+            if not sub_tail:
+                raise EelError(f"{s.line}: return is allowed only in tail position")
+        elif isinstance(s, ir.If):
+            _check_returns(s.then_body, sub_tail, s.line)
+            _check_returns(s.else_body, sub_tail, s.line)
+        elif isinstance(s, ir.Match):
+            for c in s.cases:
+                _check_returns(c.body, sub_tail, c.line)
+            if s.after_timeout is not None:
+                _check_returns(s.after_body, sub_tail, s.line)
+
+
+def _normalize(stmts: tuple, tail: bool, line: int) -> tuple:
+    """Tail normalization: a tail block ends in `return`.
+
+    A trailing expression becomes `return`; a trailing `if`/`match` recurses into its
+    branches; a trailing assignment or nested def already is a value (the match's
+    right-hand side / the fun). An empty block is `return None`. The normalization is
+    idempotent over IR, so the tail block's branches (built non-tail) can be re-run
+    through it when the block turns out to be in tail position.
+    """
+    _check_returns(stmts, tail, line)
+    if not stmts:
+        return (ir.Return(value=ir.Nil(line), line=line),)
+    if not tail:
+        return stmts
+    last = stmts[-1]
+    if isinstance(last, ir.Return):
+        return stmts
+    if isinstance(last, ir.Expr):
+        return stmts[:-1] + (ir.Return(value=last.value, line=last.line),)
+    if isinstance(last, ir.If):
+        last = ir.If(
+            condition=last.condition,
+            then_body=_normalize(last.then_body, True, last.line),
+            else_body=_normalize(last.else_body, True, last.line),
+            line=last.line,
+        )
+        return stmts[:-1] + (last,)
+    if isinstance(last, ir.Match):
+        cases = tuple(
+            ir.Case(
+                pattern=c.pattern,
+                guard=c.guard,
+                body=_normalize(c.body, True, c.line),
+                line=c.line,
+            )
+            for c in last.cases
+        )
+        after = _normalize(last.after_body, True, last.line) if last.after_body else ()
+        last = ir.Match(
+            subject=last.subject,
+            cases=cases,
+            line=last.line,
+            after_timeout=last.after_timeout,
+            after_body=after,
+        )
+        return stmts[:-1] + (last,)
+    # a trailing assignment or nested def stays: its value is the match's RHS / the fun
+    return stmts
 
 
 def _statement(node: ast.stmt, toks: dict):
@@ -422,17 +486,14 @@ def _statement(node: ast.stmt, toks: dict):
         return ir.Expr(value=_expr(node.value, toks), line=node.lineno)
     if isinstance(node, ast.Return):
         value = ir.Nil(node.lineno) if node.value is None else _expr(node.value, toks)
-        return ir.Expr(value=value, line=node.lineno)
+        return ir.Return(value=value, line=node.lineno)
     if isinstance(node, ast.Pass):
         return None
     if isinstance(node, ast.If):
-        else_body = _statements(node.orelse, toks)
-        if not else_body:
-            raise EelError(f"{node.lineno}: if without else has no value on the false path")
         return ir.If(
             condition=_expr(node.test, toks),
             then_body=_statements(node.body, toks),
-            else_body=else_body,
+            else_body=_statements(node.orelse, toks),
             line=node.lineno,
         )
     if isinstance(node, ast.Match):
@@ -453,8 +514,6 @@ def _statement(node: ast.stmt, toks: dict):
                     )
                 after_timeout = _expr(timeout, toks)
                 after_body = _statements(c.body, toks)
-                if not after_body:
-                    raise EelError(f"{c.pattern.lineno}: branch has no value (empty block)")
                 continue
             cases.append(
                 ir.Case(

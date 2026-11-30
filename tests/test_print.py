@@ -32,18 +32,14 @@ def _function_names(source: str, name: str = "m") -> list:
 def test_print_is_helper_call():
     body = _body('def m(x):\n    print(x)\n')
     assert body[0] == Atom("call")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_print"))
+    assert body[2] == (Atom("remote"), 2, (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("print")))
     assert body[3] == [(Atom("var"), 2, Atom("X"))]
 
 
-def test_print_emits_helpers_only_when_used():
-    names = _function_names('def m(x):\n    print(x)\n')
-    assert names[1:] == [
-        Atom("eel_print"), Atom("eel_str"),
-        Atom("eel_str_tuple"), Atom("eel_str_map"),
-    ]
-    names = _function_names("def m(x):\n    x\n")
-    assert names == [Atom("m")]
+def test_no_helpers_are_generated():
+    # the display lives in eel_rt: nothing is generated into the module
+    assert _function_names('def m(x):\n    print(x)\n') == [Atom("m")]
+    assert _function_names("def m(x):\n    x\n") == [Atom("m")]
 
 
 def test_print_errors():
@@ -71,7 +67,7 @@ def test_print_representation_in_erl():
         "def nothing():\n    print(())\n    \"|\"\n"
         "def dct():\n    print({'b': 2, 'a': 1})\n    \"|\"\n"
         "def edct():\n    print({})\n    \"|\"\n"
-        "def atoms():\n    print(True)\n    print(None)\n    print('ok')\n    \"|\"\n"
+        "def atoms():\n    print(True)\n    print(None)\n    print(Ok)\n    \"|\"\n"
         "def nested():\n    print([[1], {'k': (2,)}])\n    \"|\"\n"
         "def value():\n    print(\"hi\")\n    7\n"
     )
@@ -92,14 +88,14 @@ def test_print_representation_in_erl():
     )
     assert out.stdout == (
         "hi\n|42\n|1.5\n|-0.25\n|[1, a, s]\n|(1, 2)\n|(1,)\n|()\n|"
-        "{a: 1, b: 2}\n|{}\n|true\nnil\nok\n|[[1], {k: (2,)}]\n|hi\n7"
+        "{a: 1, b: 2}\n|{}\n|True\nNone\nok\n|[[1], {k: (2,)}]\n|hi\n7"
     )
 
 
 def test_print_can_be_shadowed():
     src = "def print(x):\n    x * 2\n\ndef m(v):\n    print(v)\n"
     names = _function_names(src)
-    assert Atom("eel_print") not in names  # the builtin is not pulled in
+    assert names == [Atom("print"), Atom("m")]  # the user's def wins, no runtime print
     tmp = pathlib.Path(tempfile.mkdtemp())
     (tmp / "src").mkdir()
     (tmp / "src" / "m.eel").write_text(src)

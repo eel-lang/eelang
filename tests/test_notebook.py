@@ -112,7 +112,7 @@ def test_shell_mode_helper_is_variable_call():
     s = Session()
     forms, _ = compile_cell("2 ** 3\n", s)
     call = forms[0]
-    assert call[0] == "call" and call[2][0] == "var"  # {call, {var, '_eel_pow'}, ...}
+    assert call[0] == "call" and call[2][0] == "remote"  # {call, {remote, eel_rt, pow}, ...}
 
 
 def test_shell_mode_pow_and_comprehension():
@@ -212,9 +212,9 @@ def test_repl_pp_comprehension():
     repl = ErlangRepl()
     try:
         forms, _ = compile_cell("[x * 2 for x in [1, 2, 3]]\n", s)
-        assert compact(repl.pp(forms[0])) == "[X * 2 || X <- eel_iter([1, 2, 3])]"
+        assert compact(repl.pp(forms[0])) == "[X * 2 || X <- eel_rt:iter([1, 2, 3])]"
         forms, _ = compile_cell("{k: 1 for k in {'a': 9}}\n", s)
-        assert compact(repl.pp(forms[0])) == '#{K => 1 || K <- eel_iter(#{<<"a"/utf8>> => 9})}'
+        assert compact(repl.pp(forms[0])) == '#{K => 1 || K <- eel_rt:iter(#{<<"a"/utf8>> => 9})}'
     finally:
         repl.close()
 
@@ -229,7 +229,7 @@ def test_hook_prints_erl_comprehension():
     try:
         with capture_output() as out:
             shell.run_cell("[x * 2 for x in [1, 2, 3]]")
-        assert "erl: [X * 2 || X <- eel_iter([1, 2, 3])]" in out.stdout
+        assert "erl: [X * 2 || X <- eel_rt:iter([1, 2, 3])]" in out.stdout
         assert "[2,4,6]" in out.stdout
     finally:
         nb.unload_ipython_extension(shell)
@@ -243,7 +243,7 @@ def test_comprehension_targets_use_local_names():
     try:
         compile_cell("x = 1\nx = x + 1\n", s)           # x -> X, X@1 in the session
         forms, _ = compile_cell("[x * 2 for x in [1, 2, 3]]\n", s)
-        assert compact(repl.pp(forms[0])) == "[X * 2 || X <- eel_iter([1, 2, 3])]"
+        assert compact(repl.pp(forms[0])) == "[X * 2 || X <- eel_rt:iter([1, 2, 3])]"
     finally:
         repl.close()
 

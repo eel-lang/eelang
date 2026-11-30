@@ -1,0 +1,15 @@
+def check(v, out):
+    if v:
+        print(out + ":T")
+    else:
+        print(out + ":F")
+
+def main():
+    check(True, "true")
+    check(False, "false")
+    check(0, "zero")
+    check(1, "one")
+    check("", "empty")
+    check("x", "str")
+    check([], "list0")
+    check([1], "list1")

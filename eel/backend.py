@@ -14,12 +14,7 @@ from .term import Atom
 # Built-in functions: available until the user defines the name themselves.
 BUILTINS = frozenset({"print", "zip", "enumerate", "range", "send", "self", "spawn"})
 
-RESERVED_NAMES = frozenset({
-    "eel_iter", "eel_mod", "eel_floordiv", "eel_on_load",
-    "eel_print", "eel_str", "eel_str_tuple", "eel_str_map", "eel_join",
-    "eel_zip", "eel_enumerate", "eel_range",
-    "_eel_pow", "_eel_pow_loop",
-})
+RESERVED_NAMES = frozenset({"receive", "Timeout", "eel_rt", "__eel_match__"})
 
 COMPILE_OPTS = [
     Atom("no_auto_import"),
@@ -88,6 +83,145 @@ def _pattern_names(pat) -> list:
             names.extend(_pattern_names(item))
         return names
     return []
+
+
+# --- name analysis for the join and the captured-name check ---
+
+
+def _reads_expr(e) -> set:
+    """Names read in an expression (comprehension and lambda targets excluded)."""
+    if isinstance(e, ir.Var):
+        return {e.name}
+    if isinstance(e, (ir.Tuple, ir.List)):
+        return set().union(*[_reads_expr(i) for i in e.items]) if e.items else set()
+    if isinstance(e, ir.Dict):
+        out = set()
+        for k, v in e.items:
+            out |= _reads_expr(k) | _reads_expr(v)
+        return out
+    if isinstance(e, ir.UnaryOp):
+        return _reads_expr(e.operand)
+    if isinstance(e, (ir.BinOp, ir.Merge)):
+        return _reads_expr(e.left) | _reads_expr(e.right)
+    if isinstance(e, ir.BoolOp):
+        return set().union(*[_reads_expr(v) for v in e.operands]) if e.operands else set()
+    if isinstance(e, ir.Call):
+        # the callee may be a nested def/lambda in a variable — treat it as a read too
+        return {e.name} | (set().union(*[_reads_expr(a) for a in e.args]) if e.args else set())
+    if isinstance(e, ir.Method):
+        return _reads_expr(e.receiver) | (
+            set().union(*[_reads_expr(a) for a in e.args]) if e.args else set()
+        )
+    if isinstance(e, ir.RemoteCall):
+        return set().union(*[_reads_expr(a) for a in e.args]) if e.args else set()
+    if isinstance(e, ir.Lambda):
+        return _reads_expr(e.body) - set(e.params)
+    if isinstance(e, (ir.ListComp, ir.DictComp)):
+        out = _reads_expr(e.element)
+        if isinstance(e, ir.DictComp):
+            out |= _reads_expr(e.key) | _reads_expr(e.value)
+        for q in e.qualifiers:
+            if isinstance(q, ir.Gen):
+                out |= _reads_expr(q.iter) - set(_pattern_names(q.target))
+            elif isinstance(q, ir.MapGen):
+                out |= _reads_expr(q.map) - {q.key.name, q.value.name}
+            elif isinstance(q, ir.Filter):
+                out |= _reads_expr(q.expr)
+        return out
+    return set()
+
+
+def _reads_stmt(s) -> set:
+    if isinstance(s, (ir.Return, ir.Expr)):
+        return _reads_expr(s.value)
+    if isinstance(s, ir.Assign):
+        return _reads_expr(s.value)
+    if isinstance(s, ir.If):
+        return _reads_expr(s.condition) | _reads_stmts(s.then_body) | _reads_stmts(s.else_body)
+    if isinstance(s, ir.Match):
+        out = _reads_expr(s.subject)
+        for c in s.cases:
+            if c.guard is not None:
+                out |= _reads_expr(c.guard)
+            out |= _reads_stmts(c.body)
+        if s.after_timeout is not None:
+            out |= _reads_expr(s.after_timeout) | _reads_stmts(s.after_body)
+        return out
+    if isinstance(s, (ir.Def, ir.NestedDef)):
+        return _reads_stmts(s.statements) - set(s.params) - {s.name}
+    return set()
+
+
+def _reads_stmts(stmts) -> set:
+    return set().union(*[_reads_stmt(s) for s in stmts]) if stmts else set()
+
+
+def _bound_names_stmt(s) -> set:
+    if isinstance(s, ir.Assign):
+        return set(_pattern_names(s.target))
+    if isinstance(s, (ir.Def, ir.NestedDef)):
+        return {s.name}
+    if isinstance(s, ir.If):
+        return _bound_names_stmts(s.then_body) | _bound_names_stmts(s.else_body)
+    if isinstance(s, ir.Match):
+        out = _bound_names_stmts(s.after_body)
+        for c in s.cases:
+            out |= set(_pattern_names(c.pattern)) | _bound_names_stmts(c.body)
+        return out
+    return set()
+
+
+def _bound_names_stmts(stmts) -> set:
+    return set().union(*[_bound_names_stmt(s) for s in stmts]) if stmts else set()
+
+
+def _live_after(stmts, live) -> set:
+    """Names whose pre-branch versions the rest of the block still needs: reads before
+    the first rebinding of the name in the rest."""
+    live = set(live)
+    shadowed = set()
+    for s in stmts:
+        for name in _reads_stmt(s):
+            if name not in shadowed:
+                live.add(name)
+        shadowed |= _bound_names_stmt(s)
+    return live
+
+
+def _free_stmt(s, bound) -> set:
+    """Names read in a statement that are not bound in the enclosing block."""
+    if isinstance(s, (ir.Return, ir.Expr)):
+        return _reads_expr(s.value) - bound
+    if isinstance(s, ir.Assign):
+        return _reads_expr(s.value) - bound
+    if isinstance(s, ir.If):
+        return (
+            (_reads_expr(s.condition) - bound)
+            | _free_stmts(s.then_body, bound)
+            | _free_stmts(s.else_body, bound)
+        )
+    if isinstance(s, ir.Match):
+        out = _reads_expr(s.subject) - bound
+        for c in s.cases:
+            if c.guard is not None:
+                out |= _reads_expr(c.guard) - bound
+            out |= _free_stmts(c.body, bound | set(_pattern_names(c.pattern)))
+        if s.after_timeout is not None:
+            out |= _reads_expr(s.after_timeout) - bound
+            out |= _free_stmts(s.after_body, bound)
+        return out
+    if isinstance(s, (ir.Def, ir.NestedDef)):
+        return _free_stmts(s.statements) - set(s.params) - {s.name}
+    return set()
+
+
+def _free_stmts(stmts, bound=frozenset()) -> set:
+    """Free (unbound) names of a statement block — what its closures would capture."""
+    bound = frozenset(bound) | _bound_names_stmts(stmts)
+    out = set()
+    for s in stmts:
+        out |= _free_stmt(s, bound)
+    return out
 
 
 
@@ -197,12 +331,11 @@ class _Gen:
         self._module_defs: set[tuple] = set()
         self._module_name = "m"
         self._decorated: list = []
+        self._captured_now: set = set()  # names captured by closures seen so far
 
     def _helper_call(self, line, name, args) -> tuple:
-        """A helper call: a local function in a module, a bound fun in the REPL."""
-        if self._shell_mode:
-            return (Atom("call"), line, _var(line, name), args)
-        return _local_call(line, name, args)
+        """A runtime call: `eel_rt:name(…)` — the same code in a module and in the REPL."""
+        return _remote_call(line, "eel_rt", name, args)
 
     # --- variable names ---
 
@@ -269,24 +402,6 @@ class _Gen:
         forms.extend(func_forms)
         if self._decorated:
             forms.append(self.on_load_form())
-        if self._used_pow:
-            forms.extend(self.pow_helpers())
-        if self._used_iter:
-            forms.append(self.iter_helper())
-        if self._used_mod:
-            forms.append(self.mod_helper())
-        if self._used_floordiv:
-            forms.append(self.floordiv_helper())
-        if self._used_print:
-            forms.extend(self.print_helpers())
-        if self._used_join:
-            forms.append(self.join_helper())
-        if self._used_zip:
-            forms.append(self.zip_helper())
-        if self._used_enumerate:
-            forms.append(self.enumerate_helper())
-        if self._used_range:
-            forms.append(self.range_helper())
         return forms
 
     def function_forms(self, function: ir.Function) -> list:
@@ -298,18 +413,14 @@ class _Gen:
         return [impl_form, self._decorated_module_form(function)]
 
     def _function_form(self, function: ir.Function, name: Atom) -> tuple:
-        self._scope = {}
-        self._taken = {}
-        self._defs = {}
-        self._temp = 0
+        self._begin_function(function.statements)
         line = function.line
 
         param_forms = []
         for p in function.params:
             param_forms.append(_var(line, self._bind(p)))
 
-        body = [self.stmt_form(s) for s in function.statements[:-1]]
-        body.append(self.tail_stmt_form(function.statements[-1]))
+        body = self._gen_block(function.statements, set())
         return (
             Atom("function"),
             line,
@@ -439,15 +550,13 @@ class _Gen:
             line,
             (Atom("clauses"), [(Atom("clause"), line, list(params), [], [placeholder_body])]),
         )
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
+        saved = self._snapshot()
+        captured = self._begin_closure(stmt.statements)
         param_forms = [_var(line, self._bind(p)) for p in stmt.params]
-        body = [self.stmt_form(s) for s in stmt.statements[:-1]]
-        body.append(self.tail_stmt_form(stmt.statements[-1]))
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
+        self._scope[stmt.name] = name  # recursion sees the same Erlang name
+        body = self._gen_block(stmt.statements, set())
+        self._end_closure(captured)
+        self._restore(saved)
         raw = (
             Atom("fun"),
             line,
@@ -461,105 +570,233 @@ class _Gen:
 
     # --- statements ---
 
-    def tail_stmt_form(self, stmt) -> tuple:
-        """The last statement of a body: `if`/`match` may yield a value without a trailing
-        assignment. The old behaviour (all branches assign one variable) is kept —
-        the variable stays bound."""
-        if isinstance(stmt, (ir.If, ir.Match)):
-            return self._case_tail(stmt)
-        return self.stmt_form(stmt)
+    def _snapshot(self) -> tuple:
+        return (dict(self._scope), dict(self._taken), dict(self._defs))
 
-    def _tail_of(self, stmt):
-        """The name a branch binds in its tail, or None."""
-        if isinstance(stmt, ir.Assign) and isinstance(stmt.target, ir.PName):
-            return stmt.target.name
-        if isinstance(stmt, ir.NestedDef):
-            return stmt.name  # a nested def binds a name too
-        if isinstance(stmt, ir.If):
-            return self._tail_assign_target([stmt.then_body, stmt.else_body])
-        if isinstance(stmt, ir.Match):
-            return self._tail_assign_target([c.body for c in stmt.cases])
-        return None
+    def _restore(self, snap: tuple) -> None:
+        self._scope, self._taken, self._defs = map(dict, snap)
 
-    def _tail_assign_target(self, bodies):
-        names = []
-        for stmts in bodies:
-            if not stmts:
-                return None
-            name = self._tail_of(stmts[-1])
-            if name is None:
-                return None
-            names.append(name)
-        return names[0] if len(set(names)) == 1 else None
+    def _restore_branch(self, snap: tuple) -> None:
+        """Back to the pre-branch names — but the version counters never go back: a name
+        used in one branch stays taken, so every generated name is unique in the function."""
+        self._scope, self._defs = dict(snap[0]), dict(snap[2])
 
-    def _case_tail(self, node) -> tuple:
-        if self._tail_assign_target(
-            [node.then_body, node.else_body]
-            if isinstance(node, ir.If)
-            else [c.body for c in node.cases]
-            + ([node.after_body] if getattr(node, "after_body", ()) else [])
-        ) is not None:
-            target, case = self._case_value(node)
-            return (Atom("match"), node.line, _var(node.line, self._bind(target)), case)
-        return self._case_value_only(node)
+    # --- body generation: the environment as a value ---
 
-    def _branch_tail(self, stmts, line):
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
-        body = self._branch_tail_body(stmts, line)
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
-        return body
+    def _begin_function(self, stmts) -> None:
+        """A module function body: a fresh environment of its own."""
+        self._scope, self._taken, self._defs = {}, {}, {}
+        self._temp = 0
+        self._captured_now = set()
 
-    def _branch_tail_body(self, stmts, line):
-        if not stmts:
-            raise EelError(f"{line}: branch has no value (empty block)")
-        body = [self.stmt_form(s) for s in stmts[:-1]]
-        last = stmts[-1]
-        if isinstance(last, (ir.If, ir.Match)):
-            body.append(self._case_value_only(last))
-        elif isinstance(last, (ir.Assign, ir.NestedDef)):
-            body.append(self.stmt_form(last))
-        elif isinstance(last, ir.Expr):
-            body.append(self.expr_form(last.value))
-        else:
-            raise EelError(f"{last.line}: branch tail must be an expression")
-        return body
+    def _begin_closure(self, stmts) -> set:
+        """A nested body (lambda/nested def): it reads the enclosing environment by value.
 
-    def _case_value_only(self, node) -> tuple:
+        The names it captures join the enclosing function's captured set (a captured
+        name cannot be rebound after the closure is built); returns the saved set to
+        hand back to :meth:`_end_closure`.
+        """
+        self._captured_now = self._captured_now | (_free_stmts(stmts) & set(self._scope))
+        return set(self._captured_now)
+
+    def _is_callable_global(self, name: str) -> bool:
+        """A name that resolves without a variable: a module function, an import, a builtin."""
+        if name in self._imports:
+            return True
+        if any(k[0] == name for k in self._module_defs):
+            return True
+        return name in BUILTINS
+
+    def _end_closure(self, saved: set) -> None:
+        self._captured_now = saved | self._captured_now
+
+    def _gen_block(self, stmts, live_after) -> list:
+        """The forms of a statement block. A branch in the middle joins the live names of
+        what follows (``live_after``); a branch in tail position (the last statement, after
+        normalization) is the block's value."""
+        forms = []
+        for i, s in enumerate(stmts):
+            if isinstance(s, ir.Return):
+                forms.append(self.expr_form(s.value))
+                break  # normalized: nothing follows
+            rest = stmts[i + 1:]
+            if isinstance(s, (ir.If, ir.Match)) and not rest:
+                forms.append(self._tail_branch(s))
+            elif isinstance(s, (ir.If, ir.Match)):
+                forms.append(self._join_branch(s, _live_after(rest, live_after)))
+            else:
+                forms.append(self.stmt_form(s))
+        return forms
+
+    def _tail_branch(self, node) -> tuple:
+        """A branch in tail position: the case (or receive) is the value."""
+        line = node.line
+        pre = self._snapshot()
         if isinstance(node, ir.If):
-            cond = self.expr_form(node.condition)
-            then_body = self._branch_tail(node.then_body, node.line)
-            else_body = self._branch_tail(node.else_body, node.line)
-            return (Atom("case"), node.line, cond, [
-                (Atom("clause"), node.line, [_atom(node.line, "true")], [], then_body),
-                (Atom("clause"), node.line, [_atom(node.line, "false")], [], else_body),
+            subject = self._truthy(node.condition)
+            then_body = self._gen_block(node.then_body, set())
+            self._restore_branch(pre)
+            else_body = self._gen_block(node.else_body, set())
+            self._restore_branch(pre)
+            return (Atom("case"), line, subject, [
+                (Atom("clause"), line, [_atom(line, "true")], [], then_body),
+                (Atom("clause"), line, [_atom(line, "false")], [], else_body),
             ])
         if isinstance(node.subject, ir.Receive):
-            return self._receive_form(node, tail=True)
+            return self._receive_form(node, live=set())
         subject = self.expr_form(node.subject)
         clauses = []
         for c in node.cases:
-            saved_scope = dict(self._scope)
-            saved_taken = dict(self._taken)
-            saved_defs = dict(self._defs)
+            self._restore_branch(pre)
             patterns, tp_guards = self._case_patterns(c.pattern)
             guard = self._merge_guards(c.guard, tp_guards)
-            body = self._branch_tail_body(c.body, c.line)
-            self._scope = saved_scope
-            self._taken = saved_taken
-            self._defs = saved_defs
+            body = self._gen_block(c.body, set())
             for p in patterns:
                 clauses.append((Atom("clause"), c.line, [p], guard, body))
-        return (Atom("case"), node.line, subject, clauses)
+        self._restore(pre)
+        return (Atom("case"), line, subject, clauses)
 
-    # --- statements ---
+    def _join_branch(self, node, live) -> tuple:
+        """A branch in the middle of a body. Every branch falls through and ends with the
+        live names' current versions; the case value is matched into fresh names.
+
+        A name that is live, bound before the branch, and assigned in only some branches
+        stays valid (those branches fall back to the outer version). A name that is live,
+        unbound before, and assigned in only some branches is a compile error — in
+        Python it is an UnboundLocalError at runtime."""
+        line = node.line
+        pre = self._snapshot()
+        if isinstance(node, ir.If):
+            subject = self._truthy(node.condition)
+            specs = [([_atom(line, "true")], None, node.then_body),
+                     ([_atom(line, "false")], None, node.else_body)]
+        elif isinstance(node.subject, ir.Receive):
+            return self._receive_form(node, live=live)
+        else:
+            subject = self.expr_form(node.subject)
+            specs = [(c.pattern, c.guard, c.body) for c in node.cases]
+        results = []
+        for spec in specs:
+            self._restore_branch(pre)
+            if isinstance(node, ir.If):
+                patterns, guard, body = spec[0], [], spec[2]
+            else:
+                patterns, tp_guards = self._case_patterns(spec[0])
+                guard = self._merge_guards(spec[1], tp_guards)
+                body = spec[2]
+            forms = self._gen_block(body, live)
+            results.append((patterns, guard, self._snapshot(), forms))
+        self._restore_branch(pre)
+        slots = []
+        for name in sorted(live):
+            versions = [r[2][0].get(name) for r in results]
+            if all(v is None for v in versions):
+                if name not in pre[0] and not self._is_callable_global(name):
+                    raise EelError(
+                        f"{line}: {name!r} is read after this branch but never assigned"
+                    )
+                continue  # untouched: the pre-branch version lives on
+            if any(v is None for v in versions) and name not in pre[0]:
+                raise EelError(
+                    f"{line}: {name!r} is assigned only in some branches "
+                    "and may be unbound after"
+                )
+            fresh = self._allocate(name)
+            self._scope[name] = fresh
+            slots.append((name, fresh))
+        clause_forms = []
+        for patterns, guard, env, forms in results:
+            if slots:
+                tail = [
+                    (Atom("tuple"), line, [_var(line, env[0].get(n) or pre[0][n]) for n, _ in slots])
+                    if len(slots) > 1
+                    else _var(line, env[0].get(slots[0][0]) or pre[0][slots[0][0]])
+                ]
+            else:
+                tail = []
+            body = forms + tail or [(Atom("atom"), line, Atom("nil"))]
+            for p in patterns:
+                clause_forms.append((Atom("clause"), line, [p], guard, body))
+        case = (Atom("case"), line, subject, clause_forms)
+        if not slots:
+            return case
+        if len(slots) == 1:
+            return (Atom("match"), line, _var(line, slots[0][1]), case)
+        pattern = (Atom("tuple"), line, [_var(line, fresh) for _, fresh in slots])
+        return (Atom("match"), line, pattern, case)
+
+    def _receive_form(self, node, live: set) -> tuple:
+        """`match receive():` → an Erlang receive; `case Timeout(ms):` → the after branch.
+
+        In tail position the receive is the value; mid-body the clauses end with the live
+        names and the receive is matched into fresh ones (the join)."""
+        line = node.line
+        pre = self._snapshot()
+        results = []
+        for c in node.cases:
+            self._restore_branch(pre)
+            patterns, tp_guards = self._case_patterns(c.pattern)
+            guard = self._merge_guards(c.guard, tp_guards)
+            forms = self._gen_block(c.body, live)
+            results.append((patterns, guard, self._snapshot(), forms))
+        if node.after_timeout is not None:
+            self._restore_branch(pre)
+            forms = self._gen_block(node.after_body, live)
+            results.append((None, None, self._snapshot(), forms))
+        self._restore_branch(pre)
+        slots = []
+        for name in sorted(live):
+            versions = [r[2][0].get(name) for r in results]
+            if all(v is None for v in versions):
+                if name not in pre[0] and not self._is_callable_global(name):
+                    raise EelError(
+                        f"{line}: {name!r} is read after this branch but never assigned"
+                    )
+                continue
+            if any(v is None for v in versions) and name not in pre[0]:
+                raise EelError(
+                    f"{line}: {name!r} is assigned only in some branches "
+                    "and may be unbound after"
+                )
+            fresh = self._allocate(name)
+            self._scope[name] = fresh
+            slots.append((name, fresh))
+        clauses = []
+        after_body = None
+        for patterns, guard, env, forms in results:
+            if slots:
+                tail = [
+                    (Atom("tuple"), line, [_var(line, env[0].get(n) or pre[0][n]) for n, _ in slots])
+                    if len(slots) > 1
+                    else _var(line, env[0].get(slots[0][0]) or pre[0][slots[0][0]])
+                ]
+            else:
+                tail = []
+            body = forms + tail or [(Atom("atom"), line, Atom("nil"))]
+            if patterns is None:
+                after_body = body  # the Timeout branch
+                continue
+            for p in patterns:
+                clauses.append((Atom("clause"), line, [p], guard, body))
+        if after_body is not None:
+            form = (Atom("receive"), line, clauses,
+                    self.expr_form(node.after_timeout), after_body)
+        else:
+            if not clauses:
+                raise EelError(f"{line}: receive without case clauses")
+            form = (Atom("receive"), line, clauses)
+        if not slots:
+            return form
+        if len(slots) == 1:
+            return (Atom("match"), line, _var(line, slots[0][1]), form)
+        pattern = (Atom("tuple"), line, [_var(line, fresh) for _, fresh in slots])
+        return (Atom("match"), line, pattern, form)
 
     # --- statements ---
 
     def stmt_form(self, stmt) -> tuple:
+        if isinstance(stmt, ir.Return):
+            return self.expr_form(stmt.value)
         if isinstance(stmt, ir.Assign):
             value = self.expr_form(stmt.value)
             for name in _pattern_names(stmt.target):
@@ -572,24 +809,19 @@ class _Gen:
             return self.def_form(stmt, self._bind_def(stmt.name, len(stmt.params)))
         if isinstance(stmt, ir.NestedDef):
             return self._nested_def_form(stmt)
-        if isinstance(stmt, (ir.If, ir.Match)):
-            target, case = self._case_value(stmt)
-            return (Atom("match"), stmt.line, _var(stmt.line, self._bind(target)), case)
         raise EelError(f"cannot generate a statement for: {stmt!r}")
 
     def def_form(self, stmt: ir.Def, name: Atom) -> tuple:
         """`F = fun F(X) -> … end` — a named fun, so recursion works."""
         line = stmt.line
         self._later_defs.discard((stmt.name, len(stmt.params)))
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
+        outer = self._snapshot()
+        captured = self._begin_closure(stmt.statements)
         param_forms = [_var(line, self._bind(p)) for p in stmt.params]
-        body = [self.stmt_form(s) for s in stmt.statements[:-1]]
-        body.append(self.tail_stmt_form(stmt.statements[-1]))
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
+        self._scope[stmt.name] = name  # recursion sees the same Erlang name
+        body = self._gen_block(stmt.statements, set())
+        self._end_closure(captured)
+        self._restore(outer)
         fun = (
             Atom("named_fun"),
             line,
@@ -605,15 +837,13 @@ class _Gen:
             raise EelError(f"{line}: name {stmt.name!r} is reserved by the compiler")
         self._drop_defs(stmt.name)  # a module/cell function name is shadowed by a variable
         name = self._bind(stmt.name)
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
+        outer = self._snapshot()
+        captured = self._begin_closure(stmt.statements)
         param_forms = [_var(line, self._bind(p)) for p in stmt.params]
-        body = [self.stmt_form(s) for s in stmt.statements[:-1]]
-        body.append(self.tail_stmt_form(stmt.statements[-1]))
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
+        self._scope[stmt.name] = name  # recursion sees the same Erlang name
+        body = self._gen_block(stmt.statements, set())
+        self._end_closure(captured)
+        self._restore(outer)
         value = (
             Atom("named_fun"),
             line,
@@ -624,112 +854,6 @@ class _Gen:
             value = (Atom("call"), line,
                      self._decorator_value(dec, shell=self._shell_mode), [value])
         return (Atom("match"), line, _var(line, name), value)
-
-    def _receive_form(self, node, tail: bool) -> tuple:
-        """`match receive():` → an Erlang receive with clauses and, if present, an after branch."""
-        clauses = []
-        for c in node.cases:
-            saved_scope = dict(self._scope)
-            saved_taken = dict(self._taken)
-            saved_defs = dict(self._defs)
-            patterns, tp_guards = self._case_patterns(c.pattern)
-            guard = self._merge_guards(c.guard, tp_guards)
-            if tail:
-                body = self._branch_tail_body(c.body, c.line)
-            else:
-                _, branch_body, result = self._branch_body(c.body, c.line)
-                body = branch_body + [result]
-            self._scope = saved_scope
-            self._taken = saved_taken
-            self._defs = saved_defs
-            for p in patterns:
-                clauses.append((Atom("clause"), c.line, [p], guard, body))
-        if node.after_timeout is None:
-            return (Atom("receive"), node.line, clauses)
-        timeout = self.expr_form(node.after_timeout)
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
-        if tail:
-            after_body = self._branch_tail_body(node.after_body, node.line)
-        else:
-            _, branch_body, result = self._branch_body(node.after_body, node.line)
-            after_body = branch_body + [result]
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
-        return (Atom("receive"), node.line, clauses, timeout, after_body)
-
-    def _case_value(self, node):
-        if isinstance(node, ir.Match) and isinstance(node.subject, ir.Receive):
-            form = self._receive_form(node, tail=False)
-            target = self._check_target(node.line, [c.body for c in node.cases]
-                                       + ([node.after_body] if node.after_body else []))
-            return target, form
-        if isinstance(node, ir.If):
-            cond = self.expr_form(node.condition)
-            t_target, t_body, t_result = self._branch(node.then_body, node.line)
-            e_target, e_body, e_result = self._branch(node.else_body, node.line)
-            self._check_target(node.line, [t_target, e_target])
-            case = (Atom("case"), node.line, cond, [
-                (Atom("clause"), node.line, [_atom(node.line, "true")], [], t_body + [t_result]),
-                (Atom("clause"), node.line, [_atom(node.line, "false")], [], e_body + [e_result]),
-            ])
-            return t_target, case
-        if isinstance(node, ir.Match):
-            subject = self.expr_form(node.subject)
-            clauses = []
-            targets = []
-            for c in node.cases:
-                saved_scope = dict(self._scope)
-                saved_taken = dict(self._taken)
-                saved_defs = dict(self._defs)
-                patterns, tp_guards = self._case_patterns(c.pattern)  # binds the pattern variables
-                guard = self._merge_guards(c.guard, tp_guards)
-                c_target, c_body, c_result = self._branch_body(c.body, c.line)
-                self._scope = saved_scope
-                self._taken = saved_taken
-                self._defs = saved_defs
-                targets.append(c_target)
-                for p in patterns:
-                    clauses.append((Atom("clause"), c.line, [p], guard, c_body + [c_result]))
-            self._check_target(node.line, targets)
-            return targets[0], (Atom("case"), node.line, subject, clauses)
-        raise EelError(f"not a branch: {node!r}")
-
-    def _branch(self, stmts, line):
-        saved_scope = dict(self._scope)
-        saved_taken = dict(self._taken)
-        saved_defs = dict(self._defs)
-        target, body, result = self._branch_body(stmts, line)
-        self._scope = saved_scope
-        self._taken = saved_taken
-        self._defs = saved_defs
-        return target, body, result
-
-    def _branch_body(self, stmts, line):
-        if not stmts:
-            raise EelError(f"{line}: branch has no value (empty block)")
-        body = []
-        for stmt in stmts[:-1]:
-            body.append(self.stmt_form(stmt))
-        last = stmts[-1]
-        if isinstance(last, ir.Assign) and isinstance(last.target, ir.PName):
-            target = last.target.name
-            result = self.expr_form(last.value)
-        elif isinstance(last, (ir.If, ir.Match)):
-            target, result = self._case_value(last)
-        elif isinstance(last, ir.NestedDef):
-            target, result = last.name, self.stmt_form(last)
-        else:
-            raise EelError(
-                f"{last.line}: branch must end with an assignment to the same variable"
-            )
-        return target, body, result
-
-    def _check_target(self, line, targets):
-        if len(set(targets)) != 1:
-            raise EelError(f"{line}: branches assign different variables: {targets}")
 
     def _has_bindings(self, pat):
         if isinstance(pat, (ir.PName, ir.PStar)):
@@ -742,10 +866,122 @@ class _Gen:
             return any(self._has_bindings(p) for p in pat.patterns)
         return False
 
+    _GUARD_BINOPS = {"Add", "Sub", "Mult", "Div", "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE"}
+
+    def _check_guard(self, expr) -> None:
+        """Only what Erlang accepts as a guard: comparisons and arithmetic over names and
+        numbers, and/or/not. A call, `%`, `//`, `**` is a compile error — move the
+        computation into the branch body."""
+        if expr is None:
+            return
+        if isinstance(expr, (ir.Call, ir.Method, ir.RemoteCall, ir.Lambda,
+                             ir.ListComp, ir.DictComp, ir.Merge)):
+            raise EelError(
+                f"{expr.line}: a guard cannot compute — move the call into the branch body"
+            )
+        if isinstance(expr, ir.BinOp):
+            if expr.op not in self._GUARD_BINOPS:
+                raise EelError(
+                    f"{expr.line}: `{expr.op.lower()}` is not allowed in a guard — "
+                    "move the computation into the branch body"
+                )
+            self._check_guard(expr.left)
+            self._check_guard(expr.right)
+            return
+        if isinstance(expr, ir.UnaryOp):
+            self._check_guard(expr.operand)
+            return
+        if isinstance(expr, ir.BoolOp):
+            for v in expr.operands:
+                self._check_guard(v)
+            return
+        if isinstance(expr, (ir.Tuple, ir.List)):
+            for i in expr.items:
+                self._check_guard(i)
+            return
+        if isinstance(expr, ir.Dict):
+            for k, v in expr.items:
+                self._check_guard(k)
+                self._check_guard(v)
+
     def _merge_guards(self, user_guard, tp_guards) -> list:
         """The user guard and the type-pattern guards, ANDed in one guard sequence."""
-        seq = ([self.expr_form(user_guard)] if user_guard is not None else []) + list(tp_guards)
+        self._check_guard(user_guard)
+        seq = (
+            [self._guard_form(user_guard)] if user_guard is not None else []
+        ) + list(tp_guards)
         return [seq] if seq else []
+
+    # --- guards: what Erlang accepts, plus a name's truthiness ---
+
+    def _guard_form(self, expr) -> tuple:
+        """A guard expression. A name is checked for truthiness (Python's rule) with an
+        inline chain of comparisons — no calls, so the clause stays a real guard."""
+        if isinstance(expr, ir.Var):
+            return self._truthy_chain(_var(expr.line, self._resolve(expr.name, expr.line)))
+        if isinstance(expr, ir.UnaryOp) and expr.op == "Not":
+            return (Atom("op"), expr.line, Atom("not"), self._guard_form(expr.operand))
+        if isinstance(expr, ir.BoolOp):
+            op = "andalso" if expr.op == "And" else "orelse"
+            form = self._guard_form(expr.operands[0])
+            for operand in expr.operands[1:]:
+                form = (Atom("op"), expr.line, Atom(op), form, self._guard_form(operand))
+            return form
+        if isinstance(expr, ir.BinOp):
+            # native operators: a guard never calls into the runtime, so a comparison of
+            # values of different types is simply false here instead of crashing
+            symbol = _OP_SYMBOL.get(expr.op)
+            if symbol is None:
+                symbol = {"Lt": "<", "LtE": "=<", "Gt": ">", "GtE": ">=", "Add": "+",
+                          "Sub": "-", "Mult": "*", "Div": "/"}.get(expr.op)
+            return (Atom("op"), expr.line, Atom(symbol),
+                    self._guard_value(expr.left), self._guard_value(expr.right))
+        return self.expr_form(expr)
+
+    def _guard_value(self, expr) -> tuple:
+        """An operand inside a guard computation: variables stay variables (no truthiness)."""
+        if isinstance(expr, ir.Var):
+            return _var(expr.line, self._resolve(expr.name, expr.line))
+        if isinstance(expr, ir.UnaryOp):
+            symbol = "-" if expr.op == "USub" else ("not" if expr.op == "Not" else None)
+            if symbol is None:
+                return self._guard_value(expr.operand)
+            return (Atom("op"), expr.line, Atom(symbol), self._guard_value(expr.operand))
+        if isinstance(expr, ir.BinOp):
+            symbol = _OP_SYMBOL.get(expr.op) or {
+                "Lt": "<", "LtE": "=<", "Gt": ">", "GtE": ">=",
+                "Add": "+", "Sub": "-", "Mult": "*", "Div": "/",
+            }.get(expr.op)
+            return (Atom("op"), expr.line, Atom(symbol),
+                    self._guard_value(expr.left), self._guard_value(expr.right))
+        return self.expr_form(expr)
+
+    def _truthy_chain(self, v: tuple) -> tuple:
+        """`not (V =:= false orelse … orelse V == 0)` — Python truthiness as a guard."""
+        line = v[1]
+
+        def atom(name):
+            return _atom(line, name)
+
+        def eq(a, b, strict=False):
+            return (Atom("op"), line, Atom("=:=" if strict else "=="), a, b)
+
+        empty_map = (Atom("op"), line, Atom("andalso"),
+                     _remote_call(line, "erlang", "is_map", [v]),
+                     eq(_remote_call(line, "erlang", "map_size", [v]), _int(line, 0), True))
+        parts = [
+            eq(v, atom("false"), True),
+            eq(v, atom("nil"), True),
+            eq(v, (Atom("bin"), line, []), True),
+            eq(v, (Atom("nil"), line), True),
+            eq(v, (Atom("tuple"), line, []), True),
+            empty_map,
+            eq(v, _int(line, 0)),
+        ]
+        any_false = parts[0]
+        for part in parts[1:]:
+            any_false = (Atom("op"), line, Atom("orelse"), any_false, part)
+        return (Atom("op"), line, Atom("not"), any_false)
 
     def _case_patterns(self, pattern):
         """→ (pattern forms, guard expressions) — a type pattern adds a guard.
@@ -834,6 +1070,7 @@ class _Gen:
                 f"{pat.line}: a type pattern is only allowed in match/case"
             )
         if isinstance(pat, ir.PName):
+            self._check_captured(pat.name, pat.line)
             return _var(pat.line, self._bind(pat.name))
         if isinstance(pat, ir.PTuple):
             return (Atom("tuple"), pat.line, [self._pattern(i) for i in pat.items])
@@ -851,13 +1088,22 @@ class _Gen:
             return self.expr_form(pat)
         raise EelError(f"cannot generate a pattern for: {pat!r}")
 
+    def _check_captured(self, name: str, line: int) -> None:
+        """A name captured by a lambda or a nested def cannot be rebound."""
+        if name in self._captured_now:
+            raise EelError(
+                f"{line}: name {name!r} is captured by a closure and cannot be rebound"
+            )
+
     def _list_pattern(self, pat: ir.PList) -> tuple:
         line = pat.line
         items = list(pat.items)
         tail = None
         if items and isinstance(items[-1], ir.PStar):
             tail = items.pop()
-        form = _var(tail.line, self._bind(tail.name)) if tail else (Atom("nil"), line)
+        form = (
+            _var(tail.line, self._bind(tail.name)) if tail else (Atom("nil"), line)
+        )
         for item in reversed(items):
             form = (Atom("cons"), line, self._pattern(item), form)
         return form
@@ -994,12 +1240,12 @@ class _Gen:
                     f"{line}: print takes exactly one argument, got {arity}"
                 )
             self._used_print = True
-            return self._helper_call(line, "eel_print", args)
+            return self._helper_call(line, "print", args)
         if name == "zip":
             if arity != 2:
                 raise EelError(f"{line}: zip takes exactly two lists, got {arity}")
             self._used_zip = True
-            return self._helper_call(line, "eel_zip", args)
+            return self._helper_call(line, "zip", args)
         if name == "enumerate":
             if arity not in (1, 2):
                 raise EelError(
@@ -1007,7 +1253,7 @@ class _Gen:
                 )
             self._used_enumerate = True
             start = args[1] if arity == 2 else _int(line, 0)
-            return self._helper_call(line, "eel_enumerate", [start, args[0]])
+            return self._helper_call(line, "enumerate", [start, args[0]])
         if name == "send":
             if arity != 2:
                 raise EelError(f"{line}: send takes a pid and a message, got {arity} arguments")
@@ -1029,7 +1275,7 @@ class _Gen:
             start = args[0] if arity >= 2 else _int(line, 0)
             stop = args[1] if arity >= 2 else args[0]
             step = args[2] if arity == 3 else _int(line, 1)
-            return self._helper_call(line, "eel_range", [start, stop, step])
+            return self._helper_call(line, "range", [start, stop, step])
         raise EelError(f"{line}: unknown builtin {name}")
 
     def method_form(self, expr: ir.Method) -> tuple:
@@ -1076,7 +1322,7 @@ class _Gen:
                 line, recv, name,
                 lambda v: _remote_call(
                     line, "erlang", "iolist_to_binary",
-                    [self._helper_call(line, "eel_join", [v, args[0]])],
+                    [self._helper_call(line, "join", [v, args[0]])],
                 ),
             )
         if name == "splitlines" and arity == 0:
@@ -1185,13 +1431,29 @@ class _Gen:
         if expr.op == "USub":
             return (Atom("op"), expr.line, Atom("-"), operand)
         if expr.op == "Not":
-            return (Atom("op"), expr.line, Atom("not"), operand)
+            return _remote_call(expr.line, "eel_rt", "not_", [operand])
         if expr.op == "UAdd":
             return operand
         raise EelError(f"unary operator {expr.op} is not supported")
 
+    _COMPARE = {
+        "Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge",
+    }
+    _PY_SYMBOL = {"Add": "add"}
+
     def _binop(self, expr: ir.BinOp) -> tuple:
         line = expr.line
+        if expr.op in self._COMPARE:
+            return self._helper_call(
+                line,
+                self._COMPARE[expr.op],
+                [self.expr_form(expr.left), self.expr_form(expr.right)],
+            )
+        if expr.op in self._PY_SYMBOL:
+            return self._helper_call(
+                line, self._PY_SYMBOL[expr.op],
+                [self.expr_form(expr.left), self.expr_form(expr.right)],
+            )
         if expr.op in _OP_SYMBOL:
             return _op(
                 line,
@@ -1202,32 +1464,41 @@ class _Gen:
         if expr.op == "FloorDiv":
             self._used_floordiv = True
             return self._helper_call(
-                line, "eel_floordiv", [self.expr_form(expr.left), self.expr_form(expr.right)]
+                line, "floordiv", [self.expr_form(expr.left), self.expr_form(expr.right)]
             )
         if expr.op == "Mod":
             self._used_mod = True
             return self._helper_call(
-                line, "eel_mod", [self.expr_form(expr.left), self.expr_form(expr.right)]
+                line, "mod", [self.expr_form(expr.left), self.expr_form(expr.right)]
             )
         if expr.op == "Pow":
             self._used_pow = True
             return self._helper_call(
-                line, "_eel_pow", [self.expr_form(expr.left), self.expr_form(expr.right)]
+                line, "pow", [self.expr_form(expr.left), self.expr_form(expr.right)]
             )
         raise EelError(f"binary operator {expr.op} is not supported")
 
+    def _truthy(self, expr) -> tuple:
+        """A condition: Python truthiness through the runtime (a comparison is already bool)."""
+        if isinstance(expr, ir.BinOp) and expr.op in ("Eq", "NotEq", "Lt", "LtE", "Gt", "GtE"):
+            return self.expr_form(expr)
+        return _remote_call(expr.line, "eel_rt", "truthy", [self.expr_form(expr)])
+
     def _boolop(self, expr: ir.BoolOp) -> tuple:
-        op = "andalso" if expr.op == "And" else "orelse"
+        """`and`/`or` return an operand (Python), evaluated lazily."""
+        name = "and" if expr.op == "And" else "or"
         form = self.expr_form(expr.operands[0])
         for operand in expr.operands[1:]:
-            form = (Atom("op"), expr.line, Atom(op), form, self.expr_form(operand))
+            form = _remote_call(expr.line, "eel_rt", name + "_", [form, self.expr_form(operand)])
         return form
 
     def _lambda_form(self, expr: ir.Lambda) -> tuple:
         saved_scope = dict(self._scope)
         saved_taken = dict(self._taken)
+        captured = self._begin_closure((ir.Return(value=expr.body, line=expr.line),))
         params = [_var(expr.line, self._bind(p)) for p in expr.params]
         body = self.expr_form(expr.body)
+        self._end_closure(captured)
         self._scope = saved_scope
         self._taken = saved_taken
         return (
@@ -1268,7 +1539,7 @@ class _Gen:
             if isinstance(q, ir.Gen):
                 self._used_iter = True
                 iter_form = self._helper_call(
-                    q.line, "eel_iter", [self.expr_form(q.iter)]
+                    q.line, "iter", [self.expr_form(q.iter)]
                 )
                 pattern = self._pattern(q.target)
                 out.append((Atom("generate"), q.line, pattern, iter_form))
@@ -1285,265 +1556,10 @@ class _Gen:
                     )
                 )
             elif isinstance(q, ir.Filter):
-                out.append(self.expr_form(q.expr))
+                out.append(self._truthy(q.expr))
             else:
                 raise EelError(f"cannot generate a qualifier for: {q!r}")
         return out
-
-    def iter_helper(self) -> tuple:
-        """eel_iter/1: map → keys, list → as is (anything else is a bad_generator)."""
-        line = 0
-        m = _var(line, "M")
-        l = _var(line, "L")
-        return (
-            Atom("function"),
-            line,
-            Atom("eel_iter"),
-            1,
-            [
-                (Atom("clause"), line, [m], [[_remote_call(line, "erlang", "is_map", [m])]],
-                 [_remote_call(line, "maps", "keys", [m])]),
-                (Atom("clause"), line, [l], [], [l]),
-            ],
-        )
-
-    def print_helpers(self) -> list:
-        """eel_print/1 + eel_str/1 (+ tuple/map): the Python-like display for print."""
-        line = 0
-
-        def call(name, args):
-            return _local_call(line, name, args)
-
-        def str_(form):
-            return call("eel_str", [form])
-
-        def is_(kind, var):
-            return [[_remote_call(line, "erlang", kind, [var])]]
-
-        def clause(pattern, guards, body):
-            return (Atom("clause"), line, [pattern], guards, body)
-
-        def char(code):
-            return (Atom("integer"), line, code)
-
-        def joined(items):
-            return _remote_call(line, "lists", "join", [_bin_literal(line, ", "), items])
-
-        def each(var, source):
-            return (Atom("lc"), line, str_(var),
-                    [(Atom("generate"), line, var, source)])
-
-        b, a, i, f, l, t, m, x = (
-            _var(line, name) for name in ("B", "A", "I", "F", "L", "T", "M", "X")
-        )
-        e = _var(line, "E")
-
-        str_fn = (Atom("function"), line, Atom("eel_str"), 1, [
-            clause(b, is_("is_binary", b), [b]),
-            clause(a, is_("is_atom", a),
-                   [_remote_call(line, "erlang", "atom_to_binary", [a, _atom(line, "utf8")])]),
-            clause(i, is_("is_integer", i),
-                   [_remote_call(line, "erlang", "integer_to_binary", [i])]),
-            clause(f, is_("is_float", f),
-                   [_remote_call(line, "erlang", "float_to_binary",
-                                 [f, _list_expr(line, [_atom(line, "short")])])]),
-            clause(l, is_("is_list", l),
-                   [_list_expr(line, [char(ord("[")), joined(each(e, l)), char(ord("]"))])]),
-            clause(t, is_("is_tuple", t),
-                   [call("eel_str_tuple",
-                         [_remote_call(line, "erlang", "tuple_to_list", [t])])]),
-            clause(m, is_("is_map", m),
-                   [call("eel_str_map",
-                         [_remote_call(line, "lists", "keysort",
-                                       [_int(line, 1),
-                                        _remote_call(line, "maps", "to_list", [m])])])]),
-            clause(x, [], [_remote_call(line, "io_lib", "format",
-                                        [(Atom("string"), line, "~p"),
-                                        _list_expr(line, [x])])]),
-        ])
-
-        one, items = _var(line, "One"), _var(line, "Items")
-        tuple_fn = (Atom("function"), line, Atom("eel_str_tuple"), 1, [
-            clause((Atom("nil"), line), [], [_bin_literal(line, "()")]),
-            clause((Atom("cons"), line, one, (Atom("nil"), line)), [],
-                   [_list_expr(line, [char(ord("(")), str_(one), _bin_literal(line, ",)")])]),
-            clause(items, [],
-                   [_list_expr(line, [char(ord("(")), joined(each(e, items)), char(ord(")"))])]),
-        ])
-
-        pairs, k, v = _var(line, "Pairs"), _var(line, "K"), _var(line, "V")
-        pair = _list_expr(line, [str_(k), _bin_literal(line, ": "), str_(v)])
-        pair_gen = (Atom("generate"), line, (Atom("tuple"), line, [k, v]), pairs)
-        map_fn = (Atom("function"), line, Atom("eel_str_map"), 1, [
-            clause((Atom("nil"), line), [], [_bin_literal(line, "{}")]),
-            clause(pairs, [], [
-                _list_expr(line, [char(ord("{")),
-                                  joined((Atom("lc"), line, pair, [pair_gen])),
-                                  char(ord("}"))]),
-            ]),
-        ])
-
-        shown = _var(line, "X")
-        print_fn = (Atom("function"), line, Atom("eel_print"), 1, [
-            clause(shown, [], [
-                _remote_call(line, "io", "format",
-                             [(Atom("string"), line, "~ts~n"),
-                              _list_expr(line, [str_(shown)])]),
-                _atom(line, "nil"),
-            ]),
-        ])
-        return [print_fn, str_fn, tuple_fn, map_fn]
-
-    def join_helper(self) -> tuple:
-        """eel_join/2: an iolist of the parts; a non-string is {bad_argument, join, Part}."""
-        line = 0
-        sep = _var(line, "Sep")
-        head = _var(line, "H")
-        tail = _var(line, "T")
-        one = (Atom("cons"), line, head, (Atom("nil"), line))
-        many = (Atom("cons"), line, head, tail)
-        is_bin = [[_remote_call(line, "erlang", "is_binary", [head])]]
-        return (Atom("function"), line, Atom("eel_join"), 2, [
-            (Atom("clause"), line, [_var(line, "_"), (Atom("nil"), line)], [],
-             [(Atom("nil"), line)]),
-            (Atom("clause"), line, [sep, one], is_bin, [head]),
-            (Atom("clause"), line, [sep, many], is_bin,
-             [_list_expr(line, [head, sep, _local_call(line, "eel_join", [sep, tail])])]),
-            (Atom("clause"), line, [_var(line, "_"), many], [],
-             [self._bad_argument(line, "join", head)]),
-        ])
-
-    def zip_helper(self) -> tuple:
-        """eel_zip/2: lists only, trimmed to the shorter one (Python), otherwise bad_argument."""
-        line = 0
-        a, b = _var(line, "A"), _var(line, "B")
-        is_list = lambda v: _remote_call(line, "erlang", "is_list", [v])  # noqa: E731
-        not_list = lambda v: (Atom("op"), line, Atom("not"), is_list(v))  # noqa: E731
-        trim = (Atom("atom"), line, Atom("trim"))
-        return (Atom("function"), line, Atom("eel_zip"), 2, [
-            (Atom("clause"), line, [a, b], [[is_list(a), is_list(b)]],
-             [_remote_call(line, "lists", "zip", [a, b, trim])]),
-            (Atom("clause"), line, [a, b], [[not_list(a)]],
-             [self._bad_argument(line, "zip", a)]),
-            (Atom("clause"), line, [a, b], [], [self._bad_argument(line, "zip", b)]),
-        ])
-
-    def enumerate_helper(self) -> tuple:
-        """eel_enumerate/2: (Start, List) → [{N, X}]; a list only."""
-        line = 0
-        start, items = _var(line, "Start"), _var(line, "List")
-        is_int = lambda v: _remote_call(line, "erlang", "is_integer", [v])  # noqa: E731
-        is_list = lambda v: _remote_call(line, "erlang", "is_list", [v])  # noqa: E731
-        return (Atom("function"), line, Atom("eel_enumerate"), 2, [
-            (Atom("clause"), line, [start, items], [[is_int(start), is_list(items)]],
-             [_remote_call(line, "lists", "enumerate", [start, items])]),
-            (Atom("clause"), line, [start, items], [[(Atom("op"), line, Atom("not"), is_int(start))]],
-             [self._bad_argument(line, "enumerate", start)]),
-            (Atom("clause"), line, [start, items], [],
-             [self._bad_argument(line, "enumerate", items)]),
-        ])
-
-    def range_helper(self) -> tuple:
-        """eel_range/3: Python's range (stop excluded, any step, empty ranges are [])."""
-        line = 0
-        start, stop, step = (
-            _var(line, "Start"), _var(line, "Stop"), _var(line, "Step")
-        )
-        is_int = lambda v: _remote_call(line, "erlang", "is_integer", [v])  # noqa: E731
-        not_int = lambda v: (Atom("op"), line, Atom("not"), is_int(v))  # noqa: E731
-        greater = lambda x, y: _op(line, ">", x, y)  # noqa: E731
-        ge = lambda x, y: _op(line, ">=", x, y)  # noqa: E731
-        le = lambda x, y: _op(line, "=<", x, y)  # Erlang spells it =< , not <=
-        less = lambda x, y: _op(line, "<", x, y)  # noqa: E731
-        zero = _int(line, 0)
-        recurse = _local_call(
-            line, "eel_range",
-            [_op(line, "+", start, step), stop, step],
-        )
-        return (Atom("function"), line, Atom("eel_range"), 3, [
-            (Atom("clause"), line, [start, stop, step], [[not_int(start)]],
-             [self._bad_argument(line, "range", start)]),
-            (Atom("clause"), line, [start, stop, step], [[not_int(stop)]],
-             [self._bad_argument(line, "range", stop)]),
-            (Atom("clause"), line, [start, stop, step], [[not_int(step)]],
-             [self._bad_argument(line, "range", step)]),
-            (Atom("clause"), line, [start, stop, step], [[_op(line, "=:=", step, zero)]],
-             [self._bad_argument(line, "range", zero)]),
-            # empty ranges: a step pointing the other way — as in Python
-            (Atom("clause"), line, [start, stop, step],
-             [[greater(step, zero), ge(start, stop)]], [(Atom("nil"), line)]),
-            (Atom("clause"), line, [start, stop, step],
-             [[less(step, zero), le(start, stop)]], [(Atom("nil"), line)]),
-            (Atom("clause"), line, [start, stop, step], [],
-             [(Atom("cons"), line, start, recurse)]),
-        ])
-
-    def _num_helper(self, name: str, line: int, int_body, float_body) -> tuple:
-        a = _var(line, "A")
-        b = _var(line, "B")
-        is_int = lambda v: _remote_call(line, "erlang", "is_integer", [v])  # noqa: E731
-        guard = [[is_int(a), is_int(b)]]
-        return (Atom("function"), line, Atom(name), 2, [
-            (Atom("clause"), line, [a, b], guard, [int_body]),
-            (Atom("clause"), line, [a, b], [], [float_body]),
-        ])
-
-    def mod_helper(self) -> tuple:
-        line = 0
-        a = _var(line, "A")
-        b = _var(line, "B")
-        mod_int = _op(line, "rem", _op(line, "+", _op(line, "rem", a, b), b), b)
-        mod_float = _remote_call(line, "math", "fmod", [
-            _op(line, "+", _remote_call(line, "math", "fmod", [a, b]), b), b,
-        ])
-        return self._num_helper("eel_mod", line, mod_int, mod_float)
-
-    def floordiv_helper(self) -> tuple:
-        line = 0
-        a = _var(line, "A")
-        b = _var(line, "B")
-        mod_int = _op(line, "rem", _op(line, "+", _op(line, "rem", a, b), b), b)
-        div_int = _op(line, "div", _op(line, "-", a, mod_int), b)
-        div_float = _remote_call(line, "erlang", "float",
-            [_remote_call(line, "math", "floor", [_op(line, "/", a, b)])])
-        return self._num_helper("eel_floordiv", line, div_int, div_float)
-
-    def pow_helpers(self) -> list:
-        """The private _eel_pow/2 and _eel_pow_loop/3: int**int (≥0) stays integral,
-        otherwise math:pow."""
-        line = 0
-        a = _var(line, "A")
-        b = _var(line, "B")
-        is_integer = lambda v: _remote_call(line, "erlang", "is_integer", [v])  # noqa: E731
-        guard = [[
-            is_integer(a), is_integer(b),
-            (Atom("op"), line, Atom(">="), b, _int(line, 0)),
-        ]]
-        pow_fn = (Atom("function"), line, Atom("_eel_pow"), 2, [
-            (Atom("clause"), line, [a, b], guard,
-             [_local_call(line, "_eel_pow_loop", [a, b, _int(line, 1)])]),
-            (Atom("clause"), line, [a, b], [],
-             [_remote_call(line, "math", "pow", [a, b])]),
-        ])
-
-        a2 = _var(line, "A")
-        n = _var(line, "N")
-        acc = _var(line, "Acc")
-        even_guard = [[(Atom("op"), line, Atom("=:="),
-                        (Atom("op"), line, Atom("rem"), n, _int(line, 2)), _int(line, 0))]]
-        loop_fn = (Atom("function"), line, Atom("_eel_pow_loop"), 3, [
-            (Atom("clause"), line, [_var(line, "_"), _int(line, 0), acc], [], [acc]),
-            (Atom("clause"), line, [a2, n, acc], even_guard,
-             [_local_call(line, "_eel_pow_loop",
-                          [(Atom("op"), line, Atom("*"), a2, a2),
-                           (Atom("op"), line, Atom("div"), n, _int(line, 2)), acc])]),
-            (Atom("clause"), line, [a2, n, acc], [],
-             [_local_call(line, "_eel_pow_loop",
-                          [a2, (Atom("op"), line, Atom("-"), n, _int(line, 1)),
-                           (Atom("op"), line, Atom("*"), acc, a2)])]),
-        ])
-        return [pow_fn, loop_fn]
-
 
 def module_forms(module: ir.Module) -> list:
     return _Gen().module_forms(module)

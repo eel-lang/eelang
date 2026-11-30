@@ -17,6 +17,7 @@ from .errors import EelError
 from .term import Atom, term_to_erlang
 
 ESCRIPT = pathlib.Path(__file__).parent / "eel_compile.escript"
+RUNTIME = pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl"
 
 #: The "client ↔ escript" protocol version; on a mismatch the daemon is restarted.
 PROTOCOL = 2
@@ -235,6 +236,12 @@ class CompilerDaemon:
                 pass
         return stopped
 
+    def runtime(self, source: str, ebin: str) -> None:
+        """Compile the runtime module through the daemon."""
+        if self.ping() is None:
+            raise DaemonUnavailable("compiler daemon is not running")
+        self._request((Atom("runtime"), source, ebin))
+
     def compile(self, forms_path: pathlib.Path, erl: bool, *, autostart: bool = False) -> None:
         """Compile a blob through the daemon.
 
@@ -275,12 +282,19 @@ class CompilerProcess:
             self.starts += 1
         return self._proc
 
+    def runtime(self, source: str, ebin: str) -> None:
+        """Compile `eel_rt.erl` into ebin through the in-process escript."""
+        self._send((Atom("runtime"), source, ebin))
+
     def compile(self, forms_path: pathlib.Path, erl: bool) -> None:
         """Compile an ETF blob of forms; errors are EelError with the escript's text."""
-        proc = self._ensure()
-        request = term_to_erlang(
+        self._send(
             (Atom("compile"), str(forms_path), Atom("true") if erl else Atom("false"))
         )
+
+    def _send(self, request) -> None:
+        proc = self._ensure()
+        request = term_to_erlang(request)
         try:
             proc.stdin.write(request + ".\n")
             proc.stdin.flush()
@@ -327,6 +341,17 @@ def _needs_rebuild(entry, digest, ebin, artefacts, name, erl, dump_forms) -> boo
     if dump_forms and not (artefacts / f"{name}.abstr").exists():
         return True
     return False
+
+
+def _compile_runtime(source: str, ebin: str, daemon: bool) -> None:
+    """Compile `eel_rt.erl` into the project's ebin (the runtime is plain Erlang source)."""
+    if daemon:
+        try:
+            DAEMON.runtime(source, ebin)
+            return
+        except DaemonUnavailable:
+            pass
+    COMPILER.runtime(source, ebin)
 
 
 def build(
@@ -381,6 +406,10 @@ def build(
     for gone in sorted(set(previous) - set(current)):   # the module was removed or renamed
         for stale in (ebin / f"{gone}.beam", ebin / f"{gone}.erl", artefacts / f"{gone}.abstr"):
             stale.unlink(missing_ok=True)
+
+    runtime_beam = ebin / "eel_rt.beam"
+    if force or not runtime_beam.exists() or runtime_beam.stat().st_mtime < RUNTIME.stat().st_mtime:
+        _compile_runtime(str(RUNTIME), str(ebin), daemon)
 
     if jobs:
         forms_path = artefacts / "forms.etf"

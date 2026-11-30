@@ -324,6 +324,19 @@ class Expr:
 
 
 @dataclass(frozen=True)
+class Return:
+    """`return e` — allowed only in tail position.
+
+    The frontend normalizes every tail block to end in a Return (a trailing expression
+    becomes one); a Return anywhere else is a compile error, so the generator sees
+    returns only as the last statement of a block.
+    """
+
+    value: object
+    line: int
+
+
+@dataclass(frozen=True)
 class Function:
     name: str
     params: tuple

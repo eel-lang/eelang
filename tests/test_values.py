@@ -18,6 +18,13 @@ ERL = shutil.which("erl")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+def _remote(form):
+    """(module, function) of a remote call form, or None."""
+    if isinstance(form, tuple) and form and form[0] == "call" and form[2][0] == "remote":
+        return form[2][2][2], form[2][3][2]
+    return None
+
+
 def _body(source: str, name: str = "m"):
     """The module's only function and its body (the last expression of the clause)."""
     forms = compile_source(source, "src/m.eel", name)
@@ -25,22 +32,24 @@ def _body(source: str, name: str = "m"):
     return fn[4][0][4][0]
 
 
-def test_mod_uses_helper():
+def test_mod_uses_runtime():
     body = _body("def m(a, b):\n    a % b\n")
     assert body[0] == Atom("call")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_mod"))
+    assert body[2] == (Atom("remote"), 2,
+                       (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("mod")))
 
 
-def test_floordiv_uses_helper():
+def test_floordiv_uses_runtime():
     body = _body("def m(a, b):\n    a // b\n")
     assert body[0] == Atom("call")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_floordiv"))
+    assert body[2] == (Atom("remote"), 2,
+                       (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("floordiv")))
 
 
-def test_pow_emits_helper():
+def test_pow_uses_runtime():
     forms = compile_source("def m(a, b):\n    a ** b\n", "src/m.eel", "m")
     names = [f[2] for f in forms if f[0] == Atom("function")]
-    assert names == [Atom("m"), Atom("_eel_pow"), Atom("_eel_pow_loop")]
+    assert names == [Atom("m")]  # no helpers are generated into the module
 
 
 def test_dict_string_keys():
@@ -164,12 +173,16 @@ def test_assignment_semantics_in_erl():
 
 def test_if_form():
     body = _clause_body("def f(c):\n    if c:\n        v = 1\n    else:\n        v = 2\n    v\n")
+    # a branch in the middle of a body joins: {match, V@2, {case, …}}
     assert body[0][0] == Atom("match")
-    assert body[0][2] == (Atom("var"), 2, Atom("V"))
+    assert body[0][2] == (Atom("var"), 2, Atom("V@2"))
     case = body[0][3]
     assert case[0] == Atom("case") and len(case[3]) == 2
     assert case[3][0][2] == [(Atom("atom"), 2, Atom("true"))]
     assert case[3][1][2] == [(Atom("atom"), 2, Atom("false"))]
+    # each branch ends with its own (unique) version of the live name
+    assert case[3][0][4][-1] == (Atom("var"), 2, Atom("V"))
+    assert case[3][1][4][-1] == (Atom("var"), 2, Atom("V@1"))
 
 
 def test_match_no_fallthrough():
@@ -195,14 +208,29 @@ def test_capture_pattern():
 def test_branch_errors():
     import pytest
     from eel.errors import EelError
-    for source in [
-        # different targets only in a NON-tail position (tails may now differ)
-        "def f(c):\n    if c:\n        a = 1\n    else:\n        b = 2\n    a\n",
-        "def f(v):\n    match v:\n        case 1:\n            a = 1\n        case 2:\n            b = 2\n    a\n",
-        "def f(c):\n    if c:\n        v = 1\n",   # if without else
+    for source, message in [
+        # a live name assigned in only some branches and unbound before
+        ("def f(c):\n    if c:\n        a = 1\n    else:\n        b = 2\n    a\n", "may be unbound after"),
+        ("def f(v):\n    match v:\n        case 1:\n            a = 1\n        case 2:\n            b = 2\n    a\n", "may be unbound after"),
+        # a name read after the branch but never assigned anywhere
+        ("def f(c):\n    if c:\n        print(1)\n    z\n", "never assigned"),
     ]:
-        with pytest.raises(EelError):
+        with pytest.raises(EelError, match=message):
             compile_source(source, "src/m.eel", "m")
+
+
+def test_if_without_else_is_allowed():
+    # mid-body, nothing live after it: the case is a plain statement, no join needed
+    body = _clause_body("def f(c):\n    if c:\n        print('yes')\n    None\n")
+    assert body[0][0] == Atom("case")
+    assert body[1] == (Atom("atom"), 4, Atom("nil"))  # the tail value
+    # the missing else path falls through: the false clause is just nil
+    assert body[0][3][1][4] == [(Atom("atom"), 2, Atom("nil"))]
+
+    body = _clause_body("def f(c):\n    if c:\n        1\n")
+    case = body[0]
+    assert case[0] == Atom("case")
+    assert case[3][1][4] == [(Atom("atom"), 2, Atom("nil"))]
 
 
 def test_branching_semantics_and_crash():
@@ -291,7 +319,7 @@ def test_lambda_form():
     assert body[0] == Atom("fun")
     clause = body[2][1][0]
     assert clause[2] == [(Atom("var"), 2, Atom("X"))]
-    assert clause[4][0][2] == Atom("+")
+    assert _remote(clause[4][0]) == ("eel_rt", "add")  # `+` goes through the runtime
 
 
 def test_lambda_two_params():
@@ -312,7 +340,7 @@ def test_listcomp_basic():
     gen = body[3][0]
     assert gen[0] == Atom("generate")
     assert gen[2] == (Atom("var"), 2, Atom("X"))
-    assert gen[3][0] == Atom("call") and gen[3][2][2] == Atom("eel_iter")
+    assert _remote(gen[3]) == ("eel_rt", "iter")
 
 
 def test_listcomp_expr():
@@ -322,7 +350,8 @@ def test_listcomp_expr():
 
 def test_listcomp_filter():
     body = _expr_form("def f(l):\n    [x for x in l if x > 0]\n")
-    assert body[3][1][2] == Atom(">")  # the filter is an expression
+    # a comparison in a filter goes through the runtime (Python's mixed-type crash)
+    assert _remote(body[3][1]) == ("eel_rt", "gt")
 
 
 def test_listcomp_two_filters():
@@ -347,8 +376,8 @@ def test_dictcomp_keys():
     body = fn[4][0][4][0]
     assert body[0] == Atom("mc")
     gen = body[3][0]
-    assert gen[3][0] == Atom("call") and gen[3][2][2] == Atom("eel_iter")
-    assert any(f[2] == Atom("eel_iter") for f in forms if f[0] == Atom("function"))
+    assert _remote(gen[3]) == ("eel_rt", "iter")
+    assert not any(f[2] == Atom("iter") for f in forms if f[0] == Atom("function"))
 
 
 def test_dictcomp_items():
@@ -422,7 +451,7 @@ def test_filter_non_bool_skips():
         [ERL, "-noshell", "-pa", str(ebin), "-eval", 'io:format("~p~n",[f:f([1,2])]), halt().'],
         capture_output=True, text=True, check=True,
     )
-    assert out.stdout.strip() == "[]"  # filter 1 (not true) skips instead of crashing
+    assert out.stdout.strip() == "[1,2]"  # a constant 1 is truthy in Python
 
 
 def test_import_remote_form():
@@ -519,7 +548,7 @@ def test_items_nonname_receiver():
     gen = body[3][0]
     assert gen[0] == Atom("generate")          # not m_generate
     assert gen[2][0] == Atom("tuple")          # {K, V}
-    assert gen[3][0] == Atom("call") and gen[3][2][2] == Atom("eel_iter")
+    assert _remote(gen[3]) == ("eel_rt", "iter")
 
 
 def test_bare_tuple_pattern():
@@ -549,7 +578,8 @@ def test_no_temp_variables():
     # % and // no longer build an inline begin…end with temporary `_eel@N`
     body = _expr_form("def m(_value, y):\n    _value % y\n")
     assert body[0] == Atom("call")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_mod"))
+    assert body[2] == (Atom("remote"), 2,
+                       (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("mod")))
     assert body[3][0] == (Atom("var"), 2, Atom("_value"))
 
 
@@ -637,7 +667,7 @@ def test_duplicate_same_arity_rejected():
 def test_tail_if_returns_value():
     body = _clause_body("def f(c):\n    if c:\n        1\n    else:\n        2\n")
     assert len(body) == 1 and body[0][0] == Atom("case")
-    assert body[0][2] == (Atom("var"), 2, Atom("C"))
+    assert _remote(body[0][2]) == ("eel_rt", "truthy")  # the condition checks truthiness
 
 
 def test_tail_match_returns_value():
@@ -647,11 +677,11 @@ def test_tail_match_returns_value():
     assert len(body[0][3]) == 2
 
 
-def test_tail_case_with_assignments_still_binds():
+def test_tail_case_with_assignments_is_the_value():
+    # in tail position the case itself is the value — no join, no match wrapper
     body = _clause_body("def f(c):\n    if c:\n        v = 1\n    else:\n        v = 2\n")
-    assert len(body) == 1 and body[0][0] == Atom("match")
-    assert body[0][2] == (Atom("var"), 2, Atom("V"))
-    assert body[0][3][0] == Atom("case")
+    assert len(body) == 1 and body[0][0] == Atom("case")
+    assert body[0][3][0][4][-1] == (Atom("match"), 3, (Atom("var"), 3, Atom("V")), (Atom("integer"), 3, 1))
 
 
 def test_tail_case_semantics_in_erl():

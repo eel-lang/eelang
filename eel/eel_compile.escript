@@ -10,6 +10,7 @@
 %%
 %% Requests (Erlang terms, one per line):
 %%   {compile, EtfPath, ErlFlag}.  → OK | ERR <base64 of the text>
+%%   {runtime, SrcPath, EbinDir}.  → OK | ERR <base64 of the text>  (eel_rt.erl → eel_rt.beam)
 %%   {ping}.                       → OK <base64 "version=… compiled=…">
 %%   {stop}.                       → OK, remove the socket and exit (daemon mode only)
 %% The forms are an ETF blob `[{Base, Forms, SourcePath}, …]` (see eel/etf.py).
@@ -115,6 +116,11 @@ handle(Line, Compiled) ->
                 ok -> {reply, "OK\n", Compiled + 1};
                 {error, Text} -> {reply, error_line(Text), Compiled}
             end;
+        {runtime, SrcPath, EbinDir} ->
+            case compile_runtime(SrcPath, EbinDir) of
+                ok -> {reply, "OK\n", Compiled};
+                {error, Text} -> {reply, error_line(Text), Compiled}
+            end;
         ping ->
             {reply, ok_line(io_lib:format("version=~ts compiled=~p", [?PROTOCOL, Compiled])), Compiled};
         stop ->
@@ -128,6 +134,8 @@ parse_request(Line) ->
         {ok, Tokens, _} ->
             case erl_parse:parse_term(Tokens) of
                 {ok, {compile, Path, ErlFlag}} when is_list(Path) -> {compile, Path, ErlFlag};
+                {ok, {runtime, SrcPath, EbinDir}} when is_list(SrcPath), is_list(EbinDir) ->
+                    {runtime, SrcPath, EbinDir};
                 {ok, {ping}} -> ping;
                 {ok, {stop}} -> stop;
                 _ -> error
@@ -162,6 +170,17 @@ compile_jobs(EtfPath, ErlFlag) ->
 
 compile_all(Jobs, ErlFlag) ->
     compile_each(Jobs, ErlFlag).
+
+%% The runtime is plain Erlang source: compile it into the project's ebin.
+compile_runtime(SrcPath, EbinDir) ->
+    case compile:file(SrcPath, [return, debug_info, {outdir, EbinDir}]) of
+        {ok, _Mod} -> ok;
+        {ok, _Mod, _Warnings} -> ok;
+        {error, Errors, _Warnings} ->
+            {error, format_errors(SrcPath, Errors)};
+        error ->
+            {error, io_lib:format("~ts: compilation failed", [SrcPath])}
+    end.
 
 compile_each([], _ErlFlag) ->
     ok;

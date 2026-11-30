@@ -6,16 +6,23 @@ import base64
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 from .term import Atom, term_to_erlang
 
 ESCRIPT = pathlib.Path(__file__).parent / "repl.escript"
+RUNTIME = pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl"
 
 
 class ErlangRepl:
     def __init__(self):
+        # the runtime is compiled by the escript itself (one source, module and REPL alike)
+        runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
+        runtime_src = runtime_dir / RUNTIME.name
+        runtime_src.write_text(RUNTIME.read_text(encoding="utf-8"), encoding="utf-8")
+        self._runtime_dir = runtime_dir
         self.proc = subprocess.Popen(
-            ["escript", str(ESCRIPT)],
+            ["escript", str(ESCRIPT), str(runtime_src)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

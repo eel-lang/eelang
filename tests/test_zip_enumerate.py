@@ -35,24 +35,22 @@ def _function_names(source: str, name: str = "m") -> list:
 def test_zip_call_form():
     body = _body("def m(a, b):\n    zip(a, b)\n")
     assert body[0] == Atom("call")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_zip"))
+    assert body[2] == (Atom("remote"), 2, (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("zip")))
     assert body[3] == [(Atom("var"), 2, Atom("A")), (Atom("var"), 2, Atom("B"))]
 
 
 def test_enumerate_defaults_to_zero():
     body = _body("def m(xs):\n    enumerate(xs)\n")
-    assert body[2] == (Atom("atom"), 2, Atom("eel_enumerate"))
+    assert body[2] == (Atom("remote"), 2, (Atom("atom"), 2, Atom("eel_rt")), (Atom("atom"), 2, Atom("enumerate")))
     assert body[3] == [(Atom("integer"), 2, 0), (Atom("var"), 2, Atom("Xs"))]
 
     body = _body("def m(xs):\n    enumerate(xs, 5)\n")
     assert body[3] == [(Atom("integer"), 2, 5), (Atom("var"), 2, Atom("Xs"))]
 
 
-def test_helpers_emitted_on_demand():
-    assert _function_names("def m(a, b):\n    zip(a, b)\n")[1:] == [Atom("eel_zip")]
-    assert _function_names("def m(xs):\n    enumerate(xs)\n")[1:] == [
-        Atom("eel_enumerate")
-    ]
+def test_no_helpers_are_generated():
+    assert _function_names("def m(a, b):\n    zip(a, b)\n") == [Atom("m")]
+    assert _function_names("def m(xs):\n    enumerate(xs)\n") == [Atom("m")]
     assert _function_names("def m(xs):\n    xs\n") == [Atom("m")]
 
 
@@ -71,7 +69,7 @@ def test_arity_errors():
 def test_zip_can_be_shadowed():
     src = "def zip(a, b):\n    a\n\ndef m(xs, ys):\n    zip(xs, ys)\n"
     names = _function_names(src)
-    assert Atom("eel_zip") not in names  # the builtin is not pulled in
+    assert names == [Atom("zip"), Atom("m")]  # the user's def wins
     tmp = pathlib.Path(tempfile.mkdtemp())
     (tmp / "src").mkdir()
     (tmp / "src" / "m.eel").write_text(src)
