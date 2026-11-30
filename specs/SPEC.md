@@ -8,109 +8,79 @@ parent: eel-architecture
 
 # Eel — the compiler package
 
-The `eel/` package turns an `.eel` source into the Erlang Abstract Format and a `.beam`. The language
-rules live in architecture.md, the pattern rules in `eel-patterns` (patterns.md); here we cover the
-package's responsibilities, its boundaries and its stages.
+The `eel/` package turns an `.eel` source into the Erlang Abstract Format and a `.beam`. The
+language rules live in architecture.md (patterns in `eel-patterns`); here — the package's
+responsibilities, boundaries and stages.
 
 ## Responsibilities
 
-- `python -m eel build DIR` compiles the `src/*.eel` tree into `build/dev/erlang/<app>/ebin` (`<app>`
-  is the project directory name); the forms go into `build/dev/erlang/<app>/_eel_artefacts/forms.etf`
-  as an ETF blob (`.abstr`/`.erl` only with the `--dump-forms`/`--erl` flags).
-- Compile errors are `eel: <path>:<line>: <text>` on stderr, exit 1 (no traceback). The message text
-  is English (lowercase, no trailing period); the docs, comments and docstrings are English too.
-- The package shells out only to `escript` (the compilation driver). The parser is the stock
-  `ast.parse` from CPython 3.15; `compile()` is not called, so Python's checks do not get in the way of
-  our semantics.
+- `python -m eel build DIR` compiles the `src/**` tree into `build/dev/erlang/<app>/ebin`
+  (`<app>` is the project directory name). The manifest and the ETF blob of forms live in
+  `build/dev/erlang/<app>/_eel_artefacts/`; `.erl`/`.abstr` only with `--erl`/`--dump-forms`.
+- Compile errors are `eel: <path>:<line>: <text>` on stderr, exit 1, no traceback, errors of
+  all modules collected in one run. The message text is English (lowercase, no trailing
+  period); so are the docs, comments and docstrings.
+- The package shells out only to `escript` (the compilation driver) and to `erl` (for `eel
+  run`). The parser is the stock `ast.parse` from CPython 3.15; `compile()` is never called.
+- The runtime is one Erlang module, `eel/runtime/eel_rt.erl`, compiled into the project's ebin
+  by the build. The only names the language reserves are the module `eel_rt` and the rewrite
+  marker `__eel_match__`.
 
 ## Stages
 
-- `frontend.py` — Python AST → IR. Atoms and strings are told apart by the source quotes (`'ok'` is an
-  atom, `"ok"` a string): `ast` does not keep the quoting style, so the frontend recovers it with the
-  tokenizer. Function bodies are sequences of statements: assignment (name/list/tuple), `return`, an
-  expression; `|=` — a map merge; `if`/`else` and `match`/`case` (patterns: literals, `_`, capture, or,
-  lists/tuples, dict; guard); `for`/`while`/`del`/AugAssign (other than `|=`)/assignment through an
-  index-attribute are errors. Classes `AtomPrefixed`: the constructor `T(…)` is inlined into the tuple
-  `{t, …}` and the pattern `case T(…)` → `{t, …}`; `snake_case` is a port of Gleam's; `NativeRecord`/`Map`
-  are errors; constructor and class-pattern arity is checked; decorators are allowed on functions only
-  (`@dec` resolving through imports/scope, `@mod.dec` → `fun mod:dec/1`, and calls; arity 1 is checked
-  statically); the built-ins `Ok`/`Error` (the prelude) → `{ok, …}`/`{error, …}`; a user `class Ok`/
-  `class Error` overrides the prelude (a second user definition is an error).
-  `lambda` → IR; list/dict comprehensions (every generator through `eel_iter`,
-  `for k, v in m.items()` → a map generator, the `.items()` receiver may be any expression); a method
-  call → `ir.Method` (name, arity, receiver); the built-ins `print`/`zip`/`enumerate`/`range` are
-  ordinary `ir.Call`s (resolved in the backend as a fallback, which is why they are redefinable by
-  name); a `def` inside a function body → `ir.NestedDef`; a set comprehension or a generator expression
-  is an error. `from a.b.c import f, g as h` — imports (several names, the `as` alias); `import *` and
-  `import X` are errors.
-- `ir.py` — the IR nodes; separates the backend from the Python AST so the frontend can be replaced by
-  a parser of our own.
-- `checks.py` — semantics that are not in the syntax (duplicates by (name, arity), reservation of
-  helper names including `eel_on_load`).
-- `backend.py` — IR → Erlang Abstract Format; the forms repeat Gleam's, the annotation is the `.eel`
-  line; the Python-semantics operators (`// % **`) are the helpers `eel_floordiv`/`eel_mod`/`_eel_pow`
-  (int and float), generated on demand; helper names are reserved; a linear scope per function maps
-  names as Gleam does (`x` → `X`, rebinding → `X@N`) and destructuring becomes a `match` with a
-  pattern; `if`/`match` → a `case` expression with the target assignment lifted out (the branches must
-  agree on the target); in a tail position of the body the `case` is the value itself, without a
-  `match` wrapper; `lambda` → `{'fun', …}`, a call of a name from scope → `{call, {var, …}}`;
-  definitions and calls are told apart by (name, arity); comprehensions → `lc`/`mc`/`m_generate`;
-  a nested `def` → `named_fun` (recursion) with the name bound as an ordinary variable and decorators
-  applied at once (`F = Dec(fun …)`), a name in `_scope` resolves as a variable, also in decorators;
-  `eel_iter/1` is generated on demand (map → keys, list → as is); decorators —
-  `f@impl/N` plus a wrapper through `persistent_term` and `eel_on_load/0` (`-on_load`);
-  stdlib methods are a table in the backend: `str` → `string:*`/`binary:*` under an `is_binary` check,
-  `dict` → `maps:*`, `list`/`tuple` → `count` through a `case` over `is_list`/`is_tuple` (fresh binder
-  names `_eel@…`), a wrong receiver → `erlang:error({bad_receiver, Method, Value})`, an unknown
-  name/arity → `EelError`;
-  a call of a name found nowhere but present in `BUILTINS` → the builtin form (`print` — exactly 1
-  argument, `zip` — 2, `enumerate` — 1 or 2, `range` — 1–3, `send` — 2, `self` — 0, `spawn` — 1,
-  otherwise `EelError`);
-  `zip`/`enumerate` → the helpers `eel_zip/2`, `eel_enumerate/2` (lists only, a non-list →
-  `{bad_argument, Name, V}`), `range` → `eel_range/3` (start, stop, step; integers, Python semantics) —
-  all generated on demand;
-  `match receive():` (subject — `ir.Receive`) → `{'receive', Clauses[, Timeout, AfterBody]}`: a
-  selective receive, the `case Timeout(ms):` clause becomes `after`; `send`/`self`/`spawn` →
-  `erlang:'!'/2`, `erlang:self/0`, `erlang:spawn/1`;
-  `print` → `eel_print/1` (`io:format("~ts~n")`), with the helpers `eel_str/1`, `eel_str_tuple/1`,
-  `eel_str_map/1` — the Python-like value display, generated on demand;
-  `term.py` prints Erlang floats (`1e-5` → `1.0e-5`) and strings (`\x{HEX}` for non-ASCII/control
-  characters); an import → `{call, {remote, a@b@c, f}}` (a name from scope wins over an import).
-- `term.py` — `Atom` and term printing to text for `file:consult`.
-- `eel_compile.escript` — the server: `{EtfPath, ErlFlag}.` requests from stdin, `OK` / `ERR <base64>`
-  answers; it decodes the ETF, calls `compile:forms` (+ `return`), writes `.beam` (and `.erl` with the
-  flag, through `erl_pp`); lint errors are formatted as `path:line: text` (no dump ever reaches the
-  outside).
-- `client.py` — the thin client of the build server (socket/json/pathlib, no compiler import): the
-  socket/pid/log paths, `ping`/`stop`/`build_remote`, server autostart.
-- `server.py` — the build server: `python -m eel.server <sock> <pid>`, JSON lines
-  `{"op": build|ping|stop}`, a sequential accept loop, a call to `build()`; it starts the compiler
-  daemon at startup and stops it in `finally` (including `SIGTERM`/`SIGINT`), so the daemon lives
-  exactly as long as the server.
-- `etf.py` — an External Term Format encoder: forms → a blob, no dependencies. `str` is encoded as a
-  **charlist** (in the forms it is `{string, L, "chars"}`), `int` — including arbitrary precision,
-  `float`, `tuple`, `list`; zlib compression when it pays off.
-- `compiler.py` — the pipeline (`compile_source`, `build` with the incremental `build.json` manifest
-  and `--force`), `CompilerDaemon` (a background escript on a unix socket: autostart, `ping`/`stop`,
-  protocol version check, fallback when unreachable) and `CompilerProcess` (an escript inside the
-  process — for `--no-daemon` and as the fallback path; it never starts the daemon itself, which lives
-  only as a child of the build server, and in `--daemon` mode the escript watches its parent through
-  stdin EOF);
-  `__main__.py` — the command line (`build [DIR] [--erl] [--dump-forms] [--no-daemon] [--force]`,
-  `daemon start|stop|status`); a build goes through the thin client of the server, and only falls back
-  to the in-process path.
-- `session.py` — shell mode: a cell → forms; the session keeps the name mapping/classes/imports.
-- `repl.py` + `repl.escript` — the persistent Erlang REPL (`erl_eval:exprs`, bindings live; `'$pp'` —
-  `erl_pp` of a form, for printing the equivalent; `print` output accumulates in the process dictionary
-  and is sent as an `OUT <base64>` frame before the `OK …` line, and the client writes it to stdout).
-- `notebook.py` — the ipykernel hook (`pre/post_run_cell` + an `ast_transformer` replacing the body
-  with `pass` + an input transformer for pattern assignments); before the result of a comprehension it
-  prints `erl: …`; a `nil` cell value is not printed.
+- **frontend.py** — rewrite → `ast.parse` → IR. Before parsing, a dictionary pattern as an
+  assignment target is rewritten into the marker call `__eel_match__(Target, Expr)`. The
+  frontend then reads the Python AST: capitalized `Name`s are atom literals everywhere
+  (expressions and patterns — `MatchAs` with a capitalized name is a literal, not a capture);
+  `MatchMapping`/`MatchSequence` become patterns; `MatchClass` becomes a type pattern for the
+  seven builtin checkers (`int/float/bool/str/list/tuple/dict`, no arguments, nothing bound)
+  and `Timeout(ms)` inside `match receive():` becomes the timeout clause; the subject tuple of
+  `match x, y:` lowers into a pair of subjects; `from x.y import z as u` and
+  `import x.y.z as u` resolve to `x@y`/`x@y@z` remote references. Rejected here: `for`,
+  `while`, `del`, augmented assignment other than `|=`, assignment through an index/
+  attribute, `import *` and relative imports, classes, bytes literals, capitalized `def`
+  names/parameters, a single-branch `match`, early `return`, a guard call or `%`/`//`/`**`
+  in a guard, a possibly unbound live name, a captured name being rebound.
+- **ir.py** — the IR nodes, every one carrying the `.eel` line; separates the backend from the
+  Python AST.
+- **checks.py** — semantics that are not syntax: duplicate (name, arity) pairs, the reserved
+  names (`eel_rt`, `__eel_match__`, `receive`, `Timeout`).
+- **gen.py** — IR → Erlang Abstract Format: `gen_block(stmts, env, tail_ok, live_after)` over
+  an immutable environment of name versions, the join of live names after a mid-body branch,
+  tail normalization (trailing expression → `return`), guards with the inlined truthiness
+  chain, comprehensions through `eel_rt:iter`, stdlib methods from the backend's table,
+  decorators of the two kinds (module: `persistent_term` + `-on_load`; local: applied at the
+  definition), `match receive():` → a real Erlang `receive` with an `after` timeout. The
+  compile attribute repeats Gleam's (`no_auto_import, nowarn_ignored, nowarn_unused_vars,
+  nowarn_unused_function, nowarn_nomatch, inline`).
+- **term.py** — `Atom` and term printing to text (float/string escapes), for `file:consult`
+  and tests.
+- **etf.py** — the External Term Format encoder: forms → a blob, no dependencies, arbitrary
+  precision ints, zlib when it pays off.
+- **eel_compile.escript** — the compiler server on stdin: `{EtfPath, ErlFlag}.` requests, `OK`
+  / `ERR <base64>` answers; decodes the ETF, calls `compile:forms` with `[return, debug_info,
+  {source, Path}]`, writes `.beam` (and `.erl` with the flag); known `erl_lint` errors are
+  formatted `path:line: text`, unknown ones are wrapped as "the generated Erlang was rejected
+  — this is a compiler bug"; no dump ever reaches the outside.
+- **build.py** — the project model: the `src/` tree, the module name from the file path, the
+  manifest `build.json` with per-module source hash, imports and exports (name → arities),
+  incremental rebuild of a module and its transitive dependents, the cross-module call check
+  against the export index, the compile order by imports, `eel_rt` compilation into ebin,
+  `--force`, a missing `src/` as an error.
+- **server.py + client.py** — the build server (one Python process, the escript compiler as
+  its child over stdin/stdout, TCP on 127.0.0.1, a token file in the cache directory, a thread
+  per connection, fingerprint check → `restart`) and the thin client (socket/pathlib, no
+  compiler import) with the in-process fallback.
+- **cli.py** — `build`, `run` (build + `erl` invocation with the code path), `shell`,
+  `daemon start|stop|status`.
+- **shell/** — the REPL: ETF transport, each cell in a monitored process (an interrupt kills
+  the cell, not the session), values printed in eel syntax, `def` in a cell as a nested
+  definition; **kernel.py** — the thin ipykernel declaring `language_info.name = "python"`.
 
 ## Boundaries and limits
 
-- Stage 7: the top level allows `def`, `class`, `from … import …`; the tree is `src/**` (module
-  `a@b@c`) and the output goes into `build/dev/erlang/<app>/ebin`. Out of scope: `import X`/`import *`,
-  generator expressions, `NativeRecord`/`Map`, `is`/`is not`, comparison chains, loops and mutation
-  (forbidden).
-- There are no types and no `-spec` is generated (see architecture.md).
+- The top level allows `def` and the two import forms. The tree is `src/**` (module `x@y`).
+  Out of scope: `import *` and relative imports, generator expressions, classes, sets,
+  slices, `is`/`is not`, loops and mutation (forbidden), exceptions, f-strings.
+- There are no types: annotations are documentation, no `-spec` is generated.
+- The parser is CPython's; eel never replaces it (see architecture.md — the one rewrite).

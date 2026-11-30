@@ -8,62 +8,74 @@ parent: eel-architecture
 
 # Eel — patterns
 
-A pattern is the shape of a value: it binds names and checks that the value matches. Patterns
-compile to Erlang patterns of the same forms Gleam produces (pinned by the parity tests); a
-mismatch **crashes the process** (let it crash) instead of returning "not found". Patterns live in
-the frontend (parsing and checks) and the backend (form generation); a pattern assignment with a
-constructor additionally needs a source rewrite.
+A pattern is the shape of a value: it binds names and checks that the value matches. A mismatch
+**crashes the process** ("let it crash") — `badmatch` for an assignment, `case_clause` for
+`match`. The compiler does not require exhaustiveness. Patterns live in the frontend (parsing
+and checks) and the generator (forms).
 
 ## Where patterns are allowed
 
-- **Assignment** `Pattern = expr` — valid Python: a name, a tuple/list, `*rest`.
-- **Pattern assignment** `Ctor(args) = expr` — invalid Python (you cannot assign to a call), so the
-  source is rewritten before parsing (see below). Allows nested constructors, lists/tuples, `*rest`,
-  literals, `_`.
-- **`match`/`case`** — the main syntax, plus `|` (or) and `if guard`.
+- **Assignment** `Pattern = expr` — the form for a single pattern: names, `_`, literals,
+  atoms, tuples, lists, dictionaries, type patterns. Valid Python parses as is; a dictionary
+  target does not (Python: "cannot assign to dict literal"), so it is rewritten before
+  parsing — see below.
+- **`match`/`case`** — two or more branches; the same pattern forms plus `|` alternatives and
+  a guard (`case p if g:`). A single branch is a compile error pointing at `=`.
+- **`match x, y:`** — the subjects are a pair; comma-separated `case` patterns match it
+  element-wise.
+- **Function parameters and comprehension targets** — irrefutable patterns (a name; a
+  tuple/list pattern in a comprehension target, which skips non-matching elements as in
+  Python).
 
-## Compilation
+## The pattern forms
 
 | Pattern | Erlang |
 |---|---|
-| `name` | `{var, 'Name'}` — a new name; on rebinding — `X@N` |
+| `name` (lowercase) | `{var, 'Name'}` — a new binding; on rebinding — `X@N` |
 | `_` | `{var, '_'}` |
-| literal | `{integer, …}`, `{float, …}`, `{bin, …}`, `{atom, …}` |
+| `Ok`, `MyError` (capitalized) | `{atom, ok}`, `{atom, my_error}` — a literal, **not** a binding |
+| `True`/`False`/`None` | `{atom, true}`/`{atom, false}`/`{atom, nil}` |
+| literal | `{integer, …}`, `{float, …}`, `{bin, …}` — strict (`=:=`): `case 1` does not match `1.0` |
 | `(a, b)` | `{tuple, [A, B]}` |
 | `[h, *t]` | `{cons, H, T}`; `[a, b]` → `{cons, A, {cons, B, nil}}` |
-| `{'k': v}` | `{map, [{map_field_exact, K, V}]}` |
-| `T(x, y)` | `{tuple, [{atom, t}, X, Y]}` — the tag is `snake_case`, as in Gleam |
+| `{"k": v}` | `{map, [{map_field_exact, <<"k">>, V}]}` — binary key |
+| `{Ok: v}` | `{map, [{map_field_exact, ok, V}]}` — atom key |
+| `int()` … `dict()` | a guard BIF: `is_integer` … `is_map` — checks, binds nothing |
 | `p1 \| p2` | one clause per alternative, sharing the body |
 
-`Ok`/`Error` are built in (the prelude): `Ok(x)` → `{ok, x}`, `Error(e)` → `{error, e}`.
+A type pattern takes no arguments; `case foo(x):` (any other pattern call) is a compile error
+listing the seven checkers: `int() float() bool() str() list() tuple() dict()`. `Ok(...)` with
+arguments is a compile error (no types in this release). `Timeout(ms)` is the timeout clause
+and only exists inside `match receive():`; elsewhere `Timeout` is the atom `timeout`.
 
 ## Rules
 
-- **Binding**: every name becomes a new Erlang variable. Repeating a name inside one pattern is a
-  compile error (otherwise Erlang would silently compare distinct variables). In `match` Python's own
-  parser catches it; in an assignment pattern the frontend check does; in `x, x = …` Python simply
-  rebinds the name, and eel, like Python, keeps the last value.
-- **Mismatch** → crash: `badmatch` for an assignment, `case_clause` for `match`. The compiler does
-  not require exhaustiveness — a difference from Gleam.
-- **The value** of an assignment is the RHS: both forms produce a single `{match, Pattern, Value}`.
-- **Or-patterns do not bind names** — otherwise the alternatives would diverge by variables.
-- **Class patterns** check the arity against the class fields and tell a list from a tuple by the
-  source brackets: `[a, b]` is a list, `(a, b)` is a tuple. Python's `match` does not distinguish
-  them, so the frontend reads the brackets with the tokenizer.
-- **Literals are strict** (Erlang `=:=`): `case 1` does not match `1.0`, whereas Python's `match`
-  would match them. Numbers of different types are different values.
+- **Binding**: every lowercase name becomes a new Erlang variable. Repeating a name inside one
+  pattern is a compile error (Erlang would silently compare distinct variables); in `match`
+  Python's own parser catches it first. `x, x = …` rebinds, as in Python.
+- **Capitalized names never bind**: `Ok = f()` checks that `f()` returned the atom `ok` and
+  binds nothing. The frontend reads CPython's capture `MatchAs` for `case Ok:` as a literal.
+- **The value** of an assignment is the RHS (Erlang's match evaluates to it).
+- **Or-patterns** bind names only if every alternative binds the same names.
+- **Literals are strict**: numbers of different types are different values.
 - **`*`** — one, at the end, lists only.
-- Bindings made inside a `case` branch do not leak out (branch scope).
+- **Multi-subject**: `match x, y:` lowers to the pair `{X, Y}` (each subject computed once);
+  `case 1, list():` → `{1, L} when is_list(L)`. `match (x, y):` behaves identically (the AST
+  does not distinguish, and the semantics coincide).
+- **Bindings inside a branch do not leak**: after a mid-body branch only the live names
+  survive (the join, architecture.md §Generator).
 
-## Pattern assignment: the source rewrite
+## The dictionary-target rewrite
 
-`Ctor(args) = expr` is invalid Python, so `rewrite_pattern_assignments` replaces the statement with
-`__pattern_match__(Ctor(args), expr)` — a valid call — before `ast.parse`; the frontend turns it into
-an `Assign` with a pattern. The line count is preserved, so error positions do not shift. In the
-notebook the rewrite is installed as an input transformer (before Python's parser), so no SyntaxError
-appears — at the cost of highlighting and autocomplete not understanding such a line.
+`{"key": [x, y, z]} = data` is not valid Python, so before `ast.parse` the statement becomes
+`__eel_match__({"key": [x, y, z]}, data)` — a valid call the frontend reads as an assignment
+with a dictionary pattern. The token scan looks for the first `=` at bracket depth zero
+(skipping `==`, `!=`, `<=`, `>=`); a `{` anywhere in the target side triggers the rewrite.
+Nested dictionaries inside tuple/list targets rewrite too. Positions are preserved (the
+statement stays one line). `__eel_match__` is a reserved name. The same mechanism served the
+old constructor patterns; it is the only place eel syntax leaves Python.
 
 ## Not supported
 
-`as` patterns; named class fields `T(x=…)`; `mod.T`; a non-literal dict key; `*` anywhere but the end,
-and more than one.
+`as` patterns; named fields `T(x=…)`; a non-literal dict key in a pattern; `*` anywhere but
+the end, and more than one; class patterns (no types).
