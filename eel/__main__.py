@@ -33,15 +33,123 @@ def main(argv: list[str] | None = None) -> int:
         help="rebuild every module, ignoring the incremental manifest",
     )
 
+    r = sub.add_parser("run", help="build the project and run a function of a module")
+    r.add_argument("dir", nargs="?", default=".", help="project root (default: .)")
+    r.add_argument("module", help="the module name (src/<module>.eel)")
+    r.add_argument("function", help="the function to call")
+    r.add_argument("arguments", nargs="*", help="arguments passed as strings")
+    r.add_argument("--no-daemon", action="store_true", help="compile in this process")
+    r.add_argument("--force", action="store_true", help="rebuild every module")
+
+    sh = sub.add_parser("shell", help="an interactive eel session (the REPL in the terminal)")
+    sh.add_argument("dir", nargs="?", default=None, help="project root to put on the code path")
+
+    k = sub.add_parser("install-kernel", help="register the eel kernelspec for Jupyter")
+    k.add_argument("action", nargs="?", choices=["install"], default="install")
+
     d = sub.add_parser("daemon", help="background build server and compiler daemon")
     d.add_argument("action", choices=["start", "stop", "status"])
 
     args = parser.parse_args(argv)
     if args.command == "build":
         return _build(args)
+    if args.command == "run":
+        return _run(args)
+    if args.command == "shell":
+        return _shell(args)
+    if args.command == "install-kernel":
+        return _install_kernel()
     if args.command == "daemon":
         return _daemon(args.action)
     return 1
+
+
+def _install_kernel() -> int:
+    """Write the kernelspec so `jupyter notebook` offers the Eel kernel."""
+    try:
+        from .kernel import install_kernelspec
+    except ImportError as exc:  # ipykernel/jupyter_core are optional
+        print(f"eel: {exc} — pip install ipykernel", file=sys.stderr)
+        return 1
+    print(f"kernelspec: {install_kernelspec()}")
+    return 0
+
+
+def _ebin(root) -> "pathlib.Path":
+    import pathlib
+
+    root = pathlib.Path(root).resolve()
+    return root / "build" / "dev" / "erlang" / root.name / "ebin"
+
+
+def _run(args) -> int:
+    """`eel run DIR MODULE FUNCTION [ARG …]` — build, then call the function with erl."""
+    import shutil
+    import subprocess
+
+    from .compiler import build
+    from .errors import EelError
+
+    try:
+        build(args.dir, daemon=not args.no_daemon, force=args.force)
+    except EelError as exc:
+        print(f"eel: {exc}", file=sys.stderr)
+        return 1
+    erl = shutil.which("erl")
+    if erl is None:
+        print("eel: erl is not in PATH", file=sys.stderr)
+        return 1
+    arguments = ", ".join(_erl_string(a) for a in args.arguments)
+    call = f"{args.module}:{args.function}({arguments})"
+    script = f'io:format("~p~n", [{call}]), halt().'
+    out = subprocess.run(
+        [erl, "-noshell", "-pa", str(_ebin(args.dir)), "-eval", script]
+    )
+    return out.returncode
+
+
+def _erl_string(value: str) -> str:
+    """A command-line argument as an eel string: a UTF-8 binary literal."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '<<"' + escaped + '"/utf8>>'
+
+
+def _shell(args) -> int:
+    """An interactive session: a line is compiled as a cell and evaluated in the REPL."""
+    from .errors import EelError
+    from .repl import ErlangRepl
+    from .session import Session, compile_cell
+
+    session = Session()
+    repl = ErlangRepl()
+    try:
+        while True:
+            try:
+                line = input("eel> ")
+            except EOFError:
+                print()
+                return 0
+            if not line.strip():
+                continue
+            if line.strip() in ("quit", "exit", ":q"):
+                return 0
+            try:
+                forms, only_definitions = compile_cell(line + "\n", session)
+            except EelError as exc:
+                print(f"eel: {exc}", file=sys.stderr)
+                continue
+            except SyntaxError as exc:
+                print(f"eel: {exc}", file=sys.stderr)
+                continue
+            if not forms:
+                continue
+            status, value = repl.eval_forms(forms)
+            if status == "error":
+                print(f"eel: {value}", file=sys.stderr)
+            elif not only_definitions and value != "nil":
+                print(value)
+    finally:
+        repl.close()
 
 
 def _build(args) -> int:

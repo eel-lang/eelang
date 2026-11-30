@@ -1,0 +1,143 @@
+"""The eel Jupyter kernel.
+
+A thin `ipykernel` subclass that declares its language as **python**: the front-ends pick
+Python highlighting, completion and the Python LSP from `language_info.name`, so a cell stays
+plain Python text, while execution goes through eel's compiler and the Erlang REPL
+(see specs/architecture.md, "REPL and notebook").
+
+Everything that is not Jupyter machinery lives in `Runner`, which the tests drive directly.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+
+from .errors import EelError
+
+
+class Runner:
+    """A notebook session: cells compiled by eel and evaluated in one persistent REPL.
+
+    One `Runner` holds the state between cells (`Session`: the name versions and imports)
+    and the Erlang process (`ErlangRepl`). A cell returns (status, printed, value):
+    status is "ok" or "error"; `printed` is what the cell printed; `value` is the cell's
+    value in eel display form ("" when there is nothing to show).
+    """
+
+    def __init__(self):
+        from .repl import ErlangRepl
+        from .session import Session
+
+        self.session = Session()
+        self.repl = ErlangRepl()
+
+    def run(self, code: str) -> tuple[str, str, str]:
+        if not code.strip():
+            # an empty cell is not a repeat of the previous one (REVIEW §6)
+            return "ok", "", ""
+        try:
+            forms, only_definitions = self.session.compile(code)
+        except EelError as exc:
+            return "error", "", f"eel: {exc}"
+        except SyntaxError as exc:
+            return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
+        if not forms:
+            return "ok", "", ""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status, value = self.repl.eval_forms(forms)
+        printed = out.getvalue()
+        if status == "error":
+            return "error", printed, f"eel runtime error: {value}"
+        if only_definitions or value == "nil":
+            return "ok", printed, ""
+        return "ok", printed, value
+
+    def close(self) -> None:
+        self.repl.close()
+
+
+def _kernel_class():
+    """Build the Kernel subclass; ipykernel is imported only when a kernel is actually run."""
+    from ipykernel.kernelbase import Kernel
+
+    class EelKernel(Kernel):
+        implementation = "eel"
+        implementation_version = "0.1.0"
+        # The front-end chooses highlighting, completion and the LSP by this name.
+        language_info = {
+            "name": "python",
+            "version": "3",
+            "mimetype": "text/x-python",
+            "file_extension": ".py",
+            "pygments_lexer": "ipython3",
+        }
+        banner = "eel — Python syntax on the BEAM"
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.runner = Runner()
+
+        def do_execute(self, code, silent, store_history=True,
+                       user_expressions=None, allow_stdin=False):
+            status, printed, value = self.runner.run(code)
+            if printed and not silent:
+                self.send_response(self.iopub_socket, "stream",
+                                   {"name": "stdout", "text": printed})
+            if status == "error":
+                if not silent:
+                    self.send_response(self.iopub_socket, "stream",
+                                       {"name": "stderr", "text": value + "\n"})
+                return {
+                    "status": "error",
+                    "execution_count": self.execution_count,
+                    "ename": "EelError",
+                    "evalue": value,
+                    "traceback": [value],
+                }
+            if value and not silent:
+                self.send_response(self.iopub_socket, "execute_result", {
+                    "execution_count": self.execution_count,
+                    "data": {"text/plain": value},
+                    "metadata": {},
+                })
+            return {"status": "ok", "execution_count": self.execution_count,
+                    "payload": [], "user_expressions": {}}
+
+        def do_shutdown(self, restart):
+            self.runner.close()
+            return {"status": "ok", "restart": restart}
+
+    return EelKernel
+
+
+def main() -> None:
+    """The kernel entry point (`python -m eel.kernel -f {connection_file}`)."""
+    from ipykernel.kernelapp import IPKernelApp
+
+    IPKernelApp.launch_instance(kernel_class=_kernel_class())
+
+
+if __name__ == "__main__":
+    main()
+
+
+def install_kernelspec() -> pathlib.Path:
+    """Write the kernelspec into the user's Jupyter data directory and return its path."""
+    import json
+    import pathlib
+    import sys
+
+    from jupyter_core.paths import jupyter_data_dir
+
+    directory = pathlib.Path(jupyter_data_dir()) / "kernels" / "eel"
+    directory.mkdir(parents=True, exist_ok=True)
+    spec = {
+        "argv": [sys.executable, "-m", "eel.kernel", "-f", "{connection_file}"],
+        "display_name": "Eel",
+        "language": "python",
+    }
+    text = json.dumps(spec, indent=1) + chr(10)
+    (directory / "kernel.json").write_text(text, encoding="utf-8")
+    return directory

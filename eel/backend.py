@@ -12,7 +12,7 @@ from .errors import EelError
 from .term import Atom
 
 # Built-in functions: available until the user defines the name themselves.
-BUILTINS = frozenset({"print", "zip", "enumerate", "range", "send", "self", "spawn"})
+BUILTINS = frozenset({"print", "zip", "enumerate", "range", "len", "send", "self", "spawn"})
 
 RESERVED_NAMES = frozenset({"receive", "Timeout", "eel_rt", "__eel_match__"})
 
@@ -1216,6 +1216,25 @@ class _Gen:
             return self._listcomp_form(expr)
         if isinstance(expr, ir.DictComp):
             return self._dictcomp_form(expr)
+        if isinstance(expr, ir.Subscript):
+            return self._helper_call(
+                expr.line, "at", [self.expr_form(expr.value), self.expr_form(expr.index)]
+            )
+        if isinstance(expr, ir.IfExp):
+            cond = self._truthy(expr.condition)
+            return (Atom("case"), expr.line, cond, [
+                (Atom("clause"), expr.line, [_atom(expr.line, "true")], [],
+                 [self.expr_form(expr.then_value)]),
+                (Atom("clause"), expr.line, [_atom(expr.line, "false")], [],
+                 [self.expr_form(expr.else_value)]),
+            ])
+        if isinstance(expr, ir.Compare):
+            found = self._helper_call(
+                expr.line, "contains", [self.expr_form(expr.right), self.expr_form(expr.left)]
+            )
+            if expr.op == "In":
+                return found
+            return _remote_call(expr.line, "eel_rt", "not_", [found])
         if isinstance(expr, ir.Merge):
             return _remote_call(
                 expr.line, "maps", "merge",
@@ -1254,6 +1273,10 @@ class _Gen:
             self._used_enumerate = True
             start = args[1] if arity == 2 else _int(line, 0)
             return self._helper_call(line, "enumerate", [start, args[0]])
+        if name == "len":
+            if arity != 1:
+                raise EelError(f"{line}: len takes one argument, got {arity}")
+            return self._helper_call(line, "length", args)
         if name == "send":
             if arity != 2:
                 raise EelError(f"{line}: send takes a pid and a message, got {arity} arguments")
@@ -1560,6 +1583,84 @@ class _Gen:
             else:
                 raise EelError(f"cannot generate a qualifier for: {q!r}")
         return out
+
+def calls_of(function) -> list:
+    """(name, arity, line) of every plain call inside a function — for the export check."""
+    out = []
+
+    def walk(e):
+        if e is None:
+            return
+        if isinstance(e, ir.Call):
+            out.append((e.name, len(e.args), e.line))
+            for a in e.args:
+                walk(a)
+        elif isinstance(e, (ir.Tuple, ir.List)):
+            for i in e.items:
+                walk(i)
+        elif isinstance(e, ir.Dict):
+            for k, v in e.items:
+                walk(k)
+                walk(v)
+        elif isinstance(e, ir.UnaryOp):
+            walk(e.operand)
+        elif isinstance(e, (ir.BinOp, ir.Merge)):
+            walk(e.left)
+            walk(e.right)
+        elif isinstance(e, ir.BoolOp):
+            for v in e.operands:
+                walk(v)
+        elif isinstance(e, ir.Method):
+            walk(e.receiver)
+            for a in e.args:
+                walk(a)
+        elif isinstance(e, ir.RemoteCall):
+            for a in e.args:
+                walk(a)
+        elif isinstance(e, ir.Subscript):
+            walk(e.value)
+            walk(e.index)
+        elif isinstance(e, ir.IfExp):
+            walk(e.condition)
+            walk(e.then_value)
+            walk(e.else_value)
+        elif isinstance(e, ir.Compare):
+            walk(e.left)
+            walk(e.right)
+        elif isinstance(e, ir.Lambda):
+            walk(e.body)
+        elif isinstance(e, (ir.ListComp, ir.DictComp)):
+            for q in e.qualifiers:
+                if isinstance(q, ir.Gen):
+                    walk(q.iter)
+                elif isinstance(q, ir.MapGen):
+                    walk(q.map)
+                elif isinstance(q, ir.Filter):
+                    walk(q.expr)
+
+    def block(stmts):
+        for s in stmts:
+            if isinstance(s, (ir.Return, ir.Expr)):
+                walk(s.value)
+            elif isinstance(s, ir.Assign):
+                walk(s.value)
+            elif isinstance(s, ir.If):
+                walk(s.condition)
+                block(s.then_body)
+                block(s.else_body)
+            elif isinstance(s, ir.Match):
+                walk(s.subject)
+                for c in s.cases:
+                    walk(c.guard)
+                    block(c.body)
+                walk(s.after_timeout)
+                block(s.after_body)
+            elif isinstance(s, (ir.Def, ir.NestedDef)):
+                block(s.statements)
+
+    block(function.statements)
+    return out
+
 
 def module_forms(module: ir.Module) -> list:
     return _Gen().module_forms(module)

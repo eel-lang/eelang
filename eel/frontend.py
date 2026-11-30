@@ -725,12 +725,36 @@ def _expr(node: ast.AST, toks: dict) -> object:
         if len(node.ops) != 1:
             raise EelError(f"{node.lineno}: comparison chains are not supported yet")
         op = _CMP.get(type(node.ops[0]))
-        if op is None:
-            raise EelError(f"{node.lineno}: comparison operator (is/in/…) is not supported")
-        return ir.BinOp(
-            op=op,
-            left=_expr(node.left, toks),
-            right=_expr(node.comparators[0], toks),
+        if op is not None:
+            return ir.BinOp(
+                op=op,
+                left=_expr(node.left, toks),
+                right=_expr(node.comparators[0], toks),
+                line=node.lineno,
+            )
+        if isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            return ir.Compare(
+                op="In" if isinstance(node.ops[0], ast.In) else "NotIn",
+                left=_expr(node.left, toks),
+                right=_expr(node.comparators[0], toks),
+                line=node.lineno,
+            )
+        raise EelError(f"{node.lineno}: comparison operator (is/is not) is not supported")
+
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.slice, ast.Slice):
+            raise EelError(f"{node.lineno}: slices are not supported yet")
+        return ir.Subscript(
+            value=_expr(node.value, toks),
+            index=_expr(node.slice, toks),
+            line=node.lineno,
+        )
+
+    if isinstance(node, ast.IfExp):
+        return ir.IfExp(
+            condition=_expr(node.test, toks),
+            then_value=_expr(node.body, toks),
+            else_value=_expr(node.orelse, toks),
             line=node.lineno,
         )
 

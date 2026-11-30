@@ -10,6 +10,16 @@ socket, one JSON line per request:
 The reply is one JSON line as well: ``{"ok": true, ...}`` or ``{"ok": false, "error": "..."}``.
 The server does not watch the filesystem: a build happens only on request, but it does not pay
 for interpreter startup or the compiler import (see `eel/client.py`).
+
+Two rules from the review keep it alive:
+
+- **one thread per connection** — a client that connects and says nothing cannot block the
+  others, and a ping is answered while a build runs;
+- **the caller may leave** — every write is guarded, and a broken pipe ends that connection
+  only, not the server (REVIEW §5.2).
+
+The compiler (an escript) is the server's child: it is started with the server and stopped
+with it, so it can never outlive its parent.
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import traceback
 
 from . import client
@@ -26,6 +37,8 @@ from .compiler import DAEMON, build
 from .errors import EelError
 
 STATE = {"builds": 0, "errors": 0}
+#: Builds are serialised; the reply to a ping does not wait for one.
+BUILD_LOCK = threading.Lock()
 
 
 def _handle(payload: dict) -> tuple[dict, bool]:
@@ -33,12 +46,13 @@ def _handle(payload: dict) -> tuple[dict, bool]:
     op = payload.get("op")
     try:
         if op == "build":
-            build(
-                str(payload["root"]),
-                erl=bool(payload.get("erl")),
-                dump_forms=bool(payload.get("dump_forms")),
-                force=bool(payload.get("force")),
-            )
+            with BUILD_LOCK:
+                    build(
+                    str(payload["root"]),
+                    erl=bool(payload.get("erl")),
+                    dump_forms=bool(payload.get("dump_forms")),
+                    force=bool(payload.get("force")),
+                )
             STATE["builds"] += 1
             return {"ok": True}, True
         if op == "ping":
@@ -81,9 +95,28 @@ def _serve(conn: socket.socket) -> bool:
                 except ValueError:
                     payload = {}
                 reply, keep_going = _handle(payload)
-                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                if not _send(conn, reply):
+                    return True          # the client left: its connection ends, the server lives
                 if not keep_going:
                     return False
+
+
+def _send(conn: socket.socket, reply: dict) -> bool:
+    """Write one reply; a client that has gone away is not an error (REVIEW §5.2)."""
+    try:
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+
+
+def _connection(conn: socket.socket, listener: socket.socket, stop: threading.Event) -> None:
+    try:
+        if not _serve(conn):
+            stop.set()
+            listener.close()   # wakes `accept` in the main thread, which then shuts down
+    except Exception:  # noqa: BLE001 — one connection must never take the server down
+        traceback.print_exc()
 
 
 def _shutdown(_signum, _frame):
@@ -112,14 +145,20 @@ def main(argv: list[str]) -> int:
             handle.write(str(os.getpid()))
     except OSError:
         pass
+    stop = threading.Event()
+    listener.settimeout(0.2)   # closing a socket does not wake a blocked accept on Linux
     try:
-        while True:
+        while not stop.is_set():
             try:
                 conn, _ = listener.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 break
-            if not _serve(conn):
-                break
+            thread = threading.Thread(
+                target=_connection, args=(conn, listener, stop), daemon=True
+            )
+            thread.start()
     finally:
         DAEMON.stop()
         listener.close()

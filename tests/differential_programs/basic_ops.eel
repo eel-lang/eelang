@@ -1,0 +1,15 @@
+def main():
+    xs = [10, 20, 30]
+    print(xs[0])
+    print(xs[-1])
+    print(len(xs))
+    print(20 in xs)
+    print(99 in xs)
+    d = {"a": 1}
+    print(d["a"])
+    print(len(d))
+    print("a" in d)
+    print(len("привет"))
+    print("вет" in "привет")
+    print("x" if 1 else "y")
+    print("x" if 0 else "y")

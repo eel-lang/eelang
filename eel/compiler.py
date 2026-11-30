@@ -44,17 +44,22 @@ _CACHE = pathlib.Path(
 ) / "eel"
 
 
-def compile_source(source: str, path: str, name: str) -> list:
-    """A source → Erlang forms (Python values)."""
+def parse_source(source: str, path: str, name: str):
+    """A source → IR; every error carries the `.eel` path."""
     try:
         module = frontend.parse_module(source, path, name)
         checks.check(module)
-        return backend.module_forms(module)
+        return module
     except EelError as e:
         msg = str(e)
         if not msg.startswith(f"{path}:"):
             raise EelError(f"{path}:{msg}") from e
         raise
+
+
+def compile_source(source: str, path: str, name: str) -> list:
+    """A source → Erlang forms (Python values)."""
+    return backend.module_forms(parse_source(source, path, name))
 
 
 def module_name(relative_path: pathlib.PurePath) -> str:
@@ -330,17 +335,62 @@ COMPILER = CompilerProcess()
 atexit.register(COMPILER.close)
 
 
-def _needs_rebuild(entry, digest, ebin, artefacts, name, erl, dump_forms) -> bool:
-    """Whether a module must be rebuilt: no entry, another hash, missing artefacts."""
-    if entry != digest:
-        return True
+def _beam_ok(ebin: pathlib.Path, name: str, artefacts: pathlib.Path, erl: bool, dump: bool) -> bool:
+    """The artefacts a module needs are all present."""
     if not (ebin / f"{name}.beam").exists():
-        return True
+        return False
     if erl and not (ebin / f"{name}.erl").exists():
-        return True
-    if dump_forms and not (artefacts / f"{name}.abstr").exists():
-        return True
-    return False
+        return False
+    if dump and not (artefacts / f"{name}.abstr").exists():
+        return False
+    return True
+
+
+def _project_deps(module, sources: dict) -> set:
+    """The project modules this one imports (Erlang modules are not project modules)."""
+    out = set()
+    for entry in module.imports.values():
+        candidate = entry[1]  # ('fun', module, name) | ('mod', module)
+        if candidate in sources:
+            out.add(candidate)
+    return out
+
+
+def _with_dependents(changed: set, entries: dict) -> set:
+    """`changed` plus every module that imports a changed one, transitively."""
+    result = set(changed)
+    while True:
+        more = {
+            name for name, entry in entries.items()
+            if name not in result and set(entry["imports"]) & result
+        }
+        if not more:
+            return result
+        result |= more
+
+
+def _check_cross_module_calls(sources: dict, entries: dict) -> None:
+    """A call of a project module's function is checked against the export index."""
+    for name, (path, source_path, source) in sources.items():
+        try:
+            module = parse_source(source, str(source_path), name)
+        except EelError:
+            continue  # the compile step reports it
+        for f in module.functions:
+            for call, arity, line in backend.calls_of(f):
+                for alias, entry in module.imports.items():
+                    if entry[0] != "fun":
+                        continue
+                    target = entry[1]
+                    if target not in entries or entry[2] != call:
+                        continue
+                    have = entries[target]["exports"].get(call, [])
+                    if arity not in have:
+                        listing = ", ".join(f"{call}/{a}" for a in have) or "none"
+                        raise EelError(
+                            f"{source_path}:{line}: module {target} has no function "
+                            f"{call}/{arity} (has: {listing})"
+                        )
 
 
 def _compile_runtime(source: str, ebin: str, daemon: bool) -> None:
@@ -377,31 +427,52 @@ def build(
     artefacts.mkdir(parents=True, exist_ok=True)
     ebin.mkdir(parents=True, exist_ok=True)
 
-    modules = []
     builder = builder_fingerprint()
     manifest_path = artefacts / "build.json"
-    previous = _load_manifest(manifest_path, builder)
+    previous = _load_manifest(manifest_path, builder)  # {name: entry} or {}
 
-    current = {}
-    jobs = []
+    sources = {}
     for path in sorted(src.glob("**/*.eel")):
         rel = path.relative_to(src)
-        name = module_name(rel)
-        modules.append(name)
-        source_path = path.relative_to(root)
-        source = path.read_text()
+        sources[module_name(rel)] = (path, path.relative_to(root), path.read_text())
+
+    modules = sorted(sources)
+    current = {}
+    jobs = []
+    entries = {}
+    for name in modules:
+        path, source_path, source = sources[name]
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        current[name] = digest
-        if not force and not _needs_rebuild(
-            previous.get(name), digest, ebin, artefacts, name, erl, dump_forms
-        ):
-            continue
-        forms = compile_source(source, str(source_path), name)
-        jobs.append((name, forms, str(source_path)))
-        if dump_forms:
-            (artefacts / f"{name}.abstr").write_text(
-                "".join(term_to_erlang(form) + ".\n" for form in forms)
-            )
+        module = parse_source(source, str(source_path), name)
+        imports = _project_deps(module, sources)
+        exports = {f.name: sorted({len(g.params) for g in module.functions if g.name == f.name})
+                   for f in module.functions}
+        entry = {
+            "digest": digest,
+            "imports": sorted(imports),
+            "exports": {n: a for n, a in sorted(exports.items())},
+            "source": str(source_path),
+        }
+        entries[name] = entry
+        current[name] = entry
+
+    changed = {name for name in modules
+               if force or previous.get(name) != current[name]
+               or not _beam_ok(ebin, name, artefacts, erl, dump_forms)}
+    if changed:  # a changed module rebuilds everything that depends on it, transitively
+        changed = _with_dependents(changed, current)
+
+    for name in modules:
+        if name in changed:
+            path, source_path, source = sources[name]
+            forms = compile_source(source, str(source_path), name)
+            jobs.append((name, forms, str(source_path)))
+            if dump_forms:
+                (artefacts / f"{name}.abstr").write_text(
+                    "".join(term_to_erlang(form) + ".\n" for form in forms)
+                )
+
+    _check_cross_module_calls(sources, entries)
 
     for gone in sorted(set(previous) - set(current)):   # the module was removed or renamed
         for stale in (ebin / f"{gone}.beam", ebin / f"{gone}.erl", artefacts / f"{gone}.abstr"):

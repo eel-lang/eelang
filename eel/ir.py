@@ -129,6 +129,35 @@ class RemoteCall:
 
 
 @dataclass(frozen=True)
+class Subscript:
+    """``x[i]`` — indexing, dispatched on the runtime type (see eel_rt:at/2)."""
+
+    value: object
+    index: object
+    line: int
+
+
+@dataclass(frozen=True)
+class IfExp:
+    """``a if c else b`` — Python's conditional expression."""
+
+    condition: object
+    then_value: object
+    else_value: object
+    line: int
+
+
+@dataclass(frozen=True)
+class Compare:
+    """``a < b`` … and ``x in y`` — through the runtime (Python's type rules)."""
+
+    op: str  # Lt | LtE | Gt | GtE | In | NotIn
+    left: object
+    right: object
+    line: int
+
+
+@dataclass(frozen=True)
 class Merge:
     """``m |= d`` — a map merge."""
 

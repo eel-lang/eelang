@@ -73,9 +73,11 @@ responsibilities, boundaries and stages.
   compiler import) with the in-process fallback.
 - **cli.py** — `build`, `run` (build + `erl` invocation with the code path), `shell`,
   `daemon start|stop|status`.
-- **shell/** — the REPL: ETF transport, each cell in a monitored process (an interrupt kills
-  the cell, not the session), values printed in eel syntax, `def` in a cell as a nested
-  definition; **kernel.py** — the thin ipykernel declaring `language_info.name = "python"`.
+- **repl.py + repl.escript** — the REPL: one request per line, live bindings, `print` output
+  in an `OUT` frame, the runtime compiled from `eel_rt.erl` at startup; values in eel syntax.
+  **session.py** — shell mode: a cell → forms, state between cells. **kernel.py** — the thin
+  ipykernel declaring `language_info.name = "python"`, with `Runner` holding the session and
+  tested without Jupyter.
 
 ## Boundaries and limits
 

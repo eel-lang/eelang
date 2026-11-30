@@ -164,3 +164,43 @@ def test_library_build_does_not_start_the_daemon(clean_servers, tmp_path):
     build(proj)                                # API without a server: an in-process escript
     assert DAEMON.ping() is None               # the daemon is born only with the server
     assert (proj / "build" / "dev" / "erlang" / proj.name / "ebin" / "hello.beam").exists()
+
+
+def test_a_client_that_left_does_not_kill_the_server(clean_servers, tmp_path):
+    """REVIEW §5.2: a connection that says nothing, then closes, must not bring it down."""
+    import socket
+
+    client.ensure()
+    silent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    silent.connect(str(client.server_socket()))
+    silent.close()                       # it left without waiting for an answer
+
+    assert client.ping() is not None
+    client.build_remote(_project(tmp_path))
+    assert client.ping() is not None     # still serving
+
+
+def test_ping_is_answered_while_a_build_runs(clean_servers, tmp_path):
+    """REVIEW §5.3: a second client must not be blocked by a running build."""
+    import threading
+    import time
+
+    project = _project(tmp_path)
+    for i in range(200):                 # a build long enough to overlap with the ping
+        (project / "src" / f"m{i}.eel").write_text(f"def f():\n    {i}\n")
+    client.ensure()                       # the server is up before the build starts
+    started = threading.Event()
+
+    def long_build():
+        started.set()
+        client.build_remote(project, force=True)
+
+    thread = threading.Thread(target=long_build)
+    thread.start()
+    try:
+        started.wait(5)
+        time.sleep(0.05)
+        assert client.ping() is not None  # answered during the build
+    finally:
+        thread.join(120)
+    assert len(list((project / "build").rglob("*.beam"))) > 200

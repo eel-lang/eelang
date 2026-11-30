@@ -222,23 +222,32 @@ src/x/y.eel ──rewrite──▶ ast.parse ──▶ IR ──▶ checks ─�
   A directory without `src/` is an error. `--force` rebuilds everything. Removed `.eel` files
   drop their artefacts.
 - **Build server** — one live Python process; the Erlang compiler (escript) is its child
-  process over stdin/stdout, restarted if it dies. Clients connect over TCP on 127.0.0.1 with
-  a random token from a file in the cache directory; one thread per connection (ping answers
-  during a build); start-up under an exclusive lock; the package fingerprint is checked on
-  every request and a changed compiler answers `restart`; `stop` removes only its own files.
+  process, started with the server and stopped with it, so it never outlives its parent.
+  Clients speak JSON lines over a unix socket (Windows runs eel through WSL). Two rules keep
+  it alive: **a thread per connection** — a client that connects and says nothing cannot block
+  the others, and a ping is answered while a build runs — and **a caller may leave** — every
+  write is guarded, so a broken pipe ends that connection only. Builds are serialised by a
+  lock; `stop` waits for the process to disappear and removes only its own endpoint files.
   `--no-daemon` runs an escript inside the process — the reference path the server is checked
-  against, and the fallback for the library `build()`.
+  against, and the fallback for the library `build()`. Deferred: TCP on 127.0.0.1 with a
+  token file (the transport unix sockets already give, at the price of WSL-only Windows) and
+  answering `restart` on a changed package fingerprint (a rebuild of the compiler still needs
+  a manual `eel daemon stop`).
 - **CLI** — `eel build [DIR] [--erl] [--dump-forms] [--no-daemon] [--force]`,
-  `eel run DIR MODULE FUNCTION [ARG …]` (builds and runs the function with string arguments),
-  `eel shell` (the REPL in a terminal), `eel daemon start|stop|status`.
+  `eel run DIR MODULE FUNCTION [ARG …]` (builds and runs the function; the arguments travel
+  as eel strings, that is UTF-8 binaries), `eel shell` (the REPL in a terminal),
+  `eel install-kernel` (write the Jupyter kernelspec), `eel daemon start|stop|status`.
 
 ## REPL and notebook
 
-- **REPL** — the transport is ETF both ways, the same serialization as the module build. Each
-  cell evaluates in a fresh process under a monitor: an interrupt kills the cell's process,
-  not the session (a blocked `receive()` is no longer a dead end). Values print in eel syntax
-  (`ok`, `"hi"`, `(1, 2)`, `{ok: 1}`). A cell is the same block as a function body; a `def` in
-  a cell is a nested definition (a named fun in a variable), decorators apply at once.
+- **REPL** — a persistent escript that reads one request per line and answers `OK value` /
+  `ERR reason`, with what the cell printed arriving first as an `OUT` frame; the runtime is
+  the same `eel_rt` module the build uses (the escript compiles it from source at startup).
+  Values print in eel syntax (`ok`, `"hi"`, `(1, 2)`, `{ok: 1}`). A cell is the same block as
+  a function body; a `def` in a cell is a nested definition (a named fun in a variable),
+  decorators apply at once. Deferred: evaluating a cell in a monitored process so that an
+  interrupt kills the cell instead of the session (today a blocked `receive()` still hangs the
+  REPL until it is restarted).
 - **Notebook** — a thin ipykernel subclass that declares `language_info.name = "python"`:
   highlighting, completion and the Python LSP keep working on the plain-Python text of the
   cells, while execution goes through the eel REPL. Empty cells, error marks and cells run
