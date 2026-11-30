@@ -1,7 +1,7 @@
 """Eel's intermediate representation.
 
 Corresponds to Gleam's ``TypedExpr``/``TypedModule`` layer, but without types
-(see specs/architecture.md). The nodes carry the ``.eel`` line the backend puts into
+(see specs/architecture.md). The nodes carry the ``.eel`` line the generator puts into
 the annotation of the Erlang form.
 """
 

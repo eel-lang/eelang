@@ -12,7 +12,7 @@ import socket
 import subprocess
 import time
 
-from . import backend, checks, etf, frontend
+from . import checks, etf, frontend, gen
 from .errors import EelError
 from .term import Atom, term_to_erlang
 
@@ -29,9 +29,10 @@ BUILD_FORMAT = 2
 _BUILDER_SOURCES = (
     "compiler.py",
     "frontend.py",
-    "backend.py",
-    "checks.py",
     "ir.py",
+    "gen.py",
+    "forms.py",
+    "checks.py",
     "etf.py",
     "term.py",
     "eel_compile.escript",
@@ -59,7 +60,7 @@ def parse_source(source: str, path: str, name: str):
 
 def compile_source(source: str, path: str, name: str) -> list:
     """A source → Erlang forms (Python values)."""
-    return backend.module_forms(parse_source(source, path, name))
+    return gen.module_forms(parse_source(source, path, name))
 
 
 def module_name(relative_path: pathlib.PurePath) -> str:
@@ -377,7 +378,7 @@ def _check_cross_module_calls(parsed: dict, entries: dict) -> None:
     for name, module in parsed.items():
         source_path = entries[name]["source"]
         for f in module.functions:
-            for record in backend.calls_of(f):
+            for record in gen.calls_of(f):
                 if record[0] == "call":
                     _, call, arity, line = record
                     for entry in module.imports.values():
@@ -483,7 +484,7 @@ def build(
     for name in modules:
         if name in changed:
             _, source_path, _ = sources[name]
-            forms = backend.module_forms(parsed[name])
+            forms = gen.module_forms(parsed[name])
             jobs.append((name, forms, str(source_path)))
             if dump_forms:
                 (artefacts / f"{name}.abstr").write_text(

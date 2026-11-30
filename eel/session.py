@@ -1,23 +1,22 @@
 """The compiler's shell mode for Jupyter: a cell → Erlang expressions (not a module).
 
 A cell is a sequence of statements, like a function body. The state (the name mapping
-`X@N` and imports) lives between cells in :class:`Session`.
+`X@N`, the closures' captured names, and imports) lives between cells in :class:`Session`
+as an explicit generator environment — see `eel/gen.py`.
 """
 
 from __future__ import annotations
 
 import ast
 
-from . import backend, frontend, ir
+from . import frontend, gen, ir
 from .errors import EelError
 
 
 class Session:
     def __init__(self):
         self.imports: dict[str, tuple] = {}
-        self._gen = backend._Gen()
-        self._gen._shell_mode = True
-        self._gen._imports = self.imports
+        self.env = gen.Env()
 
     def compile(self, source: str) -> tuple[list, bool]:
         """A cell source → (forms, suppress_output).
@@ -28,20 +27,24 @@ class Session:
         toks = frontend._SourceChars(source)
         tree = ast.parse(source)
 
-        gen = self._gen
-        saved = (dict(gen._scope), dict(gen._taken), dict(gen._defs))
-        gen._later_defs = {
-            (node.name, len(node.args.args))
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef)
-        }
+        ctx = gen.Ctx(
+            imports=self.imports,
+            module_name="cell",
+            shell=True,
+            later_defs={
+                (node.name, len(node.args.args))
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+            },
+        )
+        saved_env = self.env
         try:
-            return self._compile_body(tree, toks)
+            return self._compile_body(tree, toks, ctx)
         except Exception:
-            gen._scope, gen._taken, gen._defs = saved
+            self.env = saved_env
             raise
 
-    def _compile_body(self, tree: ast.Module, toks: dict) -> tuple[list, bool]:
+    def _compile_body(self, tree: ast.Module, toks: dict, ctx: gen.Ctx) -> tuple[list, bool]:
         stmts = []
         last_is_definition = False
         for node in tree.body:
@@ -64,23 +67,25 @@ class Session:
         line = tree.body[0].lineno if tree.body else 1
         stmts = frontend._normalize(tuple(stmts), True, line)
         forms = []
+        env = self.env
         for i, stmt in enumerate(stmts):
             if isinstance(stmt, ir.Def) and stmt.decorators:
-                forms.extend(self._gen.decorated_def_forms(stmt))
+                more, env = gen.decorated_def_forms(stmt, env, ctx)
+                forms.extend(more)
                 continue
             rest = stmts[i + 1:]
             if isinstance(stmt, (ir.If, ir.Match)) and not rest:
-                forms.append(self._gen._tail_branch(stmt))
+                form, env = gen.tail_branch(stmt, env, ctx)
             elif isinstance(stmt, (ir.If, ir.Match)):
-                forms.append(
-                    self._gen._join_branch(stmt, backend._live_after(rest, set()))
-                )
+                form, env = gen.join_branch(stmt, env, gen._live_after(rest, set()), ctx)
             else:
-                forms.append(self._gen.stmt_form(stmt))
+                form, env = gen.stmt_form(stmt, env, ctx)
+            forms.append(form)
+        self.env = env
         return forms, last_is_definition
 
     def _def(self, node: ast.FunctionDef, toks: dict) -> ir.Def:
-        if node.name in backend.RESERVED_NAMES:
+        if node.name in gen.RESERVED_NAMES:
             raise EelError(
                 f"{node.lineno}: name {node.name!r} is reserved by the compiler"
             )
@@ -91,11 +96,10 @@ class Session:
             )
         if node.name == "receive":
             raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
-        body = frontend._normalize(frontend._statements(node.body, toks), True, node.lineno)
         return ir.Def(
             name=node.name,
             params=tuple(arg.arg for arg in node.args.args),
-            statements=body,
+            statements=frontend._normalize(frontend._statements(node.body, toks), True, node.lineno),
             line=node.lineno,
             decorators=frontend._decorators(node, toks),
         )

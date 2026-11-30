@@ -45,7 +45,7 @@ responsibilities, boundaries and stages.
   Python AST.
 - **checks.py** — semantics that are not syntax: duplicate (name, arity) pairs, the reserved
   names (`eel_rt`, `__eel_match__`, `receive`, `Timeout`).
-- **backend.py** — IR → Erlang Abstract Format: `gen_block(stmts, live_after)` over
+- **gen.py** — IR → Erlang Abstract Format, as pure functions: `gen_block(stmts, env, live_after, ctx)` over
   an immutable environment of name versions, the join of live names after a mid-body branch,
   tail normalization (trailing expression → `return`), guards with the inlined truthiness
   chain, comprehensions through `eel_rt:iter`, stdlib methods from the backend's table,

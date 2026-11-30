@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .backend import RESERVED_NAMES
+from .gen import RESERVED_NAMES
 from .errors import EelError
 from .ir import Module
 
