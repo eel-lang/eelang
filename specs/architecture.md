@@ -15,308 +15,248 @@ Two parts: the language rules — how eel maps onto Erlang — and the shape of 
 
 ### Names and modules
 
-- A module is the path of its file under `src/`: `src/a/b/c.eel` → the Erlang module `a@b@c` (the
-  `@` separator, as in Gleam).
-- `from a.b.c import f` → the call `a@b@c:f(...)`; `from a.b.c import f, g as h` — several names and
-  an alias (`h` → `a@b@c:g`); `import *` and `import X` are errors.
-- Variables map as in Gleam: the first binding of a name is `X`, every further rebinding is `X@1`,
-  `X@2`, … (`x = x + 1` → `X@1 = X + 1`).
+- A module is the path of its file under `src/`: `src/x/y.eel` → the Erlang module `x@y` (the
+  `@` separator, as in Gleam). The full name always matches the file location.
+- `from x.y import z as u` — the name `z` (all its arities) from module `x@y`, called as
+  `u(...)`; `import x.y.z as u` — the module, calls `u.f(...)`. `as` may be omitted; the alias
+  is then the last component of the path. The OTP standard library imports the same way:
+  `from lists import reverse`. Calling a module by name without importing it is a compile error.
+  `import *` and relative imports are errors.
+- Function and variable names are **lowercase**: a capitalized name is an atom (§Atoms), never a
+  binding or a definition (`def F():`, parameter `Ok` — compile errors).
+- Variables map as in Gleam: the first binding of a name is `X`, every further rebinding is
+  `X@1`, `X@2`, … (`x = x + 1` → `X@1 = X + 1`). A name captured by a lambda or a nested `def`
+  cannot be rebound in the same scope (compile error) — capture is by value at the definition
+  point.
 
-### Values
+### Values and atoms
 
-- A string `"..."` (double quotes) → the binary `<<"..."/utf8>>`; an atom `'ok'` (single quotes) →
-  an atom — the quotes tell a string from an atom.
-- `True`/`False` → `true`/`false`; `None` → `nil`; `int`/`float` → an Erlang number.
-- A tuple `(a, b)` → `{a, b}`; a list `[a, b]` → `[a, b]`; a dict `{'k': v}` → `#{k => v}` (atom key),
-  `{"k": v}` → `#{"k" => v}` (binary key).
+- A string `"..."` (also `'...'`, `'''...'''`, with `r`/`u` prefixes) → the binary
+  `<<"..."/utf8>>`. The quote style does not matter.
+- **A capitalized name is an atom literal**: `Ok` → the atom `ok`, `MyError` → `my_error`
+  (snake_case, as a Gleam constructor's tag). The rule holds in expression position
+  (`x = Ok`, `{Ok: 1}` — an atom key) and in pattern position (`Ok = f()`, `case Ok:` — a
+  literal, not a capture). `True`/`False`/`None` are the same mechanism: the atoms
+  `true`/`false`/`nil`. Atoms with punctuation cannot be written. `Ok(...)` with arguments in a
+  pattern is a compile error (no types in this release). Bytes literals are a compile error.
+- `int`/`float` → an Erlang number. A tuple `(a, b)` → `{a, b}`; a list `[a, b]` → `[a, b]`;
+  a dict `{'k': v}` → `#{<<"k">> => v}` (binary key), `{Ok: v}` → `#{ok => v}` (atom key).
 
-### Operators
+### Patterns
 
-- `+ - * < <= > >=` — as in Gleam (the same forms); `!=` → `/=`.
-- `==` → Erlang `==` (coercing, `1 == 1.0` is true — Python semantics); `is`/`is not` are compile errors.
-- `and`/`or`/`not` → `andalso`/`orelse`/`not`, operands must be bool (anything else — `badarg`).
-- `// % **` — Python semantics through helpers (int and float): `%` → `eel_mod` (`rem` corrected for
-  the divisor's sign; for floats — `math:fmod`), `//` → `eel_floordiv` (`div` corrected; for floats —
-  `math:floor(A / B)`), `**` → `_eel_pow` (integer for int**int(≥0), otherwise `math:pow`). Division
-  by zero crashes (`badarith`). Helper names are reserved.
-- `/` — raw Erlang `/` (float division; by zero — `badarith`).
+A pattern binds names and checks the value: names (lowercase), `_`, literals, atoms
+(capitalized), tuples, lists, dictionaries, type patterns, alternatives.
 
-### Class types
+- **One pattern is an assignment**: `Pattern = expr`. Valid Python parses as is; a dictionary
+  pattern as a target is not valid Python, so the source is rewritten before parsing:
+  `{"key": [x, y, z]} = data` → `__eel_match__({"key": [x, y, z]}, data)` (the marker name is
+  reserved; line positions are preserved). A mismatch crashes the process with `badmatch`.
+- **`match..case` needs two or more branches**; a single branch is a compile error pointing at
+  `=`. `case` patterns: the same forms plus `|` alternatives and a guard (`case p if g:`).
+  Python's parser reads dictionary patterns (`MatchMapping`) and sequence patterns natively —
+  no rewrite inside `match`.
+- **`match x, y:`** matches a pair of values: the subjects become the tuple `{X, Y}` (each
+  subject computed once), and comma-separated case patterns match it element-wise:
+  `case 1, list():` → `{1, L} when is_list(L)`. `match (x, y):` is the same (the AST does not
+  tell them apart, and the semantics coincide).
+- **Type patterns** check the type and bind nothing: `int()` `float()` `bool()` `str()`
+  `list()` `tuple()` `dict()` → the guard BIFs `is_integer`, `is_float`, `is_boolean`,
+  `is_binary`, `is_list`, `is_tuple`, `is_map`. Arguments are a compile error; an unknown
+  pattern call (`case foo(x):`) is a compile error listing the type patterns.
+- Literals are strict (`=:=`): `case 1` does not match `1.0`. `*` — one, at the end, lists
+  only. Or-patterns bind names only if every alternative binds the same ones. Repeating a name
+  inside one pattern is a compile error.
+- No pattern matched — `case_clause` (in `match`) or `badmatch` (in `=`), the process dies.
+  The compiler does not require exhaustiveness — "let it crash".
+- Bindings made inside a branch do not leak out of it: after a branch in the middle of a body
+  only the live names survive (the join, §Generator).
 
-- `class T(AtomPrefixed): x: int` — annotations are documentation only; the class is never emitted
-  into the runtime. The constructor `T(…)` is **inlined** into the tuple `{t, …}` (the tag is the
-  class name in snake_case, as in Gleam; there is no constructor function); the number of arguments
-  of a constructor and of the pattern `case T(x):` is checked against the number of fields.
-- Built in (the prelude, as in Gleam): `Ok(x)` → `{ok, x}`, `Error(e)` → `{error, e}`; the patterns
-  `case Ok(v):`/`case Error(e):` are the same tuples. Both names are **redefinable**: `class Ok(AtomPrefixed)`
-  (and `Error` likewise) replaces the prelude — the user's version with its own field count is used
-  (the tag stays `ok`/`error`, the form `{ok, …}`); defining a user class with the same name twice is
-  still an error.
-- `class R(NativeRecord)` and `class M(Map)` — the native OTP 29 record and map; the exact mapping is
-  unconfirmed (a compile error for now).
+### Branching and guards
 
-### Immutability and assignment
+- `if c:` / `elif` / `else` and `match` are statements. Last in a body (or in a notebook cell)
+  they return the value of the executed branch; `else` is optional, and the path without `else`
+  yields `nil`. Branches may end in anything — an assignment, a call, a `return`.
+- `return` is allowed only in tail position — the last statement of a body or of a branch that
+  is itself in tail position. Otherwise a compile error.
+- **Truthiness is Python's**: false are `False`, `None`, `0`, `0.0` and empty string, list,
+  tuple, dict; everything else is true. One rule for `if`, guards, comprehension filters and
+  `and`/`or`/`not`. `and`/`or` return an operand (evaluated lazily), `not` returns a boolean.
+- **A guard** is what Erlang accepts as a guard, plus a name's truthiness: comparisons and
+  arithmetic over names and numbers, `and`/`or`/`not`, `case x if x:`. Calls, `%`, `//`, `**`
+  in a guard are compile errors (move the computation into the branch body). A guard that
+  fails evaluates to false, as in Erlang — so `1 < "a"` crashes outside a guard and is simply
+  false inside one (a documented deviation). A name's truthiness expands into a comparison
+  chain (`X =:= false orelse X =:= nil orelse X =:= <<>> orelse X =:= [] orelse X =:= {}
+  orelse X =:= #{} orelse X == 0`) — no calls, so the clause stays a real guard.
 
-- `for`, `while`, `del`, `+= -= *= /=` and assignment through an index/attribute are compile errors
-  (see Checks).
-- Rebinding a name is allowed: a new Erlang name by the `X@N` scheme (the parameter is the first
-  binding `X`). An undefined name is a compile error.
-- Destructuring (`head, *rest = …`, `a, b = t`, the pattern assignment `Ctor(…) = …`) — patterns, see
-  `eel-patterns`.
-- `my_map |= {'k': v}` → `maps:merge(M, D)`; a non-map — `badmap` (let it crash).
+### Functions, closures, decorators
 
-### Branching
+- `def f(a, b): …` → `f(A, B) -> …`; a function's value is its last statement, and a last
+  assignment is its right-hand side (`def f(): x = 5` returns `5`). Every module function is
+  exported. Arity is part of a function's identity: `def f(x)` and `def f(x, y)` are `f/1` and
+  `f/2`; a duplicate (name, arity) is a compile error.
+- **Decorators** — on functions only, Python syntax; applied once, a chain inside out. In a
+  module the body moves into a private `f@impl/N`, `f/N` wraps the value from
+  `persistent_term`, and `eel_on_load/0` (`-on_load`) applies the decorators at load time. In
+  the shell/notebook a nested `def` is decorated immediately at the definition
+  (`F = Dec(fun …)`). A decorator is a function of arity 1 resolved as: a variable/nested
+  function from scope, an imported name (`fun mod:dec/1`), or a module function.
+- **A nested `def`** is an ordinary nested function: a `fun` bound to a name as a value, with
+  recursion (`named_fun`). The name is an ordinary variable; capture is by value, and a
+  captured name cannot be rebound. A call before the definition is a compile error.
+- `lambda x: e` → `fun(X) -> E end`, capturing by value.
 
-- `if c: a else: b` → `case C of true -> A; false -> B end`: only `true` is truthy; any other value
-  crashes the process (`case_clause`) — "let it crash".
-- `match v: case p1: … case p2: …` → `case V of … end` with no fallthrough: when no pattern matched,
-  the runtime crashes with `{case_clause, V}`.
-- Patterns (`|`, guards, capture, `_`, lists/tuples/dicts, constructors) and their compilation live in
-  `eel-patterns` (patterns.md).
-- Variables bound inside a branch do not leak out (branch scope); `if` without `else` is a compile error.
-- In a normal position every branch of `if`/`match` ends with an assignment to the same variable (a
-  compiler check) — the branches become a `case` and its value is assigned to that variable.
-- In a **tail position** (the last statement of a function body or of a notebook cell) the tail
-  assignment is not required: branches may be any expressions and the function returns the `case`
-  value. If all branches still assign the same variable, it is bound outside as before.
-- `_` is the wildcard; patterns are literals, classes, lists/tuples/dicts — as in Python.
+### Operators and basic operations
 
-### Functions, lambdas, comprehensions
+- `+` adds numbers and concatenates two strings or two lists; anything else crashes.
+  `- * /` — as in Erlang; `/` is float division. `// % **` — Python semantics through
+  `eel_rt` (int and float; division by zero crashes). `==` compares like Python (`1 == 1.0`
+  is true); comparing values of different types crashes the process (in a guard: false).
+  `is`/`is not` are compile errors. `|=` merges maps (`maps:merge`).
+- `xs[i]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — as in Python, dispatched on the
+  runtime type by `eel_rt`:
 
-- `def f(a, b): …` → `f(A, B) -> …`; a function's value is its last statement (an assignment counts
-  as a value). Every function of the module is exported.
-- **Decorators** — on functions only, Python syntax: `@dec`, `@mod.dec`, `@dec(args)`, `@mod.dec(args)`;
-  applied **once** (as in Python), a chain from the inside out. In a module the body moves into a
-  private `f@impl/N`, `f/N` wraps the value from `persistent_term`, and `eel_on_load/0` (the `-on_load`
-  attribute) applies the decorators at load time (a reload recomputes). In the notebook a placeholder
-  goes through the process dictionary; calls inside the body go through the decorator. A decorator is
-  a function of arity 1; its name resolves like this: a variable/nested function from scope → a call
-  through the variable, an imported name → `fun mod:dec/1`, otherwise a module function (which is
-  checked to exist with arity 1; otherwise a compile error with the `@` line). `@mod.dec` is
-  `fun mod:dec/1` with no import requirement: a call of a module by name does not need an import
-  anyway.
-- **A nested `def`** is an ordinary Python nested function: it compiles to a `fun` bound to a name as
-  a value (like `lambda`, but with a name and a body of statements). Recursion works (`named_fun`);
-  mutual recursion between two nested functions does not (a call before the definition is a compile
-  error). The name is an ordinary variable: a second `def f` in the same body shadows the first
-  (`F` → `F@1`) and the arity does not distinguish them; a nested name also shadows a module/cell
-  function. Capture is by value at the definition point (as with `lambda`). Decorators on a nested
-  `def` are applied immediately at the definition (`F = Dec(fun …)`, inside out); a recursive call
-  inside a decorated nested function goes into its body, bypassing the decorator (for module
-  functions it goes through the decorator).
-- **Arity is part of a function's identity** (as in Gleam): `def fib(x)` and `def fib(x, c, n)` are the
-  different functions `fib/1` and `fib/3`. In a module they are two Erlang functions, defined in any
-  order; a duplicate (name, arity) pair is an error. In the notebook a call resolves only to an
-  already defined arity (a fun does not allow forward references) — the definition must come before
-  the call, otherwise a compile error with a hint.
-- `lambda x: e` → `fun(X) -> E end`; the closure captures a value (as in Gleam), not Python's late
-  binding: rebinding the name after the lambda does not change the value already captured.
-- `[e for x in l if c]` → `[E || X <- L, C]`; `{k: v for …}` → a map comprehension (OTP 26+).
-  Generators, filters and nesting are transferred 1:1 in the same order; a generator's pattern target
-  skips non-matching elements — both in Python and in Erlang. A filter keeps on `true` and skips
-  otherwise (Erlang semantics; unlike `if`, which crashes). Eel has no sets → a set comprehension is a
-  compile error.
-- Dict iteration: `for k in m` → `K <- eel_iter(M)` — a map yields keys, a list yields elements,
-  anything else is a `bad_generator` (let it crash). Every list/dict comprehension generator goes
-  through `eel_iter` (one semantics: dict → keys, list → elements). Pairs are explicit:
-  `for k, v in m.items()` → the map generator `K := V <- M` (no `maps:to_list`; a non-map — `bad_generator`).
-- **Methods** — only on standard-library structures, non-mutating only; third-party code cannot define
-  methods (the language has no objects or classes with methods). The list is a whitelist in the
-  compiler: an unknown name or arity is a compile error. The receiver's type is **not** checked by the
-  compiler (dynamic): a method call is a call to an OTP function, and a type mismatch crashes the
-  process (let it crash). For methods that do check the type the reason is named:
-  `{bad_receiver, <method>, <value>}` (`'ok'.startswith(…)` → `{bad_receiver,startswith,ok}`); dict
-  methods surface `maps:*` errors (`{badmap, V}`). The values and their methods:
-  - `str` (a binary): `startswith(p)`, `endswith(p)`, `lower()`, `upper()`, `strip()`, `lstrip()`,
-    `rstrip()`, `split(sep)`, `split()`, `join(parts)`, `replace(old, new)`, `splitlines()` —
-    `string:*`/`binary:*`; the receiver is checked with `is_binary` (otherwise `badarg`), because
-    `string:*` would also accept a chardata list; a non-string (say the atom `'ab'`) →
-    `{bad_receiver,…}`. String arguments are strings (`"ab"`), not atoms.
-    `split()` (no argument) collapses runs of whitespace; `splitlines()` knows `\r\n`, `\n`, `\r`
-    (the other Unicode separators of `str.splitlines` are outside the first release) and produces no
-    empty tail: `"a\n".splitlines()` → `["a"]`, `"".splitlines()` → `[]` — as in Python.
-  - `dict` (a map): `keys()`, `values()`, `items()`, `get(k)` (a missing key gives `nil`), `get(k, d)` —
-    `maps:*`.
-  - `list`/`tuple`: `count(x)` — by `=:=` (strict, as patterns are: `1` is not `1.0`).
-  - `join` checks its parts: strings only, otherwise `{bad_argument, join, Part}` — `iolist_to_binary`
-    would otherwise silently turn integers into bytes.
-  - Python's mutating methods (`append`, `sort`, `reverse`, `update`, `pop`, …) do not exist: there is
-    no mutation.
-  - `set` — impossible: eel has no set values (a set comprehension is an error).
-  `items()` remains a special case inside comprehensions: `for k, v in m.items()` → the map generator
-  `K := V <- M` (a non-map — `bad_generator`), the expression `m.items()` → `maps:to_list(M)` (a
-  non-map — `badmap`).
+  | Write | List | Tuple | Dict | String |
+  |---|---|---|---|---|
+  | `x[i]` | element, negative from the end | element | value; missing key crashes | one character |
+  | `len(x)` | elements | elements | keys | `string:length` — characters, not bytes |
+  | `y in x` | element | element | key | substring |
+
+  An out-of-range index and a missing key crash the process (Python raises `IndexError`/
+  `KeyError`; eel has no exceptions). Slices are not in this release.
+
+### Comprehensions
+
+- `[e for x in l if c]` → `[E || X <- eel_iter(L), truthy(C)]`; `{k: v for …}` → a map
+  comprehension. Generators, filters and nesting transfer in order; a pattern target of a
+  generator skips non-matching elements; a filter keeps on truthiness (Python's rule — the
+  filter is a guard, so a name's truthiness expands into the comparison chain, and a filter
+  call is a compile error like any guard call). `for k, v in m.items()` → the map generator
+  `K := V <- M`; a dict iterates by keys (`eel_iter`: map → keys, list → elements, anything
+  else → `bad_generator`). A set comprehension is a compile error.
+
+### Standard-library methods
+
+- Only on stdlib structures, non-mutating; the list is a compiler whitelist — unknown name or
+  arity is a compile error, a wrong receiver crashes the process with a named reason
+  (`{bad_receiver, Method, Value}`). The set is unchanged from the previous language:
+  strings — `startswith/endswith/lower/upper/strip/lstrip/rstrip/split/join/replace/
+  splitlines` (`string:*` under an `is_binary` check, `join` checks its parts are strings);
+  dicts — `keys/values/items/get` (`maps:*`, a missing key in `get` gives `nil`); lists and
+  tuples — `count` (by `=:=`). `m.items()` outside a generator → `maps:to_list(M)`. No
+  mutating methods exist.
 
 ### Processes and messages
 
-- `receive()` is the next message from the mailbox; it blocks (`receive X -> X end`).
-- `match receive(): case p: … ` is a **selective** receive: the clauses compile into an Erlang
-  `receive` as a whole, so the runtime itself scans the mailbox, guards work, and a message that did
-  not match stays in the mailbox. When no pattern matches we wait (as Erlang does, with no "let it
-  crash"). The branch rules are the same as for `match` (the same target variable in a normal
-  position, the `receive` value in a tail position).
-- `case Timeout(ms): … ` is the timeout branch, compiled into `after ms -> …`; it must be the last one,
-  a guard on it is forbidden, and it may be the only clause (`receive after T -> …`). `Timeout(…)` is a
-  marker only inside `match receive():`; elsewhere it is an ordinary class pattern. A limitation of
-  Python's grammar: an irrefutable pattern (`_` or a name capture) must be the last `case`, so it
-  cannot share a branch with `Timeout` — before `Timeout` you need a refutable pattern
-  (`case Ok(v):`) or only `Timeout`.
-- `send(pid, msg)` → `Pid ! Msg`; `self()` → your own pid; `spawn(lambda: …)` → a new process
-  (`erlang:spawn/1` on a fun), returning a pid. The names `send`/`self`/`spawn`/`receive` are built in
-  and, like the others, redefinable with your own `def` (name resolution happens in the backend, see
-  below).
-- Out of scope: `spawn_link`, `monitor`, links, OTP behaviours, `after` outside `match receive():`.
+- `match receive():` is a selective receive: the clauses compile into an Erlang `receive` as a
+  whole, a message that did not match stays in the mailbox, and with no matching clause the
+  process waits. `case Timeout(ms):` is the timeout branch (`after ms -> …`); it must be the
+  last clause, takes no guard, and may be the only clause.
+- `receive` and `Timeout` are **reserved**: redefining `receive` or using `Timeout` outside
+  `match receive():` is a compile error, not a silent hijack. `Timeout` is the only
+  capitalized name that is not an atom.
+- `send(pid, msg)` → `Pid ! Msg`; `self()` → the pid; `spawn(lambda: …)` → a new process.
+  `send`/`self`/`spawn` are ordinary redefinable builtins (the fallback of name resolution).
 
 ### Built-in functions
 
-- `print(x)` — output to stdout, exactly one positional argument; `print()`, `print(a, b)` and
-  `print(x, sep=…)` are compile errors. It returns `nil` (like `None` in Python) — usable in an
-  expression.
-- **Built-in names are redefinable** (as in Python, by name): `def print(x)`, `def zip(a, b)`,
-  `def enumerate(xs)` give ordinary functions, and in that scope the builtin is no longer used — even
-  if the user's function has a different arity (then `print(1)` is the error "function print/1 is not
-  defined (have: print/2)"). A builtin is the **fallback** of name resolution: the backend looks in
-  the scope, the definitions and the imports first. Only helper names are reserved (`eel_print/1`,
-  `eel_zip/2`, …). A builtin is not a value (`f = print` is not supported).
-- The display is Python-like: a string as text (`print("hi")` → `hi`), an atom as a name without
-  quotes (`ok`, `true`, `nil`; Python's `True`/`False`/`None` are not substituted), a number as a
-  number, a list as `[1, a]`, a tuple as `(1, 2)` (single-element `(1,)`, empty `()`), a dict as
-  `{a: 1}` with keys in sorted order (the BEAM has no order), a fun/pid/ref as its Erlang
-  representation. Strings are unquoted everywhere, including inside containers: `print(["hi"])` →
-  `[hi]`. Floats use `float_to_binary(F, [short])` (`1.0` → `1.0`); rare forms like `1.0e-5` versus
-  Python's `1e-05` are a known difference.
-- `zip(a, b)` and `enumerate(xs[, start])` are eager and return a list: `zip` → `[{a, b}, …]` up to the
-  end of the shorter list (`lists:zip/3` with `trim`, as in Python; exactly two arguments),
-  `enumerate` → `[{N, x}, …]` with `N` from `start` (0 by default; `lists:enumerate/2`). They accept
-  **lists only**: anything else (a dict included) is `{bad_argument, zip|enumerate, Value}`; `for` on
-  the other hand iterates a dict by keys — a deliberate difference. The helpers `eel_zip/2`,
-  `eel_enumerate/2` are generated on demand; the function and helper names are reserved. In a
-  comprehension head they are ordinary generators: `for i, x in enumerate(xs)`,
-  `for a, b in zip(xs, ys)`.
-- `range(stop)`, `range(start, stop)`, `range(start, stop, step)` — Python semantics, eager: it returns
-  the list `[start, start+step, …]` without `stop`. Integers only: a non-number is
-  `{bad_argument, range, V}`; `step == 0` is `{bad_argument, range, 0}` (Python's ValueError). The
-  `eel_range/3` helper (start, stop, step) is recursive: `lists:seq` does not fit — it crashes on
-  "empty" ranges (`lists:seq(5, 0, 1)`, `lists:seq(1, 9, -1)`) where Python gives `[]`. In a
-  comprehension head it works as an ordinary generator: `for i in range(10)`.
-- In a module, printing uses the generated on-demand helpers `eel_print/1` and `eel_str/1` (plus
-  `eel_str_tuple/1`, `eel_str_map/1`); the names are reserved. In the notebook the printed text is
-  delivered before the cell's value, and a `nil` value is not printed (as `None` in IPython).
+- `print(x)` — output to stdout with Python-like display (a string as text, an atom as a bare
+  name — `ok`, `True`, `False`, `None` for the three built-in atoms, numbers, lists/tuples/
+  dicts in Python form), exactly one argument, returns `nil`.
+- `print`, `zip`, `enumerate`, `range` are ordinary names: a user `def` wins over the builtin
+  in that scope. `range(...)` — Python semantics, eager (a list), integers only; `zip`/
+  `enumerate` — eager, lists only (otherwise `{bad_argument, Name, Value}`); all three live in
+  `eel_rt` and work as ordinary generators in comprehension heads.
 
 ## The compiler
 
 ```
-src/a/b.eel ──ast.parse──▶ Python AST ──▶ IR ──▶ checks ──▶ abstract forms ──compile:forms──▶ .beam
+src/x/y.eel ──rewrite──▶ ast.parse ──▶ IR ──▶ checks ──▶ abstract forms ──ETF──▶ compile:forms ──▶ .beam
 ```
 
-- **Frontend** — the stock `ast.parse` from CPython 3.15. Parsing and positions come for free;
-  `compile()` is not called, so Python's own checks do not get in the way of our semantics.
-- **IR** — our own representation (structs carrying the `.eel` line). It corresponds to Gleam's
-  `TypedExpr`/`TypedModule` layer (`compiler-core/src/ast/typed.rs` — the tree the code generator
-  walks), but **without types**: checks take the place of inference. This is safe for parity: Gleam's
-  Erlang generator barely reads the inferred types (only when printing `-spec`); the shape of the code
-  is chosen by the node variant — that is, by the syntax. Eel therefore puts no type information into
-  the forms: annotations stay documentation and `-spec`/`-type` are not generated. The node set follows
-  the `TypedExpr` categories so that the backend walk repeats Gleam's generator. The frontend is
-  invisible behind the IR: when syntax beyond Python arrives, only the frontend is replaced and the
-  backend stays.
-- **Error messages are English** (`eel: path:line: text`, lowercase, no trailing period); so are the
-  `compile:forms` errors after parsing them in the escript.
-- **Checks** are split: the frontend rejects forbidden syntax (`for`/`while`/`del`/mutation, a node
-  whitelist), the backend checks "the branch ends with an assignment to the same variable", and
-  `checks.py` — duplicate definitions.
-- **Backend** — like Gleam 1.19's `erlang-generation`: a builder on top of the Erlang Abstract Format,
-  where every form carries the `.eel` line annotation, so stack traces point into the eel source. Forms
-  are handed to Erlang as an **ETF blob** (`eel/etf.py`) rather than as text: `binary_to_term/1` does
-  not parse a grammar, so decoding is an order of magnitude cheaper than `file:consult` (measured on
-  40 modules: 79 ms versus 5 ms). Readable `.abstr` text is written only with the `--dump-forms` flag.
-  The `compile` attribute repeats Gleam's (`no_auto_import, nowarn_ignored, nowarn_unused_vars,
-  nowarn_unused_function, nowarn_nomatch, inline`).
-- **Build** — `eel_compile.escript` runs as a **server**: it reads `{EtfPath, ErlFlag}.` requests from
-  stdin and answers `OK` / `ERR <base64 of the text>`. The forms are one ETF blob
-  `[{Base, Forms, SourcePath}, …]` (`_eel_artefacts/forms.etf`); `compile:forms` is called with
-  `[return, debug_info, {source, Path}]` (no `report_*`: stdout is the protocol channel). The `.beam`
-  goes into ebin and `<app>.app` is generated next to it; `.erl` only with the `--erl` flag (`erl_pp`
-  of the same forms). `CompilerProcess` in Python keeps one escript per process and reuses it across
-  builds: a repeated build does not start an Erlang VM again (measured: 1.1 s → 0.45 s). A one-shot CLI
-  gains nothing from the reuse — there is one VM start per invocation.
-- **Compiler daemon** — a background escript that survives CLI invocations: the first build starts it,
-  after which commands only send requests over the unix socket
-  `$XDG_CACHE_HOME/eel/compiler-<sha1(escript path)>.sock` (with `.pid` and `.log` next to it; the key
-  is the escript path, so different installations get their own daemons). Measured on 40 modules: the
-  first build 794 ms (VM start), afterwards 307 ms versus 672 ms with no daemon; a single module —
-  124 ms versus 596 ms. Requests are Erlang terms, one per line: `{compile, EtfPath, ErlFlag}`,
-  `{ping}`, `{stop}`; answers are `OK` / `ERR <base64>`. It lives until `eel daemon stop` is run
-  (there is no idle timeout). The protocol version is verified: on a mismatch the daemon is restarted;
-  a stale socket is removed. `--no-daemon` and an unreachable daemon → a silent fallback to an escript
-  inside the process; the build never fails because of it.
-- **Incremental build** — only changed modules are compiled: the manifest `_eel_artefacts/build.json`
-  holds `{format, builder, modules: {name: sha256}}`, where `builder` is the hash of the compiler's own
-  sources (not a hand-maintained version). A module is rebuilt when its source hash differs, its
-  `.beam` is missing, or a requested artefact (`--erl`/`--dump-forms`) is missing; the hash is over
-  content, not mtime, so `git checkout` and `touch` cause no false rebuilds. Removed `.eel` files drop
-  their `.beam`/`.erl`/`.abstr` from the output. When there is nothing to compile, no request is sent
-  to the daemon at all. The manifest is written only after a successful compilation; a corrupt or
-  foreign one (another `format`/`builder`) means a full rebuild. `--force` rebuilds everything.
-  Measured (40 modules, daemon up): 119 ms with no changes, 120 ms after editing one module, 326 ms
-  with `--force`.
-- **Build server** — a live **Python** process (`python -m eel.server`) that accepts builds over the
-  unix socket `$XDG_CACHE_HOME/eel/build-<sha1(install path)>.sock`; the protocol is JSON lines
-  `{"op": "build"|"ping"|"stop"}` (both server and client are Python — Erlang terms would be out of
-  place here). Nothing watches the filesystem: a build happens only on request, but it does not pay
-  for interpreter startup or the compiler import. `eel build` first goes through a **thin client**
-  (`eel/client.py`: socket/json/pathlib, no compiler import) and only compiles inside the process when
-  the server is unreachable; the server starts automatically on the first build.
-  **The lifetimes are tied**: the server starts the compiler daemon immediately at startup (not on the
-  first build) and stops it on any exit — on `{stop}`, on `SIGTERM`/`SIGINT`, and in the server's
-  `finally`; the escript additionally watches its parent through stdin EOF (the server keeps the pipe
-  open), so the daemon dies even if the server is killed with `SIGKILL`. A library `build()` does
-  **not** start the daemon (`CompilerDaemon.compile(autostart=False)`): with no live daemon the build
-  runs an escript inside the process. This way the compiler daemon lives exactly as long as the build
-  server. `--no-daemon` means no background processes at all.
-  Measured (40 modules): bare `python -c pass` 25 ms; python startup plus client import 60–70 ms; a
-  CLI call with a live server 70–85 ms; a socket request 7–8 ms; a build after editing one module over
-  the socket 4–6 ms. Hence the rule: the "edit → build" loop should go through the socket, not through
-  a new process.
+- **Rewrite** (before parsing) — the only place where eel syntax leaves Python: a dictionary
+  pattern as an assignment target becomes the marker call `__eel_match__(Target, Expr)`. The
+  token scan finds the first `=` at bracket depth zero (skipping `== != <= >=`); if the target
+  side contains `{`, the statement is rewritten with positions preserved. `__eel_match__` is a
+  reserved name.
+- **Frontend** — the stock `ast.parse` from CPython 3.15; `compile()` is not called. The
+  frontend reads the Python AST into the IR: capitalized `Name`s become atom literals (in
+  expressions and in patterns — for `case Ok:` CPython gives a capture `MatchAs`, eel reads a
+  literal), `MatchMapping`/`MatchSequence`/`MatchClass` become patterns (type patterns from
+  the builtin checker names), `match x, y:` lowers its subject tuple into a pair, imports of
+  the two kinds resolve to `x@y` remote calls. Forbidden syntax (`for`/`while`/`del`/mutation/
+  `import *`/bytes literals/classes) is rejected here with a position.
+- **IR** — our own tree without types, carrying the `.eel` line on every node; the backend
+  never sees the Python AST.
+- **Generator** — the heart of the backend. A function body is generated by a pure function
+  over an immutable environment: `gen_block(stmts, env, tail_ok, live_after)`. Assignment
+  binds a fresh version (`X`, `X@1`, …) without mutating the environment. Bodies are
+  normalized first: a trailing expression becomes `return`; a trailing `if`/`match` recurses
+  into its branches; a trailing assignment stays (its RHS is the value). A branch in tail
+  position is an ordinary `case` whose value is the block's value. A branch in the middle of a
+  body falls through and returns a join tuple of the **live** names — those read after the
+  branching and assigned in at least one branch; a live name assigned in only some branches
+  and unbound before is a compile error ("may be unbound after"); a name assigned in a branch
+  and never read after it stays local to the branch. Every generated name is unique within
+  the function.
+- **`eel_rt`** — one Erlang module, shipped as source (`eel/runtime/eel_rt.erl`), compiled
+  into the project's ebin by the build (if absent or older). It holds the Python-semantics
+  helpers: `truthy/1`, `add/2`, `compare/2`, `mod/2`, `floordiv/2`, `pow/2`, `iter/1`,
+  `range/3`, `zip/2`, `enumerate/2`, `join/2`, `print/1`, `str/1`, `at/2`, `length/1`,
+  `contains/2`. Cheap checks (a guard's truthiness) are inlined into the forms; everything
+  else is a call. The only reserved runtime names are `eel_rt` and `__eel_match__`; the
+  compiler and the REPL execute the same code.
+- **Diagnostics** — `EelError(code, path, line, col, message)`: Python `SyntaxError`s are
+  translated to `eel: path:line: text`; known `erl_lint` errors are translated, unknown ones
+  reported as "the generated Erlang was rejected — this is a compiler bug" with a position;
+  an internal crash prints `eel: internal compiler error at path:line` and logs the traceback;
+  one run collects the errors of all modules. Fuzzing enforces the invariant: forms or
+  `EelError`, nothing else.
+- **Build** — `eel build [DIR]` compiles `src/**` into `build/dev/erlang/<app>/ebin` (`<app>`
+  is the project directory name); forms travel as an ETF blob
+  (`_eel_artefacts/forms.etf`); `.erl` only with `--erl` (`erl_pp`), readable forms with
+  `--dump-forms`. The manifest `_eel_artefacts/build.json` stores each module's source hash,
+  its imports and its exported functions (name → arities). A changed module rebuilds itself
+  and every dependent, transitively; modules compile in import order; a cross-module call to a
+  project module is checked against the index (`module x@y has no function f/1 (has f/2)`).
+  A directory without `src/` is an error. `--force` rebuilds everything. Removed `.eel` files
+  drop their artefacts.
+- **Build server** — one live Python process; the Erlang compiler (escript) is its child
+  process over stdin/stdout, restarted if it dies. Clients connect over TCP on 127.0.0.1 with
+  a random token from a file in the cache directory; one thread per connection (ping answers
+  during a build); start-up under an exclusive lock; the package fingerprint is checked on
+  every request and a changed compiler answers `restart`; `stop` removes only its own files.
+  `--no-daemon` runs an escript inside the process — the reference path the server is checked
+  against, and the fallback for the library `build()`.
+- **CLI** — `eel build [DIR] [--erl] [--dump-forms] [--no-daemon] [--force]`,
+  `eel run DIR MODULE FUNCTION [ARG …]` (builds and runs the function with string arguments),
+  `eel shell` (the REPL in a terminal), `eel daemon start|stop|status`.
 
-Parity with Gleam is mandatory only at the lowest layer — the abstract format: the builder repeats
-`erlang-generation`, and for identical syntax nodes eel builds the same forms as Gleam; above that
-(Python AST, IR) the layers are our own.
+## REPL and notebook
 
-## Command line
+- **REPL** — the transport is ETF both ways, the same serialization as the module build. Each
+  cell evaluates in a fresh process under a monitor: an interrupt kills the cell's process,
+  not the session (a blocked `receive()` is no longer a dead end). Values print in eel syntax
+  (`ok`, `"hi"`, `(1, 2)`, `{ok: 1}`). A cell is the same block as a function body; a `def` in
+  a cell is a nested definition (a named fun in a variable), decorators apply at once.
+- **Notebook** — a thin ipykernel subclass that declares `language_info.name = "python"`:
+  highlighting, completion and the Python LSP keep working on the plain-Python text of the
+  cells, while execution goes through the eel REPL. Empty cells, error marks and cells run
+  without the extension are handled by the kernel itself.
 
-`python -m eel build [DIR]` — subcommands as in Gleam; the first release knows only `build`. It
-compiles the `src/` tree into `build/dev/erlang/<app>/ebin`, where `<app>` is the project directory
-name; the artefacts (the ETF blob and, by flag, `.abstr`/`.erl`) go into
-`build/dev/erlang/<app>/_eel_artefacts`.
+## Verification
 
-## Jupyter
-
-A notebook without a custom kernel: a cell stays Python text (autocomplete and linting come from the
-Python LSP), while execution is intercepted by the `eel.notebook` ipykernel hook: `ast_transformer`
-replaces the body with `pass`, and `post_run_cell` compiles the source in shell mode and runs it in a
-persistent Erlang REPL.
-
-- **Shell mode** (`session.py`): a cell → Erlang expressions (not a module); `def` → a named fun
-  `F = fun F(X) -> … end` (recursion works); `_taken`/`_scope`/classes/imports live in the session
-  (the `X@N` mapping continues across cells). Re-running a cell is safe: classes are redefined and a
-  rebinding yields a new name `X@N`.
-- **REPL** (`repl.py` + `repl.escript`): a persistent process; `erl_eval:exprs` takes forms directly
-  and bindings live between cells; the output is the result of the last expression (definitions
-  produce none). The helpers `_eel_pow`/`eel_iter` are pre-bound in the REPL as fun values, and shell
-  mode calls them through a variable (in a module build they are local functions). Before the result
-  of every comprehension its Erlang equivalent is printed
-  (`erl: [X * 2 || X <- eel_iter(L)]`) — `erl_pp` of the corresponding form; comprehension targets get
-  local names (`X`, not `X@N`).
-
-## Parity with Gleam
-
-- The goal document requires identical generated code. The mechanism: an installed `gleam` 1.19.2 (the
-  same version as in the local `gleam/` clone, which is not part of the repository) compiles an
-  equivalent `.gleam` module; the beam carries abstract code (`debug_info`), the forms come from
-  `beam_lib:chunks(Beam, [abstract_code])` and are compared with eel's forms after normalising line
-  annotations.
-- 10–20 such tests (pytest); one test is a pair of equivalent eel/gleam modules.
-- Not every construct has a pair: the `|=` merge, `.items()`, a non-exhaustive match and comprehensions
-  have no Gleam counterpart — their behaviour is covered by plain tests.
-- Match pairs are exhaustive only: Gleam adds a fallthrough clause that eel deliberately does not have.
+- **Differential tests** (`tests/differential/`) — a program valid in both worlds runs under
+  CPython and under eel; the printed output must match. Capitalized atom names make this
+  cheap: a token rewrite maps every capitalized name except `True`/`False`/`None` to
+  `atoms.<name>`, and the `atoms` shim returns atom constants that compare equal to their
+  name and print as it. Constructs where the CPython meaning differs by construction (`case
+  Ok:`, `Ok = expr`, type patterns, processes) are covered by hand-written tests and by
+  snapshots of the generated Erlang (`tests/snapshots/`), read and reviewed as code.
+- **Rejection tests** — one per forbidden construct: early `return`, a guard call, a possibly
+  unbound live name, a single-branch `match`, a capitalized `def`.
+- **Runtime** — EUnit tables for `eel_rt` (truthiness, operators, indexing, `len`, `in`).
+- **Build and server** — against fakes: a slow escript, a silent client, a client that left,
+  a second server; the REVIEW §5 races reproduced deterministically.
+- **Fuzzing** — the diagnostics invariant above. **ruff and CI on Linux** from the first
+  commit; the suite skips (not fails) without `erl` in `PATH`.
