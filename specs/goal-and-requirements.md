@@ -1,82 +1,118 @@
 ---
 id: eel-goal-and-requirements
 type: goal-and-requirements
-title: Eel — Gleam with Python syntax
+title: Eel — Python syntax on the BEAM
 status: active
 ---
 
 # Eel
 
-A Gleam-like language for the BEAM with Python syntax; sources are `.eel` files.
+A language for the BEAM (the Erlang VM) with Python syntax and Erlang semantics: immutability,
+pattern matching, processes — written like Python. Sources are `.eel` files; the compiler parses
+them with the stock CPython 3.15 parser and emits the Erlang Abstract Format, then `.beam` files.
 
 ## Overview
 
-Eel is a language for the BEAM, built in the image of Gleam: the same model (immutability, custom
-types instead of atoms, hierarchical modules) and the same way of compiling — emitting the Abstract
-Erlang Format. The difference is the source syntax: eel is written in Python syntax and leans on
-Python tooling (the stock CPython 3.15 parser; static analysis — through a fork of a Python analyser,
-outside the first release).
-
-Deliberate differences from Gleam: typing is dynamic (type annotations are for expressiveness and
-documentation, checked by third-party tools, as in Python) and `match` is "let it crash" (see
-Capabilities) — Gleam got carried away with types and drifted away from Erlang's principles.
+Eel is a subset of Python syntax with Erlang/Gleam semantics. A program that is valid eel and valid
+Python gives the same result, except for a short list of documented deviations (below) — the test
+suite enforces this with a CPython differential oracle. The language is deliberately small: no
+loops, no mutation, no classes, no exceptions. What Python's tooling can offer — the parser, the
+syntax — is reused; what would drag in Python's runtime semantics is redefined in Erlang terms.
 
 ## The problem
 
-The author wants Gleam's semantics — immutability, custom types, hierarchical modules, the BEAM — but
-with Python syntax and Python tooling (the stock 3.15 parser, a fork of a Python static analyser).
-Gleam does not offer that: its syntax is ML-like, and on top of that it got carried away with types
-and drifted away from Erlang's principles ("let it crash") — its types are not really optional.
+The author wants Erlang's semantics — immutability, pattern matching, processes, "let it crash" —
+in a language with Python syntax, parsed and formatted by Python's own tools. Gleam has the right
+model but an ML-like syntax and a type system that gets in the way; Erlang has the right semantics
+but an unfamiliar syntax. Eel takes Gleam's model of compiling to the BEAM (immutability, the
+module system, the code generation into the Abstract Erlang Format) and expresses it in Python
+syntax.
 
 ## Capabilities
 
-The first useful release is an eel → BEAM compiler for plain Python syntax.
+The first useful release is an eel → BEAM compiler for the language below.
 
-- **Compilation to the BEAM.** `.eel` sources compile to the Abstract Erlang Format (the same
-  low-level generation scheme Gleam uses), then to Erlang modules.
-- **Syntax is plain Python.** Parsed by the stock CPython 3.15 parser. Syntax beyond Python is not
-  part of this release.
-- **No mutating operations.** There are no `for` loops; rebinding is allowed (`x = x + 1`). Variable
-  names map to Erlang the same way as in Gleam.
-- **Destructuring and merging.** `head, *rest = my_list`; `my_map |= {'key': 'value'}`.
-- **Processes and messages.** `match receive():` is a selective receive with patterns and guards, the
-  timeout is the `case Timeout(ms):` clause; plus `send`, `self`, `spawn(lambda: …)`.
-- **Standard-library methods.** `dic.keys()`, `s.split(",")`, `xs.count(1)` — Python's method-call
-  syntax on an stdlib value (`str`, `dict`, `list`, `tuple`). These are calls to OTP functions, not
-  objects: the method list is closed (a compiler whitelist), third-party code cannot define methods,
-  and there are no mutating methods.
-- **Redefinable builtins.** `print`, `zip`, `enumerate` are ordinary names: the user may define a
-  function with the same name (by name, as in Python), and the builtin is then not used. Prelude
-  types are redefinable the same way: your own `class Ok(AtomPrefixed)` replaces `Ok`.
-- **range.** `range(stop)`, `range(start, stop)`, `range(start, stop, step)` — Python semantics
-  (the stop is excluded), eager: it returns a list; integers only.
-- **zip and enumerate.** `zip(a, b)` yields pairs up to the shorter list; `enumerate(xs[, start])`
-  yields `(index, value)` pairs. Eager (they return a list) and list-only.
-- **Nested functions.** `def` inside a body is a closure value (`fun`): it behaves like a nested
-  Python function, with recursion and decorators, and Python name semantics (a plain variable).
-- **print.** `print(x)` is built-in output to stdout with Python-like value display (a string as
-  text, an atom without quotes, a list/tuple/dict in Python form); exactly one argument, returns
-  `nil`.
-- **Hierarchical imports.** Python syntax (`from my.custom.pak import my_fun`), the module system is
-  like Gleam's.
-- **if and case in Python syntax.** The compiler checks that the last operation of every branch is an
-  assignment to the same variable.
-- **match..case with "let it crash".** Exhaustiveness is not required: if no case matched, it is a
-  runtime error and the process dies. Gleam would refuse to compile such code.
-- **Atoms and custom types.** Atoms use single quotes (`'ok'`); types are recommended instead of
-  atoms, as in Gleam. `class CustomType(AtomPrefixed)` with fields `x: int, y: int` (annotations are
-  documentation only) compiles to the tuple `{custom_type, x, y}`. Also: `class CustomRecord(NativeRecord)`
-  — the native OTP 29 record that keeps its type at runtime; `class CustomMap(Map)`.
+- **Compilation to the BEAM.** `.eel` sources compile to the Abstract Erlang Format and then to
+  Erlang modules; every form carries the `.eel` line, so stack traces point into the eel source.
+- **Syntax is plain Python.** Parsed by the stock CPython 3.15 parser. The only constructs that
+  are not valid Python are rewritten before parsing: a dictionary pattern as an assignment target
+  (`{"key": [x, y, z]} = data`) becomes a marker call `__eel_match__(...)`.
+- **No mutating operations.** There are no `for` loops, no `while`, no `del`, no augmented
+  assignment (except the `|=` map merge, which returns a new map). Rebinding is allowed:
+  `x = x + 1` is a new Erlang name.
+- **Atoms are bare capitalized names.** `Ok`, `MyError` — literals in expressions and in
+  patterns. `Ok` is the atom `ok`, `MyError` the atom `my_error` (snake_case). `'ok'` and `"ok"`
+  are both strings. `True`/`False`/`None` are the atoms `true`/`false`/`nil`. Function and
+  variable names are lowercase.
+- **Patterns.** Names (lowercase), `_`, literals, atoms, tuples, lists with one trailing
+  `*rest`, dictionaries, type patterns (`int()`, `float()`, `bool()`, `str()`, `list()`,
+  `tuple()`, `dict()` — a type check that binds nothing), alternatives `p1 | p2`. A single
+  pattern is an assignment: `Pattern = expr`; a mismatch crashes the process (`badmatch`).
+  `match..case` requires two or more branches; `match x, y:` matches a pair of values against
+  comma-separated case patterns (`case 1, list():`). No pattern matched — `case_clause`, the
+  process dies ("let it crash").
+- **if/match are statements.** Last in a body they return the value of the executed branch;
+  `else` is optional, the missing path yields `nil`. `return` is allowed only in tail position
+  (last statement of a body or of a branch in tail position). The value of a body ending in an
+  assignment is the assignment's right-hand side: `def f(): x = 5` returns `5`.
+- **Truthiness as in Python.** False are `False`, `None`, `0`, `0.0` and empty string, list,
+  tuple, dict; everything else is true. One rule for `if`, guards, comprehension filters and
+  `and`/`or`/`not`; `and`/`or` return an operand, `not` returns a boolean.
+- **Processes and messages.** `match receive():` is a selective receive; `case Timeout(ms):` is
+  its timeout branch. Plus `send(pid, msg)`, `self()`, `spawn(lambda: …)`.
+- **Standard-library methods.** `d.keys()`, `s.split(",")`, `xs.count(1)` — Python's method-call
+  syntax on stdlib values (`str`, `dict`, `list`, `tuple`). These are calls to OTP functions, not
+  objects: the method list is closed (a compiler whitelist), and there are no mutating methods.
+- **Redefinable builtins.** `print`, `zip`, `enumerate`, `range`, `send`, `self`, `spawn` are
+  ordinary names: a user `def` with the same name wins, as in Python.
+- **range, zip, enumerate.** `range(...)` — Python semantics, eager (a list). `zip(a, b)` — pairs
+  up to the shorter list; `enumerate(xs[, start])` — `(index, value)` pairs; both eager and
+  list-only.
+- **Nested functions and lambdas.** `def` inside a body is a closure value (`fun`) with
+  recursion; `lambda` — an anonymous fun. Capture is by value at the definition point: a name
+  captured by a lambda or a nested `def` cannot be rebound afterwards (compile error).
+- **Hierarchical modules.** The module name is the file path: `src/x/y.eel` → module `x@y`.
+  Imports: `from x.y import z as u` (a function, all arities) and `import x.y.z as u`
+  (a module, calls `u.f(...)`); `as` may be omitted. Erlang's stdlib imports the same way:
+  `from lists import reverse`.
+- **Basic operations.** `xs[0]`, `d['k']`, `len(x)`, `y in x`, `a if c else b` — as in Python:
+  negative indices; `len` of a string counts characters; `in` dispatches on the structure
+  (element for list/tuple, key for dict, substring for string); out-of-range indices and missing
+  keys crash the process.
+- **print.** `print(x)` writes to stdout with Python-like display, returns `nil`.
+
+## Deviations from Python
+
+Each one is a documented decision, enforced by a differential or rejection test:
+
+1. Atoms are bare capitalized names; `'a'` is a string, `'a' == "a"` is true; atoms with
+   punctuation cannot be written.
+2. A body's value: the last expression and the last assignment return a value (Python: `None`).
+3. Early `return` is a compile error.
+4. A guard may compare names and numbers and do arithmetic on them; calls and `%`, `//`, `**`
+   are compile errors; a guard that fails evaluates to false (Erlang semantics).
+5. Functions overload by arity: two `def`s with the same name and different arities are two
+   functions (Python keeps the last).
+6. Capture is by value; rebinding a captured name is a compile error.
+7. `match..case` with a single branch is a compile error — use `=`.
+8. Comparison of values of different types crashes the process (in a guard: false); Python
+   orders types.
+9. A failed pattern match, a missing key, an out-of-range index crash the process (Python
+   raises; eel has no exceptions).
+10. `match x, y:` matches a pair of values; type patterns (`list()`, …) exist only in eel.
 
 ## Technical notes
 
-- **Implemented in Python.** The parser is stock CPython 3.15 through the Python package, not a fork —
-  unlike eel_beam.
-- **Gleam's code is not reused**, but the abstractions are the same; especially the low level: the
-  generation of the Abstract Erlang Format, where identical syntax nodes must produce identical code.
-- **Parity tests.** 10–20 tests checking that Gleam and eel produce the same code for equivalent
-  sources.
-- **Static analysis** — a fork of a Python static analyser (an option being PyCharm's Kotlin
-  analyser); not part of the first release. Type checking is left to third-party tools, as in Python.
-- **Reference material** — `~/rw/eel_beam/eel`: the only good thing about eel_beam is that it is
-  working code; looking over its shoulder is allowed.
+- **Implemented in Python.** The parser is the stock `ast.parse` from CPython 3.15; `compile()`
+  is not called, so Python's own checks do not get in the way of eel's semantics.
+- **Forms go to Erlang as an ETF blob** (`binary_to_term`), not as text — an order of magnitude
+  faster to decode; readable `.erl`/`.abstr` only under `--erl`/`--dump-forms`.
+- **One runtime module `eel_rt`** (Erlang) holds the Python-semantics helpers (`truthy`, `mod`,
+  `floordiv`, `pow`, `iter`, `range`, `zip`, `enumerate`, `print`, indexing, `len`, `in`); the
+  compiler and the REPL share it.
+- **The oracle is CPython.** A differential test runs one program under CPython (after a trivial
+  rewrite of capitalized names into atom constants) and under eel and compares the output;
+  constructs with no CPython counterpart (atom patterns, processes) are covered by snapshots of
+  the generated Erlang and hand-written tests. Parity with Gleam is gone.
+- **Errors are `eel: <path>:<line>: <text>`**, no traceback; the compiler never crashes — it
+  returns forms or an `EelError`.
