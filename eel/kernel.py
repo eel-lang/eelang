@@ -57,6 +57,8 @@ class Runner:
         # message carries a plain newline
         printed = out.getvalue().replace("\r\n", "\n")
         if status == "error":
+            # the cell's process died: the REPL kept its old bindings, and so does the session
+            self.session.failed()
             return "error", printed, f"eel runtime error: {value}"
         if only_definitions or value == "nil":
             return "ok", printed, ""

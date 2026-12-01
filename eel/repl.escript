@@ -82,10 +82,16 @@ session(Self, Bindings, Reader, Worker) ->
 
 %% One cell in its own process: bindings come in, the result and the new bindings go
 %% back. print output accumulates in this process's dictionary (eel_rt:print reads it).
+%% A cell compiled by eel.session is a fun applied to the visible names; its value
+%% {eel_cell, Value, Pairs} carries every name the cell leaves to the next cells.
 eval_cell(Forms, Bindings, Session) ->
     put(eel_out, []),
     Result =
         try erl_eval:exprs(Forms, Bindings) of
+            {value, {eel_cell, Value, Pairs}, Bs} when is_list(Pairs) ->
+                NewBindings = lists:foldl(fun({N, V}, Acc) -> erl_eval:add_binding(N, V, Acc) end,
+                                          Bs, Pairs),
+                {ok, Value, NewBindings};
             {value, Value, NewBindings} -> {ok, Value, NewBindings};
             Other -> {error, Other}
         catch

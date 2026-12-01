@@ -1,4 +1,8 @@
-"""The eel CLI (in the spirit of gleam): subcommands; the first release knows only build."""
+"""The eel CLI (in the spirit of gleam): build, run, shell, install-kernel, daemon."""
+
+The only background process is the compiler daemon (an Erlang VM on a unix socket); the
+Python side runs fresh on every command, so a changed compiler is never served stale.
+Without unix sockets, or with `--no-daemon`, an escript runs inside the process."""
 
 from __future__ import annotations
 
@@ -25,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument(
         "--no-daemon",
         action="store_true",
-        help="compile in this process (no background server)",
+        help="compile in this process (no compiler daemon)",
     )
     b.add_argument(
         "--force",
@@ -47,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("install-kernel", help="register the eel kernelspec for Jupyter")
     k.add_argument("action", nargs="?", choices=["install"], default="install")
 
-    d = sub.add_parser("daemon", help="background build server and compiler daemon")
+    d = sub.add_parser("daemon", help="the compiler daemon (start|stop|status)")
     d.add_argument("action", choices=["start", "stop", "status"])
 
     args = parser.parse_args(argv)
@@ -87,11 +91,11 @@ _MODULE_NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@
 
 def _run(args) -> int:
     """`eel run DIR MODULE FUNCTION [ARG …]` — build, then call the function with erl."""
-    import shutil
     import subprocess
 
     from .compiler import build
     from .errors import EelError
+    from .toolchain import find_erl
 
     if not args.module or not all(c in _MODULE_NAME for c in args.module):
         print(f"eel: invalid module name {args.module!r}", file=sys.stderr)
@@ -108,9 +112,9 @@ def _run(args) -> int:
     if not (ebin / f"{args.module}.beam").exists():
         print(f"eel: no module {args.module!r} in {args.dir}", file=sys.stderr)
         return 1
-    erl = shutil.which("erl")
+    erl = find_erl()
     if erl is None:
-        print("eel: erl is not in PATH", file=sys.stderr)
+        print("eel: erl is not found — install Erlang/OTP or add its bin to PATH", file=sys.stderr)
         return 1
     arguments = ", ".join(_erl_string(a) for a in args.arguments)
     call = f"{args.module}:{args.function}({arguments})"
@@ -167,6 +171,7 @@ def _shell(args) -> int:
                 print("interrupted", file=sys.stderr)
                 continue
             if status == "error":
+                session.failed()  # the cell's process died: its bindings never happened
                 if value == "interrupted":
                     print("interrupted", file=sys.stderr)
                 else:
@@ -178,21 +183,9 @@ def _shell(args) -> int:
 
 
 def _build(args) -> int:
-    """The thin server client first; building in-process is the fallback."""
-    from . import client
-    from .errors import EelError
-
-    if not args.no_daemon:
-        try:
-            if client.build_remote(
-                args.dir, erl=args.erl, dump_forms=args.dump_forms, force=args.force
-            ):
-                return 0
-        except EelError as exc:
-            print(f"eel: {exc}", file=sys.stderr)
-            return 1
-
+    """`eel build` — through the compiler daemon (started on demand), or in-process."""
     from .compiler import build
+    from .errors import EelError
 
     try:
         build(
@@ -209,52 +202,31 @@ def _build(args) -> int:
 
 
 def _daemon(action: str) -> int:
-    from . import client
+    """`eel daemon start|stop|status` — the compiler daemon (an escript on a unix socket)."""
     from .compiler import DAEMON, daemon_log, daemon_pid_file
+    from .errors import EelError
 
-    if action == "start":
-        info = client.ensure()
-        print(f"build server: running (pid {_pid(client.server_pid_file())}, socket {client.server_socket()})")
-        print(f"  protocol {info.get('version')}, builds so far {info.get('builds')}")
-        return 0
-
-    if action == "stop":
-        stopped_server = client.stop()
-        stopped_compiler = DAEMON.stop()
-        print(
-            "build server: stopped" if stopped_server else "build server: not running"
-        )
-        print(
-            "compiler daemon: stopped" if stopped_compiler else "compiler daemon: not running"
-        )
-        return 0
-
-    info = client.ping()
+    if not DAEMON.available():
+        print("eel: the compiler daemon needs unix sockets — builds run in-process", file=sys.stderr)
+        return 1
+    try:
+        if action == "start":
+            info = DAEMON.ensure()
+            print(f"compiler daemon: running (pid {_pid(daemon_pid_file())}, socket {daemon_socket_path()})")
+            print(f"  protocol {info.get('version')}, builds so far {info.get('compiled')}")
+            return 0
+        if action == "stop":
+            print("compiler daemon: stopped" if DAEMON.stop() else "compiler daemon: not running")
+            return 0
+    except EelError as exc:
+        print(f"eel: {exc}", file=sys.stderr)
+        return 1
+    info = DAEMON.ping()
     if info is None:
-        print("build server: not running")
-    else:
-        print(
-            f"build server: running (pid {_pid(client.server_pid_file())}, "
-            f"socket {client.server_socket()})"
-        )
-        print(
-            f"  protocol {info.get('version')}, builds {info.get('builds')}, "
-            f"errors {info.get('errors')}"
-        )
-        print(f"  log {client.server_log()}")
-
-    compiler_info = DAEMON.ping()
-    if compiler_info is None:
         print("compiler daemon: not running")
     else:
-        print(
-            f"compiler daemon: running (pid {_pid(daemon_pid_file())}, "
-            f"socket {daemon_socket_path()})"
-        )
-        print(
-            f"  protocol {compiler_info.get('version')}, "
-            f"compilations so far {compiler_info.get('compiled')}"
-        )
+        print(f"compiler daemon: running (pid {_pid(daemon_pid_file())}, socket {daemon_socket_path()})")
+        print(f"  protocol {info.get('version')}, builds so far {info.get('compiled')}")
         print(f"  log {daemon_log()}")
     return 0 if info is not None else 1
 

@@ -1,108 +1,123 @@
-"""The compiler's shell mode for Jupyter: a cell → Erlang expressions (not a module).
+"""The compiler's shell mode (the notebook and `eel shell`): a cell → one Erlang expression.
 
-A cell is a sequence of statements, like a function body. The state (the name mapping
-`X@N`, the closures' captured names, and imports) lives between cells in :class:`Session`
-as an explicit generator environment — see `eel/gen.py`.
+A cell is the same thing as a function body — the same generator, the same rules — with
+one difference, written into its continuation: the names it assigns escape to the next
+cells (``Kont(value=True, escape=assigned_names)``). The expression is an anonymous
+function whose parameters are the names the cell reads; it returns
+``{eel_cell, Value, [{Name, Value}, …]}`` with every assigned name, and the REPL stores
+them. So a binding made in the last branch of a cell survives it exactly like any other,
+and a cell that dies at runtime leaves the session as it was (:meth:`Session.failed`).
 """
 
 from __future__ import annotations
 
 import ast
 
-from . import frontend, gen, ir
+from . import analysis, emit, frontend, ir
 from .errors import EelError
+from .forms import atom, call_, clause, fun_, list_, match_, tuple_, var
 
 
 class Session:
     def __init__(self):
-        self.imports: dict[str, tuple] = {}
-        self.env = gen.Env()
+        self.imports: dict = {}
+        self.gen = emit.Gen(emit.Ctx(module_name="cell", shell=True))
+        self.scope = emit.Scope(self.gen.names, None, frozenset(), is_function=True)
+        self.locals: set = set()
+        self._pending = ((), {})  # the last compiled cell: its names, and their old versions
 
     def compile(self, source: str) -> tuple[list, bool]:
         """A cell source → (forms, suppress_output).
 
-        ``suppress_output`` is True when the cell only defines (def/import).
+        ``suppress_output`` is True when the cell only defines (def/import). On any error
+        the session is exactly as it was before the cell.
         """
         source = frontend.rewrite_dict_targets(source)
         toks = frontend._SourceChars(source)
         tree = ast.parse(source)
 
-        ctx = gen.Ctx(
-            imports=self.imports,
-            module_name="cell",
-            shell=True,
-            later_defs={
-                (node.name, len(node.args.args))
-                for node in tree.body
-                if isinstance(node, ast.FunctionDef)
-            },
-        )
-        saved_env = self.env
+        ctx = self.gen.ctx
+        ctx.imports = self.imports
+        ctx.later_defs = {
+            (node.name, len(node.args.args))
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        saved = (dict(self.scope.vars), self.scope.locals, dict(self.scope.fun_arities))
         try:
-            return self._compile_body(tree, toks, ctx)
+            return self._compile(tree, toks)
         except Exception:
-            self.env = saved_env
+            self.scope.vars, self.scope.locals, self.scope.fun_arities = saved
             raise
 
-    def _compile_body(self, tree: ast.Module, toks: dict, ctx: gen.Ctx) -> tuple[list, bool]:
-        stmts = []
-        last_is_definition = False
+    def _compile(self, tree: ast.Module, toks) -> tuple[list, bool]:
+        stmts, only_definitions = [], False
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
-                stmts.append(self._def(node, toks))
-                last_is_definition = True
+                if node.name in emit.RESERVED_NAMES:
+                    raise EelError(
+                        f"{node.lineno}: name {node.name!r} is reserved by the compiler"
+                    )
+                stmts.append(frontend._nested_def(node, toks))
+                only_definitions = True
             elif isinstance(node, ast.ClassDef):
-                raise EelError(
-                    f"{node.lineno}: classes are not supported — eel has no types"
-                )
+                raise EelError(f"{node.lineno}: classes are not supported — eel has no types")
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 self.imports.update(frontend._collect_imports(tree))
-                last_is_definition = True
+                only_definitions = True
             else:
                 stmt = frontend._statement(node, toks)
                 if stmt is not None:
                     stmts.append(stmt)
-                    last_is_definition = False
-
+                    only_definitions = False
+        stmts = tuple(stmts)
         line = tree.body[0].lineno if tree.body else 1
-        stmts = frontend._normalize(tuple(stmts), True, line)
-        forms = []
-        env = self.env
-        for i, stmt in enumerate(stmts):
-            if isinstance(stmt, ir.Def) and stmt.decorators:
-                more, env = gen.decorated_def_forms(stmt, env, ctx)
-                forms.extend(more)
-                continue
-            rest = stmts[i + 1:]
-            if isinstance(stmt, (ir.If, ir.Match)) and not rest:
-                form, env = gen.tail_branch(stmt, env, ctx)
-            elif isinstance(stmt, (ir.If, ir.Match)):
-                form, env = gen.join_branch(stmt, env, gen._live_after(rest, set()), ctx)
-            else:
-                form, env = gen.stmt_form(stmt, env, ctx)
-            forms.append(form)
-        self.env = env
-        return forms, last_is_definition
+        frontend._check_returns(stmts, True, line)
 
-    def _def(self, node: ast.FunctionDef, toks: dict) -> ir.Def:
-        if node.name in gen.RESERVED_NAMES:
-            raise EelError(
-                f"{node.lineno}: name {node.name!r} is reserved by the compiler"
-            )
-        frontend._check_params(node)
-        if node.name[0].isupper():
-            raise EelError(
-                f"{node.lineno}: capitalized names are atoms — a function name is lowercase"
-            )
-        if node.name == "receive":
-            raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
-        return ir.Def(
-            name=node.name,
-            params=tuple(arg.arg for arg in node.args.args),
-            statements=frontend._normalize(frontend._statements(node.body, toks), True, node.lineno),
-            line=node.lineno,
-            decorators=frontend._decorators(node, toks),
-        )
+        scope, gen = self.scope, self.gen
+        assigned = analysis.assigned(stmts)
+        scope.locals = frozenset(self.locals | assigned)
+        defs = analysis.fun_arities((), stmts)
+        for name in assigned:
+            if name not in defs:
+                scope.fun_arities.pop(name, None)  # no longer only a nested def
+        for name, arities in defs.items():
+            scope.fun_arities.setdefault(name, set()).update(arities)
+
+        start = dict(scope.vars)  # the names and versions the cell starts from
+        free = analysis.reads(stmts, frozenset(assigned))
+        params = [var(line, start[n]) for n in start if n in free]
+        escape = tuple([n for n in start if n in assigned]
+                       + sorted(set(assigned) - set(start)))
+        forms = gen.emit_block(scope, stmts, emit.Kont(True, escape), line)
+
+        # fun(Read…) -> Body, {eel_cell, Value, [{Name, Value}…]} end(Read…). Only the
+        # names the cell reads go in, only the names it assigns come out — through fresh
+        # temps, because after a trailing branch every path carries its own version.
+        self.locals |= assigned
+        result = gen.names.fresh("cell")
+        after = {n: gen.names.version(n) for n in escape}
+        temps = {n: gen.names.fresh("x") for n in escape}
+        exports = tuple_(line, [var(line, temps[n]) for n in escape])
+        whole = tuple_(line, [var(line, result), exports]) if escape else var(line, result)
+        forms = forms[:-1] + [match_(line, whole, forms[-1])]
+        pairs = [tuple_(line, [atom(line, after[n]), var(line, temps[n])]) for n in escape]
+        forms.append(tuple_(line, [atom(line, "eel_cell"), var(line, result), list_(line, pairs)]))
+        self._pending = (escape, {n: start.get(n) for n in escape})
+        scope.vars.update(after)
+        cell = call_(line, fun_(line, [clause(line, params, [], forms)]), params)
+        return [cell], only_definitions
+
+    def failed(self) -> None:
+        """The last compiled cell died at runtime: the REPL kept its previous bindings,
+        so the names the cell assigned are not defined (again) here either."""
+        escape, before = self._pending
+        for name, version in before.items():
+            if version is None:
+                self.scope.vars.pop(name, None)
+            else:
+                self.scope.vars[name] = version
+        self._pending = ((), {})
 
 
 def compile_cell(source: str, session: Session) -> tuple[list, bool]:
