@@ -1,0 +1,89 @@
+%% EUnit tables for the runtime (specs/architecture.md, Verification).
+-module(eel_rt_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+truthy_test_() ->
+    [
+        ?_assertNot(eel_rt:truthy(false)),
+        ?_assertNot(eel_rt:truthy(nil)),
+        ?_assertNot(eel_rt:truthy(0)),
+        ?_assertNot(eel_rt:truthy(0.0)),
+        ?_assertNot(eel_rt:truthy(<<>>)),
+        ?_assertNot(eel_rt:truthy([])),
+        ?_assertNot(eel_rt:truthy({})),
+        ?_assertNot(eel_rt:truthy(#{})),
+        ?_assert(eel_rt:truthy(true)),
+        ?_assert(eel_rt:truthy(1)),
+        ?_assert(eel_rt:truthy(-1)),
+        ?_assert(eel_rt:truthy(0.5)),
+        ?_assert(eel_rt:truthy(<<"x">>)),
+        ?_assert(eel_rt:truthy([0])),
+        ?_assert(eel_rt:truthy({0})),
+        ?_assert(eel_rt:truthy(#{a => 1})),
+        ?_assert(eel_rt:truthy(ok))
+    ].
+
+add_test_() ->
+    [
+        ?_assertEqual(3, eel_rt:add(1, 2)),
+        ?_assertEqual(<<"ab">>, eel_rt:add(<<"a">>, <<"b">>)),
+        ?_assertEqual([1, 2], eel_rt:add([1], [2])),
+        ?_assertError({bad_argument, add, [1, <<"a">>]}, eel_rt:add(1, <<"a">>))
+    ].
+
+mod_test_() ->
+    [
+        ?_assertEqual(1, eel_rt:mod(7, 3)),
+        ?_assertEqual(2, eel_rt:mod(-7, 3)),
+        ?_assertEqual(-2, eel_rt:mod(7, -3)),
+        ?_assertEqual(0, eel_rt:mod(6, 3))
+    ].
+
+floordiv_test_() ->
+    [
+        ?_assertEqual(2, eel_rt:floordiv(7, 3)),
+        ?_assertEqual(-3, eel_rt:floordiv(-7, 3)),
+        ?_assertEqual(3, eel_rt:floordiv(7, 2)),
+        ?_assertEqual(-4, eel_rt:floordiv(-7, 2)),
+        ?_assertEqual(3.0, eel_rt:floordiv(7.5, 2))
+    ].
+
+pow_test_() ->
+    [
+        ?_assertEqual(1024, eel_rt:pow(2, 10)),
+        ?_assertEqual(1, eel_rt:pow(5, 0)),
+        ?_assertEqual(0.5, eel_rt:pow(2, -1))
+    ].
+
+logic_test_() ->
+    [
+        ?_assertEqual(5, eel_rt:and_(1, 5)),
+        ?_assertEqual(0, eel_rt:and_(0, 5)),
+        ?_assertEqual(3, eel_rt:or_(3, 7)),
+        ?_assertEqual(7, eel_rt:or_(0, 7)),
+        ?_assertEqual(false, eel_rt:not_(5)),
+        ?_assertEqual(true, eel_rt:not_(0))
+    ].
+
+containers_test_() ->
+    [
+        ?_assertEqual(30, eel_rt:at([10, 20, 30], -1)),
+        ?_assertEqual(1, eel_rt:at(#{a => 1}, a)),
+        ?_assertEqual(3, eel_rt:length([1, 2, 3])),
+        ?_assertEqual(3, eel_rt:length({1, 2, 3})),
+        ?_assertEqual(2, eel_rt:length(#{a => 1, b => 2})),
+        ?_assertEqual(3, eel_rt:length(<<"абв"/utf8>>)),
+        ?_assert(eel_rt:contains([1, 2], 2)),
+        ?_assert(eel_rt:contains(#{a => 1}, a)),
+        ?_assert(eel_rt:contains(<<"abc">>, <<"bc">>)),
+        ?_assertError({bad_index, 5}, eel_rt:at([1], 5))
+    ].
+
+display_test_() ->
+    [
+        ?_assertEqual(<<"ok">>, eel_rt:str(ok)),
+        ?_assertEqual(<<"True">>, eel_rt:str(true)),
+        ?_assertEqual(<<"None">>, eel_rt:str(nil)),
+        ?_assertEqual(<<"(1, 2)">>, iolist_to_binary(eel_rt:str({1, 2}))),
+        ?_assertEqual(<<"[1, a]">>, iolist_to_binary(eel_rt:str([1, <<"a">>])))
+    ].

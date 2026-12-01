@@ -5,6 +5,8 @@ build/
 erl_crash.dump
 *.beam
 *.erl
+!eel/runtime/*.erl
+!tests/runtime/*.erl
 *.abstr
 .idea/
 gleam/
