@@ -13,7 +13,7 @@ from eel.compiler import compile_source
 from eel.errors import EelError
 from eel.term import Atom
 
-from platform_support import cli_build
+from platform_support import cli_build, needs_erl
 
 ERL = shutil.which("erl")
 
@@ -66,6 +66,7 @@ def test_arity_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_zip_can_be_shadowed():
     src = "def zip(a, b):\n    a\n\ndef m(xs, ys):\n    zip(xs, ys)\n"
     names = _function_names(src)
@@ -83,6 +84,7 @@ def test_zip_can_be_shadowed():
     assert out.stdout.strip() == "[1]"
 
 
+@needs_erl
 def test_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -115,6 +117,7 @@ def test_semantics_in_erl():
     assert "{bad_argument,enumerate," in flat
 
 
+@needs_erl
 def test_shell_mode():
     from eel.session import Session, compile_cell
     from eel.repl import ErlangRepl

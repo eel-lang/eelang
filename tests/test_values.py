@@ -12,7 +12,7 @@ import tempfile
 from eel.compiler import compile_source
 from eel.term import Atom
 
-from platform_support import BUILD_FLAGS, cli_build
+from platform_support import BUILD_FLAGS, cli_build, needs_erl
 
 ERL = shutil.which("erl")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -71,6 +71,7 @@ def test_eq_form():
     assert body == (Atom("op"), 2, Atom("=="), (Atom("var"), 2, Atom("A")), (Atom("var"), 2, Atom("B")))
 
 
+@needs_erl
 def test_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -147,6 +148,7 @@ def test_forbidden_constructs():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_assignment_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -181,8 +183,8 @@ def test_if_form():
     assert case[3][0][2] == [(Atom("atom"), 2, Atom("true"))]
     assert case[3][1][2] == [(Atom("atom"), 2, Atom("false"))]
     # each branch ends with its own (unique) version of the live name
-    assert case[3][0][4][-1] == (Atom("var"), 2, Atom("V"))
-    assert case[3][1][4][-1] == (Atom("var"), 2, Atom("V@1"))
+    assert case[3][0][4][-1][2] == Atom("V")
+    assert case[3][1][4][-1][2] == Atom("V@1")
 
 
 def test_match_no_fallthrough():
@@ -205,6 +207,33 @@ def test_capture_pattern():
     assert case[3][0][2] == [(Atom("var"), 3, Atom("N"))]
 
 
+def test_signed_literal_pattern():
+    """`case -1:` is the integer -1 — a pattern holds literals only, there is nothing to
+    compute in it. CPython's AST gives it as a negation of `1`; the compiler used to crash
+    on that with a CompilerBug (found by the fuzzer in test_fuzz.py)."""
+    body = _clause_body(
+        "def f(v):\n    match v:\n        case -1 | +2:\n            'a'\n"
+        "        case (-3, 0.5):\n            'b'\n        case _:\n            'c'\n")
+    minus_one, plus_two, pair = body[0][3][:3]
+    assert minus_one[2] == [(Atom("integer"), 3, -1)]
+    assert plus_two[2] == [(Atom("integer"), 3, 2)]
+    assert pair[2] == [(Atom("tuple"), 5, [(Atom("integer"), 5, -3), (Atom("float"), 5, 0.5)])]
+
+    if ERL:
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        (tmp / "src").mkdir()
+        (tmp / "src" / "t.eel").write_text(
+            "def f(v):\n    match v:\n        case -1 | +2:\n            'a'\n"
+            "        case (-3, 0.5):\n            'b'\n        case _:\n            'c'\n")
+        cli_build(tmp)
+        ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
+        out = subprocess.run(
+            [ERL, "-noshell", "-pa", str(ebin), "-eval",
+             'io:format("~p ~p ~p ~p ~p~n", [t:f(-1), t:f(2), t:f(1), t:f({-3, 0.5}), t:f(5)]), halt().'],
+            capture_output=True, text=True, check=True)
+        assert out.stdout.split() == ['<<"a">>', '<<"a">>', '<<"c">>', '<<"b">>', '<<"c">>']
+
+
 def test_branch_errors():
     import pytest
     from eel.errors import EelError
@@ -212,8 +241,8 @@ def test_branch_errors():
         # a live name assigned in only some branches and unbound before
         ("def f(c):\n    if c:\n        a = 1\n    else:\n        b = 2\n    a\n", "may be unbound after"),
         ("def f(v):\n    match v:\n        case 1:\n            a = 1\n        case 2:\n            b = 2\n    a\n", "may be unbound after"),
-        # a name read after the branch but never assigned anywhere
-        ("def f(c):\n    if c:\n        print(1)\n    z\n", "never assigned"),
+        # a name read after the branch but never assigned anywhere is simply not defined
+        ("def f(c):\n    if c:\n        print(1)\n    z\n", "name 'z' is not defined"),
     ]:
         with pytest.raises(EelError, match=message):
             compile_source(source, "src/m.eel", "m")
@@ -233,6 +262,7 @@ def test_if_without_else_is_allowed():
     assert case[3][1][4] == [(Atom("atom"), 2, Atom("nil"))]
 
 
+@needs_erl
 def test_branching_semantics_and_crash():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -292,6 +322,7 @@ def test_cli_error_exit_code():
 _SRC_TAG = "def make():\n    (Ok, 1, 2)\ndef total(v):\n    match v:\n        case (Ok, a, b):\n            r = a + b\n        case _:\n            r = 0\n    r\n"
 
 
+@needs_erl
 def test_tagged_tuple_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -412,6 +443,7 @@ def test_setcomp_and_genexpr_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_comprehension_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -440,6 +472,7 @@ def test_comprehension_semantics_in_erl():
     assert out.stdout.strip() == "[2,4,6] [2,3] 1 1 9 [11,21,12,22] [1,3] 11"
 
 
+@needs_erl
 def test_filter_non_bool_skips():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -482,6 +515,7 @@ def test_import_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_nested_module_build():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -515,6 +549,7 @@ def test_term_string_escaping():
     assert term_to_erlang("a\x00b") == '"a\\x{0}b"'
 
 
+@needs_erl
 def test_float_scientific_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -529,6 +564,7 @@ def test_float_scientific_in_erl():
     assert out.stdout.strip() == "1.0e-5 1.0e10"
 
 
+@needs_erl
 def test_nonascii_string_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -583,6 +619,7 @@ def test_no_temp_variables():
     assert body[3][0] == (Atom("var"), 2, Atom("_value"))
 
 
+@needs_erl
 def test_build_default_dir_and_app_file():
     import os
     tmp = pathlib.Path(tempfile.mkdtemp())
@@ -597,6 +634,7 @@ def test_build_default_dir_and_app_file():
     assert (ebin / f"{tmp.name}.app").exists()
 
 
+@needs_erl
 def test_listcomp_over_dict_keys():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -639,6 +677,7 @@ def test_pattern_assign_tagged_tuple():
     assert body[1] == (Atom("var"), 3, Atom("X"))
 
 
+@needs_erl
 def test_arity_overloading_in_module():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -684,6 +723,7 @@ def test_tail_case_with_assignments_is_the_value():
     assert body[0][3][0][4][-1] == (Atom("match"), 3, (Atom("var"), 3, Atom("V")), (Atom("integer"), 3, 1))
 
 
+@needs_erl
 def test_tail_case_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -701,6 +741,7 @@ def test_tail_case_semantics_in_erl():
     assert out.stdout.strip() == "<<\"yes\">> <<\"no\">> 10"
 
 
+@needs_erl
 def test_float_mod_and_floordiv():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -732,6 +773,7 @@ def test_params_must_be_lowercase():
         compile_source("def f(N, n):\n    (N, n)\n", "src/m.eel", "m")
 
 
+@needs_erl
 def test_decorators_in_module():
     from eel.term import term_to_erlang
     src = ("def twice(fn):\n    lambda x: fn(fn(x))\n\n"
@@ -755,6 +797,7 @@ def test_decorators_in_module():
     assert out.stdout.strip() == "7"
 
 
+@needs_erl
 def test_decorator_chain_and_recursion_in_module():
     tmp = pathlib.Path(tempfile.mkdtemp())
     (tmp / "src").mkdir()
@@ -782,6 +825,7 @@ def test_decorator_errors():
             compile_source(src, "src/m.eel", "m")
 
 
+@needs_erl
 def test_decorator_from_another_module():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -796,6 +840,7 @@ def test_decorator_from_another_module():
     assert out.stdout.strip() == "3"
 
 
+@needs_erl
 def test_remote_decorator_without_import():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -821,6 +866,7 @@ def test_decorator_must_be_arity_one():
             compile_source(src, "src/m.eel", "m")
 
 
+@needs_erl
 def test_in_is_strict():
     """`in` compares strictly (=:= / maps:is_key) — a deliberate deviation from Python
     (specs/goal-and-requirements.md, deviation 11)."""

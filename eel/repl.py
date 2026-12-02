@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from .errors import EelError
 from .term import Atom, term_to_erlang
 from .toolchain import erlang_bin, find_escript  # noqa: F401 — the one place that looks for Erlang
 
@@ -19,6 +20,9 @@ RUNTIME = pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl"
 
 class ErlangRepl:
     def __init__(self):
+        escript = find_escript()
+        if escript is None:
+            raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
         # the runtime is compiled by the escript itself (one source, module and REPL alike)
         runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
         runtime_src = runtime_dir / RUNTIME.name
@@ -27,7 +31,7 @@ class ErlangRepl:
         shutil.copyfile(RUNTIME, runtime_src)
         self._runtime_dir = runtime_dir
         self.proc = subprocess.Popen(
-            [find_escript(), str(ESCRIPT), str(runtime_src)],
+            [escript, str(ESCRIPT), str(runtime_src)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

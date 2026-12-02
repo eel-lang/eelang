@@ -7,9 +7,12 @@ import shutil
 import subprocess
 import tempfile
 
-from platform_support import cli_build
+from platform_support import cli_build, needs_erl
 
 ERL = shutil.which("erl")
+
+
+pytestmark = needs_erl
 
 
 def test_build_and_run():

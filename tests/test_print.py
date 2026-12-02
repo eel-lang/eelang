@@ -13,7 +13,7 @@ from eel.compiler import compile_source
 from eel.errors import EelError
 from eel.term import Atom
 
-from platform_support import cli_build
+from platform_support import cli_build, needs_erl
 
 ERL = shutil.which("erl")
 
@@ -52,6 +52,7 @@ def test_print_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_print_representation_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -92,6 +93,7 @@ def test_print_representation_in_erl():
     )
 
 
+@needs_erl
 def test_print_can_be_shadowed():
     src = "def print(x):\n    x * 2\n\ndef m(v):\n    print(v)\n"
     names = _function_names(src)
@@ -109,6 +111,7 @@ def test_print_can_be_shadowed():
     assert out.stdout.strip() == "42"
 
 
+@needs_erl
 def test_print_in_notebook():
     from eel.kernel import Runner
 
@@ -122,6 +125,7 @@ def test_print_in_notebook():
         runner.close()
 
 
+@needs_erl
 def test_print_order_in_repl(capsys):
     from eel.session import Session, compile_cell
     from eel.repl import ErlangRepl

@@ -1,206 +1,206 @@
-# HANDOFF — новая версия eelang: точка продолжения
+# HANDOFF — eelang: точка продолжения
 
-Заметка для себя (модели), чтобы продолжить работу после перерыва. Написана 01.12.2026,
-когда заканчивался лимит сессии. Всё ниже — состояние на этот момент, **непроверенное
-прогоном набора**: последний запуск `pytest` был прерван, так что набор тестов против нового
-компилятора ещё ни разу не запускался.
+Заметка для себя (модели), чтобы продолжить после перерыва. Переписана 02.12.2026 (среда
+теперь Linux, а не Windows). Всё по-прежнему **незакоммичено** на `master`.
 
 ## 0. С чего продолжить (по порядку)
 
-1. Прогнать старый набор нативно (Windows, Erlang в PATH; системный Python 3.15 с pytest 9.2,
-   в `.venv` pytest нет):
+1. **Прогнать полный набор** — последняя пачка правок (маркеры `needs_erl` в старых тестах,
+   `find_escript()` → `None`, рантайм через демона, удаление `gen.py`, версия 0.4.0) сделана
+   **после** последнего полного прогона и с Erlang не проверена:
    ```
-   cd "/c/Users/abetkin/Saved Games/eelang — копия"
-   export PATH="/c/Program Files/Erlang OTP/bin:$PATH"
-   python -m pytest -q --no-header -p no:cacheprovider -rfEs
+   cd /home/pwtail/ro/eelang
+   .venv/bin/python -m pytest -q --no-header -p no:cacheprovider -rfEs
    ```
-   Ожидание: прежние 5 Windows-инфраструктурных падений (`eel shell` + SIGINT — вне рамок)
-   и ~4 скипа (`test_daemon.py`, unix-сокеты); всё остальное должно быть зелёным. Чинить по
-   одному, своряясь с §7 (что сознательно изменено) и §8 (что я уже знаю о расхождениях).
-2. Перепрогнать батарею ячеек через `Runner` (см. §6) — последние две правки
-   (`_check_pattern_names` для `MapField`; параметры/выходы ячейки = читаемые/присваиваемые
-   имена) сделаны **после** последнего прогона и не проверены.
-3. Linux-прогон, когда поднимется Docker-демон (Kiri в конце сессии был недоступен):
-   ```
-   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm -v "$(pwd -W):/work" -w /work eelang-review:linux sh -c 'python -m pytest -q'
-   ```
-   Образ `eelang-review:linux`: OTP 29, Python 3.15, pytest. particularly важно для
-   `test_daemon.py` (на Windows скипается) — путь демона после переделки не проверялся вовсе.
-4. Новые тесты (§9), затем спецификации/README/версия (§10).
-5. **Не коммитить**, пока автор не попросит. Всё лежит некоммитченным в рабочем дереве на
-   `master`; предложить ветку (`rewrite` или `v0.4`).
+   Последний полный прогон с Erlang (до этой пачки): **512 passed, 0 failed, 0 skipped**
+   (3:49). Ожидание — то же самое: маркеры при живом Erlang не скипают ничего.
+2. `REVIEW-MASTER.md`: отметить, что закрыто новой версией (таблица — в §5 ниже, готовый
+   текст не перенесён).
+3. Решения автора (§6): устаревшие документы и ноутбук; описание/keywords в `pyproject.toml`;
+   удаление `eel/gen.py`.
+4. **Не коммитить**, пока автор не попросит; предложить ветку (`rewrite` или `v0.4`).
+5. Гигиена: тесты не чистят за собой `/tmp` (`eel-run-*`, `eel-snap-*`, `eel-fuzz-*`, а старые
+   тесты — `tempfile.mkdtemp()` без префикса). Не сделано.
 
-## 1. Решения автора (зафиксированы в DECISIONS.md)
+## 1. Что проверено, а что нет
 
-- **Атомы**: правило «строчная → заглавная», подчёркивания сохраняются (`MY_CONST` →
-  `my_const`, `HTTPServer` → `http_server`, `IOError` → `io_error`). Согласовано.
-- **Guard-ы**: настоящие Erlang-guard-ы, **без** inline-проверок типов (в guard-е действует
-  порядок термов Erlang: `5 < 'zzz'` истинно), но булевость — питоновская, для всего guard-а
-  (`case x if v and 1:` при `v = 1` истинно; пустой список — ложь). Вызовы — ошибка компиляции.
-- **Сборка**: вариант А — только escript-демон; Python build server удалён. Демон
-  перезапускается сам при смене отпечатка escript.
-- Windows как платформа не интересует (только WSL). В WSL автора (Ubuntu 26.04) Python 3.14 и
-  нет Erlang — маршрут не развёрнут; Linux-тулчейн работает только через образ Docker.
+Проверено запуском:
+- Фуззер против CPython: 450 программ (сид по умолчанию) + 2400 на четырёх других сидах —
+  **ни одного расхождения, ни одной ошибки компилятора** (после двух фиксов из §2).
+- Без Erlang вовсе (честная симуляция — см. §7): **305 passed, 207 skipped, 0 failed**.
+- Каждый новый тест демона — мутацией: возврат старого поведения по одному ломает свой тест.
+- ETF-кодировщик побайтно равен старому рекурсивному на глубинах 0…1500, включая границу
+  переключения (99/100/101); быстрый путь не замедлился (0.99 с на блобе 770 КБ).
 
-## 2. Состояние файлов
+Не проверено: полный набор с Erlang после последней пачки правок (п. 0.1). Импорты и
+маркеры в порядке — без-Erlang-прогон всё импортировал, — но с Erlang набор не гонялся.
 
-| Файл | Статус |
-|---|---|
-| `eel/ir.py` | новый. IR: `Node` → `Expr`/`Stmt`/`Pattern`; поля-узлы объявлены с ролями (`EXPR`, `BLOCK`, `PATTERN`, `PARAMS`, `QUAL`). Классы: Int, Float, String, AtomLit, Bool, Nil, Var, Tuple, List, DictPair, Dict, UnaryOp, BinOp, Compare, Merge, BoolOp, Call, FunRef, RemoteFunRef, RemoteCall, Method, Subscript, IfExp, Lambda, Receive, Gen, MapGen, Filter, ListComp, DictComp, Wildcard, PName, PStar, PTuple, PList, MapField, PMap, TypePattern, OrPattern, Assign, ExprStmt, Return, NestedDef, Branch, If, Case, After, Match, Function, Module. **У `Dict` и `PMap` добавлено `line`** (забыл при первом написании). |
-| `eel/visit.py` | новый. Один обходчик: `fields(node)` → `(name, value, role)`, `children`, `walk`. Поле с узлами без роли → `CompilerBug`. Пустой кортеж — контейнер узлов (нужна роль). |
-| `eel/analysis.py` | новый. `pattern_names`, `pattern_keys` (через `children`), `scope_locals`, `reads` (принимает и блок-кортеж), `assigned`, `definitely`, `live_outs`, `own_statements`, `fun_arities`. Реестры `SCOPE_RULES`, `ASSIGN_RULES`, `DEFINITE_RULES`; неизвестный класс оператора → `CompilerBug`. |
-| `eel/errors.py` | `EelError(message, line=None)` + `CompilerBug(EelError)`. |
-| `eel/frontend.py` | переписан по старому: `snake_case` (новое правило), `_if` разворачивает `elif` (и `else: if`) в плоский список `Branch`, `_timeout_clause` принимает имя/любое выражение, `_name_pattern(name, line)`, `_check_returns`, без `_normalize`. `_check_pattern_names` починен под `MapField`. |
-| `eel/emit.py` | переписан целиком (~1150 строк): `Kont`, `Ctx`, `Names`, `Scope`, `Gen`, потом функции уровня модуля (`module_forms`, `function_form`, `decorator_value`, `builtin_form`, `truthy_chain`, `check_guard`, `calls_of`…). Дымовой тест проходил. |
-| `eel/toolchain.py` | новый: `erlang_bin`, `find_escript`, `find_erl` — единственное место поиска Erlang. |
-| `eel/session.py` | переписан: ячейка = тело функции с `Kont(True, assigned)`. |
-| `eel/checks.py` | `RESERVED_NAMES` теперь из `emit`. |
-| `eel/compiler.py` | пропатчен: `emit` вместо `gen`; `_BUILDER_SOURCES` включает `visit.py`, `analysis.py`, `emit.py`; escript через `toolchain`; демон: `available()`, `fingerprint()`, `ensure()` сверяет `build`, `start()` передаёт отпечаток четвёртым аргументом; `_error()` → `CompilerBug` по маркеру «this is a compiler bug»; `build()` вызывает `DAEMON.compile(..., autostart=True)`. **Docstrings устарели** (упоминают build server). |
-| `eel/repl.py` | берёт `erlang_bin`/`find_escript` из `toolchain` (реэкспорт для `kernel.py`). |
-| `eel/repl.escript` | `eval_cell` понимает `{eel_cell, Value, Pairs}` и складывает пары в bindings. |
-| `eel/eel_compile.escript` | `--daemon SOCK PID BUILD`; `ping` отвечает `build=…`; **любая** ошибка `erl_lint`/`compile` форматируется как «the generated Erlang was rejected — this is a compiler bug». Заголовочный комментарий устарел. |
-| `eel/__main__.py` | без build server: `_build` сразу в `compiler.build`; `_daemon` — только демон (`start|stop|status`, `DAEMON.available()`); `_run` через `find_erl`; `_shell` вызывает `session.failed()` при ошибке. |
-| `eel/kernel.py` | `Runner.run` вызывает `self.session.failed()` при `status == "error"`. |
-| `eel/runtime/eel_rt.erl` | `cmp_` сравнивает списки/кортежи поэлементно (`cmp_seq`); `iter` для бинарной строки — список односимвольных бинарников; `and_`/`or_` удалены. |
-| **Удалены** | `eel/client.py`, `eel/server.py`, `tests/test_build_server.py` (удаления не застейджены). |
-| `tests/conftest.py` | только жизненный цикл демона. |
-| `tests/runtime/eel_rt_tests.erl` | убраны `and_`/`or_`, добавлены `sequence_ordering_test_`, `string_iteration_test`. |
-| `DECISIONS.md`, `REVIEW-MASTER.md` | вторая редакция ревью + ответы. Оригинал ревью: `%TEMP%\eel-probes\REVIEW-MASTER.orig.md`. |
+## 2. Сделано в этой сессии
 
-## 3. Устройство нового генератора (шпаргалка)
+### Найдено фуззером при первом же запуске (два бага компилятора)
 
-- **Анализ отделён**: `analysis.py` — чистые функции по общему обходчику; `emit.py` не ищет
-  имена обходом дерева.
-- **Kont(value, escape)** — что нужно продолжению блока. Тело функции: `Kont(True, ())`.
-  Ветка в середине тела: `Kont(False, join)`. Ячейка: `Kont(True, присвоенные имена)`.
-  Последняя ветка блока получает продолжение самого блока — это и чинит `elif`, вложенные
-  `if`/`match` и ячейки.
-- **`Scope`**: плоские локалы (`locals` = параметры ∪ всё присваиваемое в теле), `vars` —
-  точно присвоенные на данный момент → текущая версия. `fork()` — та же область в ветке.
-  `Names.version()` — версии только растут (`X`, `X@1`, …), отката нет → имя не чеканится
-  дважды. Захваты: `names.captured` с ключом `(id(scope.root), name)`.
-- **Формы**: выражение → ровно одна форма; инструкции могут добавлять связывание.
-  Ветка в середине: `join = live_after ∩ assigned`; одна фамилия → `V@3 = case …`, несколько
-  → `{A, B} = case …`. Значение + выходы → всегда `{Value, {E1, …, Ek}}` (вложенный кортеж
-  даже для одного имени). Последняя форма-`match` (хвостовое присваивание) при экспорте
-  **остаётся** в списке форм, а значением становится её переменная.
-- **and/or** → `case truthy(a) of true -> …; false -> … end`; если левая форма не
-  «чистая» (`is_pure`), она один раз вычисляется через немедленно вызванную анонимную
-  функцию `(fun(B) -> case … end)(A)`. Субъект внутри — `truthy(B)`.
-- **Guard-ы**: `check_guard` (запрет вызовов, `%`, `//`, `**`, `in`, индексов…), затем
-  `guard_form` переводит всё в булево: имя → `truthy_chain`, литерал → `true`/`false`
-  статически, арифметика → `(…) =/= 0`, сравнения — родные операторы Erlang.
-- **or-паттерны**: альтернативы должны связывать одинаковые имена (иначе ошибка «or-pattern
-  alternatives must bind the same names»); каждая альтернатива — свой clause со своими
-  guard-ами от тип-паттернов (тип-паттерны в альтернативах разрешены).
-- **fun_arities**: имя, связываемое только вложенными `def`, — статическая проверка арности
-  вызова.
+1. **`case -1:` → `CompilerBug`** (также `+1`, внутри кортежа, в or-паттерне). CPython даёт
+   литерал со знаком как `UnaryOp`, которого не знали ни анализ, ни генератор. Фикс:
+   `eel/frontend.py::_value_pattern` сворачивает число со знаком в один литерал.
+   Тест: `tests/test_values.py::test_signed_literal_pattern`.
+2. **Тело or-паттерна эмитировалось по разу на каждую альтернативу на одной и той же области**
+   → второе эмитирование читало версии, начеканенные первым → `erl_lint: unbound_var`.
+   Падали 54 из 150 программ фузза. Фикс: `eel/emit.py::emit_match` — тело эмитируется один раз
+   и подставляется во все clause. Тест:
+   `tests/test_or_patterns.py::test_a_body_that_reassigns_a_name_it_read_is_emitted_once`.
+
+Генератор программ самого фуззера тоже был сломан: `f0` мог стать лямбдой, возвращающей
+список, а потом `i0 = f0(3)` (тип нестабилен — падал сам CPython); `[x for x in l if x]` мог дать
+пустой список, который потом индексируется. Поправлено в `tests/test_fuzz.py`.
+
+### Демон после переделки (его путь на Linux до сих пор не гонялся)
+
+Измерено: страница фузза компилируется Erlang'ом 9.75 с — дольше 5-секундного таймаута клиента.
+
+3. **Клиент бросал демона через 5 с** → `build()` молча уходил в in-process escript и компилировал
+   всё второй раз (15.6 с вместо 8.8), а демон продолжал ту же работу в фоне. Фикс:
+   `CompilerDaemon.timeout = 600.0` (атрибут класса; мёртвый демон виден сразу по закрытию
+   сокета, таймаут ограничивает только ожидание занятого или зависшего).
+4. **Часы простоя шли от момента подключения, а не от конца обслуживания** — после любого
+   запроса дольше idle-периода демон выходил сразу. Фикс в `eel_compile.escript::accept/6`.
+5. **Демон при выходе удалял файлы чужого демона** (клитор, бросивший занятого демона, мог
+   запустить второго; первый, уходя по простою, стирал сокет и pid-файл второго). Фикс:
+   `leave/3` удаляет файлы, только если pid-файл всё ещё называет его; `stop()` в Python —
+   только если pid-файл не сменился за время запроса (`_daemon_pid()`).
+6. **Рантайм `eel_rt` компилировался in-process у первой сборки без демона** (1.30 с вместо
+   0.72), демон стартовал лишь потом. Фикс: `DAEMON.runtime(..., autostart=True)` из
+   `_compile_runtime`.
+
+Тесты: `tests/test_daemon.py` — `test_the_idle_clock_starts_when_the_last_client_was_served`,
+`test_a_daemon_leaves_files_that_are_no_longer_its_own`,
+`test_stop_removes_only_the_files_of_the_daemon_it_stopped`, `test_the_client_waits_for_a_reply`,
+расширен `test_a_build_starts_the_daemon_on_demand`; плюс проверка в `tests/test_fuzz.py::_run_eel`
+(`COMPILER.starts` не меняется через `build()` — его страницы как раз «долгие»).
+
+### Глубокая вложенность
+
+7. Цепочка из ~300 `elif` роняла ETF-кодировщик (`RecursionError` — traceback вместо ошибки).
+   `eel/etf.py`: рекурсия до глубины `_DEEP = 100`, дальше явный стек. Остаток (рекурсия самого
+   генератора, ~800–1000 уровней) → `EelError` с местом: `eel/errors.py::nesting_limit`,
+   применён в `compiler.py` (`parse_source`, `compile_source`, `build`,
+   `_check_cross_module_calls`) и в `session.py`. Тесты:
+   `test_errors_contract.py::test_deep_nesting_is_an_error_with_a_place_not_a_traceback`,
+   `test_cells.py::test_a_cell_nested_too_deeply_is_an_error_and_changes_nothing`.
+
+### Без Erlang вообще
+
+8. Было 79 падений вместо скипов. `toolchain.find_escript()` возвращал голое имя `"escript"`,
+   из-за чего guard `if found is None` в компиляторе был недостижим; теперь возвращает `None`
+   как `find_erl()`. `repl.py` при отсутствии escript кидает `EelError`. В
+   `tests/platform_support.py`: `ERL`, `needs_erl`, `needs_escript`; `needs_unix_sockets`
+   требует и escript. Маркеры расставлены по 15 файлам (список взят из честного прогона).
+
+### Прочее
+
+- **Удалён `eel/gen.py`** — старый генератор (1538 строк), никем не импортировался, в
+  `_BUILDER_SOURCES` не входил, но уехал бы в wheel. Файл отслеживался и не менялся с HEAD:
+  `git restore eel/gen.py` возвращает его.
+- Версии: `pyproject.toml` — `0.4.0`, описание «A language with Python syntax and Erlang
+  semantics for the BEAM», из keywords убрано `gleam`; `eel/__init__.py::__version__ = "0.4.0"`,
+  ядро берёт версию оттуда.
+- Документация переписана: `specs/goal-and-requirements.md` (атомы, guard-ы, or-паттерны,
+  `Timeout`, функция как значение, сравнение, отклонения 4/8 переписаны, добавлены 13–14,
+  нумерация починена), `specs/patterns.md`, `specs/architecture.md` (Generator, Diagnostics,
+  Compiler daemon вместо Build server, REPL, Verification), `specs/SPEC.md` (стадии под
+  текущие модули), `README.md`.
+
+## 3. Шпаргалка по компилятору (из прежнего HANDOFF, всё ещё верно)
+
+- **Анализ отделён**: `analysis.py` — чистые функции по обходчику `visit.py` (роли полей
+  `EXPR`/`BLOCK`/`PATTERN`/`PARAMS`/`QUAL`); `emit.py` не ищет имена обходом дерева.
+- **`Kont(value, escape)`** — что нужно продолжению блока. Тело функции: `Kont(True, ())`.
+  Ветка в середине тела: `Kont(False, join)`, `join = read_after ∩ assigned`. Ячейка:
+  `Kont(True, присвоенные имена)`. **Ветка, последняя в блоке, продолжается продолжением
+  самого блока** — это чинит `elif`, вложенные `if`/`match` и ячейки.
+- **`Scope`**: плоские локалы, `vars` → текущая версия, `fork()` на ветку. Версии только
+  растут (`X`, `X@1`, …), имени не чеканится дважды. Захваты: `names.captured`.
+- **Формы**: выражение → одна форма. Ветка в середине: `V@3 = case …` или `{A, B} = case …`.
+  Значение + выходы: `{Value, {E1..Ek}}`. Or-паттерн: clause на альтернативу, **тело одно**.
+- **and/or** → `case truthy(a)`; непure левый операнд — через немедленно вызванную анонимную
+  функцию. **Guard-ы**: настоящий Erlang-guard, порядок термов Erlang внутри, питоновская
+  булевость всего выражения, вызовы — ошибка.
+- **Ошибка `erl_lint`** → `CompilerBug` («the generated Erlang was rejected — this is a
+  compiler bug»).
 
 ## 4. Протокол ячеек REPL (`session.py` ↔ `repl.escript`)
 
 ```
 fun(СвободныеИмена…) -> Тело, R = <значение>, {eel_cell, R, [{'X@7', T}, …]} end(Значения…)
 ```
-- параметры — только имена, которые ячейка **читает** (`reads(stmts, bound=assigned)`),
-  выходы — только имена, которые она **присваивает**; версии `after` чеканятся после
-  эмиссии; связанные значения выходят через свежие временные имена (после хвостовой ветки
-  у каждого пути своя версия).
-- `start = dict(scope.vars)` берётся **до** эмиссии (соединение в середине ячейки пишет
-  прямо в `scope` сессии), параметры строятся из `start`.
-- `Session.failed()` — откат имён последней ячейки после **runtime**-падения (REPL-то
-  bindings не обновил). Вызывается из `kernel.Runner` и `_shell`; тесты, которые гоняют
-  `Session` + `ErlangRepl` напрямую, его не зовут.
-- Ошибка компиляции откатывает состояние в `compile()`.
+- параметры — только читаемые имена, выходы — только присваиваемые; версии `after` чеканятся
+  после эмиссии. `Session.failed()` — откат имён после runtime-падения (зовут `kernel.Runner`
+  и `_shell`).
 
-## 5. Что проверено пробниками (до двух последних правок)
+## 5. REVIEW-MASTER.md — что закрыть (текст не перенесён)
 
-Через `dump.py` (erl_pp): `elif` с заранее связанным именем + код после → `V@3 = case …`
-(без `unsafe_var`); чтение `x[1]` после ветки → `eel_rt:at(X@2, 1)`; ленивые `or`/`and` с
-вызовом слева; guard-ы; or-паттерн со связыванием; `Timeout(ms)` из параметра.
-Через `Runner`: хвостовая ветка ячейки сохраняет связывание (`x` → 2); `match` в хвосте
-ячейки; `elif` внутри `def` в ячейке → `{1,3}`; захваты лямбдой и вложенным `def`;
-`from lists import reverse` в ячейке; `a, b = (1, 2)`; `range(3) or 1` → `[0,1,2]`;
-`if False: w = 1` в ячейке → ошибка «may be unbound at the end of the block».
-**Не перепроверено после правок**: `{"k": c} = {"k": 7}` в ячейке, каскад после
-runtime-ошибки, `len(range(5))` после упавшей ячейки.
+| Находка | Чем закрыта | Тесты |
+|---|---|---|
+| §1.0 молчаливо неверный код | один обходчик + анализ: чтение через индекс/`in`/условное выражение/вызов входит в join | `test_joins.py`, `test_analysis.py` |
+| §1.1 ветка в хвосте блока; §1.1б сырой `erl_lint` | `Kont`; любая ошибка линтера — `CompilerBug` | `test_joins.py`, `test_cells.py`, `test_errors_contract.py` |
+| §1.2 `and`/`or` | `case truthy`, левый операнд один раз | `test_lazy.py` |
+| §1.3 guard-ы | решение автора: Erlang-guard | `test_guards.py` |
+| §1.4 атомы | правило Ruby-underscore | `test_atoms.py` |
+| §1.5 `Timeout(ms)` | любое выражение | `test_semantics.py` |
+| §2.1–2.2 or-паттерны | одинаковые имена, тип-паттерны в альтернативах | `test_or_patterns.py` |
+| §2.6–2.10 сравнение, строка, функция как значение, dict, `Timeout` | `cmp_seq`, `iter`, `fun f/N`, отклонения 13–14 | `test_semantics.py` |
+| §2.12–2.13 architecture.md | переписана | — |
+| §3 дыры 1–10 | все одиннадцать файлов новых тестов существуют; по пунктам не сверял | — |
+| §4.1 `erlang_bin()` | `toolchain.py` | — |
+| §4.2 скип без `escript` | см. §2.8 | 305/207/0 без Erlang |
+| §9.1–9.3, 9.5–9.6, 9.8–9.9 | сделаны; §9.4 — решение автора (Erlang-guard); §9.7 — вариант А | — |
 
-## 6. Подводные камни, найденные по ходу
+В REVIEW стоит дописать и находки этой сессии (§2, пункты 1–8).
 
-- **erl_eval не выполняет `match` внутри выражения-кортежа** (`{X = 2, X}` падает) — поэтому
-  в `export` значением хвостового присваивания становится переменная, а не форма `match`.
-- **Bindings внутри вызванной анонимной функции не выходят наружу** в erl_eval — поэтому
-  ячейка возвращает `{eel_cell, Value, Pairs}`, а не полагается на bindings.
-- `(fun M:F/A)(Args)` в erl_eval работает; `lists:reverse(fun)` → `function_clause` (мой
-  пробный «декоратор» был некорректен, это не баг компилятора).
-- В erl_eval форма `(fun(X) -> … end)(X)` требует, чтобы аргумент-переменная была в
-  bindings — отсюда careful с версиями между ячейками.
-- Скрипты в `%TEMP%\eel-probes\`: `probe.py` (сборка + вызов в erl), `shellprobe.py`
-  (ячейки через `Runner`, разделитель `---`), `dump.py` (erl_pp форм), `ev.py`/`ev2.py`
-  (erl_eval по формам через `file:consult`), `linux.sh` (пакет для Docker). **Не называть
-  скрипты именами модулей stdlib** (`bisect.py` сломал импорт `random`).
-- Херодоки с `'''` внутри bash-ломаются — патчи писать файлом (`patch1.py` сработал).
+## 6. Решения автора (не сделано, жду)
 
-## 7. Сознательные изменения языка (нужно отразить в спеке и тестах)
+- **Устаревшее**: `OPEN-QUESTIONS.md` и `REDESIGN.md` (кавычки-атомы, Gleam-паритет),
+  `eel.ipynb` (68 ячеек: `'ok'`, `class CustomType(AtomPrefixed)` — прежний язык; из README
+  ссылка убрана), `playground.ipynb`, `Untitled.ipynb`, `specs/{steps.md, idea.txt,
+  decorators.txt, notebook.txt}`. Переписать, перенести в `specs/history/` или удалить.
+- `pyproject.toml`: описание и keywords — согласиться или вернуть `gleam`.
+- Удаление `eel/gen.py` — подтвердить.
+- Отклонение 14 («имя после ветки — ошибка компиляции») и нумерация 10–12 в
+  `goal-and-requirements.md` — моя редактура, глянуть.
+- `architecture.md`: «Deferred: гонка старта демона» (два клиента одновременно → два демона)
+  осталась, записана честно.
 
-1. Атомы: `snake_case` по новому правилу.
-2. `elif` (и `else: if`) — плоский список веток; семантика та же.
-3. Guard-ы: Erlang-guard + питоновская булевость всего выражения; порядок термов в guard-е
-   (документируемое отклонение). Вызовы — ошибка.
-4. `and`/`or` ленивые, возвращают операнд (в т.ч. в фильтрах comprehension).
-5. Or-паттерны связывают имена, если все альтернативы связывают одинаковые; тип-паттерны
-   в альтернативах разрешены.
-6. `Timeout(ms)` — любое выражение, включая имя.
-7. Функция модуля — значение, если у имени одна арность (`fun f/N`); несколько арностей →
-   ошибка; импорт и builtin не значения (с подсказкой).
-8. Сравнение списков/кортежей лексикографическое (разные типы — падение); итерация строки по
-   символам.
-9. Сообщения об ошибках: локальное имя до присваивания → «name 'x' is used before it is
-   assigned»; имя после ветки, не присвоенное нигде → «name 'x' is not defined» (раньше было
-   «is read after this branch but never assigned»); ячейка → «may be unbound at the end of
-   the block»; ошибка `erl_lint` → «the generated Erlang was rejected — this is a compiler
-   bug» (`CompilerBug`).
-10. Вызов произвольного выражения (`(lambda: 1)()`) по-прежнему не поддерживается.
+## 7. Окружение
 
-## 8. Ожидаемые расхождения со старыми тестами (ещё не виденные)
+- Репозиторий `/home/pwtail/ro/eelang`, ветка `master`, HEAD `8934831` («GLM-5.4» — сам rewrite
+  уже закоммичен). Поверх него всё незакоммичено, включая удаление `eel/gen.py`.
+- Erlang: OTP 29, `erl`/`erlc`/`escript` в `/usr/sbin`. Системный Python 3.14.10 **без pytest**;
+  `.venv` — Python 3.15 с pytest (ipykernel тоже). Запуск — только через `.venv/bin/python`.
+- Полный набор ~4 минуты; фузз ~22 с на страницу. Другой сид:
+  `EEL_FUZZ_SEED=7 EEL_FUZZ_PROGRAMS=200 .venv/bin/python -m pytest -q tests/test_fuzz.py`.
+- «Без Erlang» честно (пространства имён работают):
+  ```
+  unshare -Urm sh -c 'mount -t tmpfs none /usr/lib/erlang && export PATH=/usr/bin:/bin XDG_CACHE_HOME=/tmp/eel-nocache && cd /home/pwtail/ro/eelang && .venv/bin/python -m pytest -q -p no:cacheprovider -rfEs'
+  ```
+  (`XDG_CACHE_HOME` — чтобы не достучаться до живого демона.)
+- Пробники: `/tmp/eel-probes/` (`probe_unbound.py` — какие программы фузза не компилируются;
+  `probe_timing*.py`; `probe_daemon_race*.py`; `probe_profile.py`; `no_erlang.py` —
+  нечестная симуляция, лучше `unshare`).
+- Может остаться сирота-демон от мутационного прогона (pid 53832) — уйдёт сам по простою.
+- `erl_crash.dump` в корне репозитория — git-ignored, создают упавшие `erl`; я удалял.
 
-- Тексты сообщений (§7.9): `test_values.py` ожидает «never assigned» (строка ~216),
-  «or-pattern cannot bind variables»; `test_control.py`/`test_values.py` — формы
-  (`_body`, `test_if_form`, `test_match_no_fallthrough`, `test_or_pattern_expands`,
-  `test_no_temp_variables` и др.).
-- `tests/test_daemon.py`: путь демона после переделки (отпечаток, autostart) — проверить на
-  Linux; `test_daemon.py:99` ждёт «function nope/0 is not defined» — текст сохранён.
-- Правило атомов: тесты со `snake_case`/`CustomType` и т.п. — сверить.
-- `test_kernel.py` (Runner): после runtime-ошибки состояние сессии теперь откатывается.
-- Тесты с `Session`+`ErlangRepl` напрямую: `test_zip_enumerate.py`, `test_range.py`,
-  `test_print.py`, `test_nested_defs.py`.
-- 5 Windows-падений и скипы unix-сокетов — вне рамок.
+## 8. Подводные камни этой сессии
 
-## 9. Что ещё сделать (не начато)
-
-- **Новые тесты**: полнота обходчика (`tests/test_ir.py`: каждый класс IR посещает всех
-  детей; каждый `Stmt` есть в `ASSIGN_RULES`/`DEFINITE_RULES`); ветки/соединения (§1.0–1.1
-  ревью: `elif`, вложенный `if`/`match`, чтение через индекс/`in`/условное выражение после
-  ветки, dict-паттерн после ветки, захват через индекс); атомы-таблица; ленивость
-  (`1 or boom()`, побочные эффекты, фильтр comprehension); guard-ы (порядок термов —
-  документировано; булевость `v and 1`, `not 0`, пустой список); `Timeout(ms)`; or-паттерны
-  со связыванием; отклонения семантики (списки, строка, функция как значение); ячейки через
-  `Runner`; инлайн-снимки сгенерированного Erlang; маленький грамматический фуззер против
-  оракула CPython (`tests/oracle.py` уже есть).
-- **Спецификации и README**: `goal-and-requirements.md`, `architecture.md`, `patterns.md`,
-  `SPEC.md` под §7; README (раздел Language, установка, `eel daemon`); `pyproject.toml`
-  (описание «Gleam-like», keyword `gleam`, версия 0.3.0 → 0.4.0); устаревшие docstrings в
-  `compiler.py`, `eel_compile.escript`, `repl.escript`; убрать упоминания build server.
-- **REVIEW-MASTER.md**: отметить, что §1.0–1.1, 1.2, 1.4, 1.5, §2.6–2.10 закрыты новой
-  версией (после того как тесты это подтвердят).
-- `DECISIONS.md` — там уже записаны оба ответа.
-
-## 10. Окружение
-
-- Репозиторий: `C:\Users\abetkin\Saved Games\eelang — копия`, ветка `master`, HEAD `5b0fe77`.
-  Все изменения не закоммичены. Удаления `eel/client.py`, `eel/server.py`,
-  `tests/test_build_server.py` не застейджены.
-- Erlang: `C:\Program Files\Erlang OTP\bin` (OTP 29.1.3) — в PATH нет; Python 3.15.2
-  (системный, с pytest 9.2.0); `.venv` — для ноутбука (ipykernel), без pytest.
-- Docker: контекст `kiri` (WSL2-демон Kiri), образ `eelang-review:linux`. В конце сессии
-  демон был недоступен (`npipe:////./pipe/kiri` не отвечал) — проверить `docker info`.
-- Пробники: `C:\Users\abetkin\AppData\Local\Temp\eel-probes\`.
+- **Guard в Erlang не вызывает функций**: `{ok, Pid} when Pid =:= list_to_binary(os:getpid())`
+  не компилируется. Править escript — проверять `escript -c eel/eel_compile.escript`.
+  Сломанный escript = каждый тест демона ждёт 10 с и сдаётся.
+- `pgrep -f "pytest -q"` и `pkill -f <подстрока>` ловят командную строку **собственной**
+  оболочки zsh (в ней есть текст heredoc). Я так убил собственный пробник.
+- В `eval_module`/`run_module` аргументы вызова — Erlang-термы: строка это `<<"a">>`, а `"a"`
+  (charlist) падает с `{bad_argument,add,["a",<<"!">>]}`.
+- `elif`-цепочка берёт первую истинную ветку: `c > 0: v + 0` даёт 0 — мои «ожидания» в
+  пробнике были неверны, не код.
+- Heredoc с экранированными кавычками внутри Python-строки ломается — править через Edit.
+- Проверка «Deep nesting» в ячейке: сначала срабатывают другие проверки (имя присвоено не во
+  всех ветках; имя читается до присваивания) — цепочке нужны `v = 0` до и `else:` после.
+- Написание checks для «первой страницы фузза»: `COMPILER.starts` считал и компиляцию
+  рантайма — теперь рантайм идёт через демона (п. 2.6).

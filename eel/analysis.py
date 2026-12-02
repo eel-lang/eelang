@@ -149,6 +149,22 @@ def _read_comprehension(node, bound, out):
     _read(node.element if isinstance(node, ir.ListComp) else node.value, bound, out)
 
 
+def _read_call(node, bound, out):
+    """A call reads its callee like a name: a local closure, a module function, an import.
+    The callee is a plain name field, not a child node — without this rule a call after a
+    branch would not keep the branch's new version of the closure alive (the join)."""
+    if node.name not in bound:
+        out.add(node.name)
+    for arg in node.args:
+        _read(arg, bound, out)
+
+
+def _read_name(node, bound, out):
+    """A bare name in a decorator position (``@d``) is a read of that name."""
+    if node.name not in bound:
+        out.add(node.name)
+
+
 SCOPE_RULES = {
     ir.Lambda: _read_lambda,
     ir.NestedDef: _read_nested_def,
@@ -156,6 +172,8 @@ SCOPE_RULES = {
     ir.Case: _read_case,
     ir.ListComp: _read_comprehension,
     ir.DictComp: _read_comprehension,
+    ir.Call: _read_call,
+    ir.FunRef: _read_name,
 }
 
 

@@ -10,7 +10,7 @@ import tempfile
 
 import pytest
 
-from platform_support import BUILD_FLAGS, ROOT
+from platform_support import BUILD_FLAGS, ROOT, needs_erl
 
 ERL = shutil.which("erl")
 
@@ -51,12 +51,14 @@ def test_run_builds_first_and_reports_errors():
     assert "Traceback" not in out.stderr
 
 
+@needs_erl
 def test_shell_evaluates_cells():
     out = _cli("shell", stdin="1 + 2\nquit\n")
     # the prompt and the value share a line: `eel> 3`
     assert any(line.endswith("eel> 3") for line in out.stdout.splitlines()), out.stdout
 
 
+@needs_erl
 def test_shell_keeps_state_and_reports_errors():
     out = _cli("shell", stdin="x = 5\nx * 2\n1 / 0\nquit\n")
     lines = out.stdout.splitlines()
@@ -64,6 +66,7 @@ def test_shell_keeps_state_and_reports_errors():
     assert "eel: " in out.stderr
 
 
+@needs_erl
 def test_shell_prints_nothing_for_definitions():
     out = _cli("shell", stdin="def f(x):\n    x + 1\nquit\n")
     assert "#Fun" not in out.stdout

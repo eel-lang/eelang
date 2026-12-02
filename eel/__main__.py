@@ -1,4 +1,4 @@
-"""The eel CLI (in the spirit of gleam): build, run, shell, install-kernel, daemon."""
+"""The eel CLI (in the spirit of gleam): build, run, shell, install-kernel, daemon.
 
 The only background process is the compiler daemon (an Erlang VM on a unix socket); the
 Python side runs fresh on every command, so a changed compiler is never served stale.
@@ -203,7 +203,7 @@ def _build(args) -> int:
 
 def _daemon(action: str) -> int:
     """`eel daemon start|stop|status` — the compiler daemon (an escript on a unix socket)."""
-    from .compiler import DAEMON, daemon_log, daemon_pid_file
+    from .compiler import DAEMON, DaemonUnavailable, daemon_log, daemon_pid_file
     from .errors import EelError
 
     if not DAEMON.available():
@@ -218,7 +218,7 @@ def _daemon(action: str) -> int:
         if action == "stop":
             print("compiler daemon: stopped" if DAEMON.stop() else "compiler daemon: not running")
             return 0
-    except EelError as exc:
+    except (EelError, DaemonUnavailable) as exc:
         print(f"eel: {exc}", file=sys.stderr)
         return 1
     info = DAEMON.ping()

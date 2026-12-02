@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 
 from . import analysis, emit, frontend, ir
-from .errors import EelError
+from .errors import EelError, nesting_limit
 from .forms import atom, call_, clause, fun_, list_, match_, tuple_, var
 
 
@@ -45,7 +45,8 @@ class Session:
         }
         saved = (dict(self.scope.vars), self.scope.locals, dict(self.scope.fun_arities))
         try:
-            return self._compile(tree, toks)
+            with nesting_limit(f"{tree.body[0].lineno if tree.body else 1}"):
+                return self._compile(tree, toks)
         except Exception:
             self.scope.vars, self.scope.locals, self.scope.fun_arities = saved
             raise

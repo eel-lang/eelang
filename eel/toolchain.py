@@ -47,8 +47,8 @@ def erlang_bin() -> pathlib.Path | None:
     return None
 
 
-def find_escript() -> str:
-    """The escript executable, or "escript" (PATH is then the only hope)."""
+def find_escript() -> str | None:
+    """The escript executable, or None when there is no Erlang to compile with."""
     return _find("escript")
 
 

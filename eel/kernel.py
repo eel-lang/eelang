@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import io
 
+from . import __version__
 from .errors import EelError
 
 
@@ -74,7 +75,7 @@ def _kernel_class():
 
     class EelKernel(Kernel):
         implementation = "eel"
-        implementation_version = "0.1.0"
+        implementation_version = __version__
         # The front-end chooses highlighting, completion and the LSP by this name.
         language_info = {
             "name": "python",

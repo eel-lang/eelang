@@ -182,7 +182,10 @@ class Gen:
                     self.names.captured.add((id(s.root), name))
                 return s.vars[name]
             if name in s.locals:
-                raise EelError(f"{line}: name {name!r} is used before it is assigned")
+                hint = ""
+                if self.ctx.shell and any(n == name for n, _ in self.ctx.later_defs):
+                    hint = " (defined below in this cell — move it up)"
+                raise EelError(f"{line}: name {name!r} is used before it is assigned{hint}")
             crossed = crossed or s.is_function
             s = s.parent
         return None
@@ -201,13 +204,14 @@ class Gen:
     # --- blocks ---
 
     def emit_body(self, scope: Scope, stmts, kont: Kont, line: int) -> list:
-        """A clause body is never empty."""
-        return self.emit_block(scope, stmts, kont, line) or [nil(line)]
+        """A clause body is never empty: a body with nothing to say (`pass`) is `None`."""
+        return self.emit_block(scope, stmts, kont, line) or [atom(line, "nil")]
 
     def emit_block(self, scope: Scope, stmts, kont: Kont, line: int = 0) -> list:
-        """The forms of a statement block, ending with what its continuation needs."""
+        """The forms of a statement block, ending with what its continuation needs. The
+        value of an empty block is `None` — the atom `nil`, which is not the empty list."""
         if not stmts:
-            return self.export(scope, [nil(line)] if kont.value else [], kont, line)
+            return self.export(scope, [atom(line, "nil")] if kont.value else [], kont, line)
         lives = analysis.live_outs(stmts, set(kont.escape))
         out = []
         for i, s in enumerate(stmts):
@@ -297,18 +301,31 @@ class Gen:
         the scopes of its leaves). The form's value is exactly the continuation's
         outputs: a mid-body branch hands its join to the continuation the same way a
         trailing one hands the block's value on."""
+        self.check_join(scope, s, kont)
         leaves = []
         if isinstance(s, ir.If):
             pre, form = self.emit_if(scope, s, 0, kont, leaves)
         else:
             pre, form = self.emit_match(scope, s, kont, leaves)
+        return pre, form, leaves
+
+    def check_join(self, scope: Scope, s, kont: Kont) -> None:
+        """Every name the continuation needs must come out of every path: it was bound
+        before the branch, or each branch assigns it on every path of its own."""
+        if isinstance(s, ir.If):
+            paths = [analysis.definitely_block(b.body) for b in s.branches]
+            paths.append(analysis.definitely_block(s.orelse))
+        else:
+            paths = [set(analysis.pattern_names(c.pattern)) | analysis.definitely_block(c.body)
+                     for c in s.cases]
+            if s.after is not None:
+                paths.append(analysis.definitely_block(s.after.body))
         for name in kont.escape:
-            if name not in scope.vars and any(name not in leaf.vars for leaf in leaves):
+            if name not in scope.vars and any(name not in path for path in paths):
                 raise EelError(
                     f"{s.line}: {name!r} is assigned only in some branches "
                     "and may be unbound after"
                 )
-        return pre, form, leaves
 
     def emit_if(self, scope: Scope, s: ir.If, index: int, kont: Kont, leaves: list):
         """The branch chain ``case truthy(c) of true -> …; false -> <next branch> end``.
@@ -338,10 +355,13 @@ class Gen:
         clauses = []
         for c in s.cases:
             alt = scope.fork()
-            for pattern, type_guards in self.case_patterns(c.pattern, alt):
-                clauses.append(clause(
-                    c.line, [pattern], self.guard_sequence(c, alt, type_guards),
-                    self.emit_body(alt, c.body, kont, c.line)))
+            alternatives = self.case_patterns(c.pattern, alt)
+            # the body is emitted once: every alternative binds the same names to the same
+            # versions, so one body serves all of them (emitting it again on the same scope
+            # would read the versions the first emission minted — unbound in that clause)
+            body = self.emit_body(alt, c.body, kont, c.line)
+            for pattern, type_guards in alternatives:
+                clauses.append(clause(c.line, [pattern], self.guard_sequence(c, alt, type_guards), body))
             leaves.append(alt)
         if s.after is not None:
             # the timeout is evaluated before the wait, in the scope before the branch

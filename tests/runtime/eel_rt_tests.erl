@@ -67,14 +67,19 @@ sequence_ordering_test_() ->
         ?_assertEqual(true, eel_rt:lt([1], [1, 2])),
         ?_assertEqual(false, eel_rt:lt([1, 2], [1])),
         ?_assertEqual(true, eel_rt:le({1, "a"}, {1, "b"})),
-        ?_assertEqual(true, eel_rt:gt((2,), (1, 9))),
-        ?_assertEqual(false, eel_rt:ge([], [])),
-        ?_assertError({bad_compare, [1], [<<"a">>]}, eel_rt:lt([1], [<<"a">>])),
+        ?_assertEqual(true, eel_rt:gt({2}, {1, 9})),
+        ?_assertEqual(true, eel_rt:ge([], [])),
+        %% the reason names the incomparable elements, as Python's TypeError names their types
+        ?_assertError({bad_compare, 1, <<"a">>}, eel_rt:lt([1], [<<"a">>])),
         ?_assertError({bad_compare, [1], {1}}, eel_rt:lt([1], {1}))
     ].
 
-string_iteration_test() ->
-    ?_assertEqual([<<"a">>, <<"b">>], eel_rt:iter(<<"ab">>)).
+string_iteration_test_() ->
+    [
+        ?_assertEqual([<<"a">>, <<"b">>], eel_rt:iter(<<"ab">>)),
+        ?_assertEqual([], eel_rt:iter(<<>>)),
+        ?_assertEqual([<<"я"/utf8>>], eel_rt:iter(<<"я"/utf8>>))
+    ].
 
 containers_test_() ->
     [

@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eelang"
-version = "0.3.0"
-description = "Gleam-like language for the BEAM with Python syntax"
+version = "0.4.0"
+description = "A language with Python syntax and Erlang semantics for the BEAM"
 readme = "README.md"
 requires-python = ">=3.15"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "pwtail", email = "abvit89s@gmail.com" }]
-keywords = ["beam", "erlang", "gleam", "compiler", "language"]
+keywords = ["beam", "erlang", "compiler", "language", "python-syntax"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

@@ -561,9 +561,22 @@ def _timeout_clause(pattern: ast.AST, toks: dict):
     raise EelError(f"{pattern.lineno}: Timeout expects a value in milliseconds")
 
 
+def _value_pattern(node: ast.AST, toks: dict):
+    """`case <value>:` — a constant. A signed number is one literal: CPython's AST gives
+    `-1` as a negation of `1`, but a pattern holds literals only — there is nothing to
+    compute in it."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = node.operand
+        if isinstance(inner, ast.Constant) and type(inner.value) in (int, float):
+            value = -inner.value if isinstance(node.op, ast.USub) else inner.value
+            literal = ir.Int if isinstance(value, int) else ir.Float
+            return literal(value=value, line=node.lineno)
+    return _expr(node, toks)
+
+
 def _match_pattern(node: ast.AST, toks: dict) -> object:
     if isinstance(node, ast.MatchValue):
-        return _expr(node.value, toks)
+        return _value_pattern(node.value, toks)
     if isinstance(node, ast.MatchSingleton):
         if node.value is None:
             return ir.Nil(line=node.lineno)

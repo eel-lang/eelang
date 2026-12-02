@@ -6,9 +6,16 @@
 %%   escript eel_compile.escript
 %%       stdin loop: a request per line, a reply per line (an escript inside a Python process)
 %%   escript eel_compile.escript --daemon <SocketPath> <PidFile> <Build>
-%%       daemon: listens on a unix socket and runs until {stop} arrives; <Build> is the
-%%       fingerprint of the compiler the daemon was started for — `ping` reports it back,
-%%       so a client of another build restarts the daemon instead of reusing stale code
+%%       daemon: listens on a unix socket until {stop} arrives — or until no client has been
+%%       served for the idle period (30 minutes; EEL_DAEMON_IDLE_MS overrides it), when
+%%       it removes its socket and pid file — only while they are still its own — and
+%%       exits. <Build> is the fingerprint of the compiler the daemon was started for —
+%%       `ping` reports it back, so a client of another build restarts the daemon instead
+%%       of reusing stale code.
+%%
+%% The daemon is detached from the command that started it: every `eel` command is a fresh
+%% Python process, and they all reuse this one Erlang VM. Nothing watches a parent — the
+%% idle exit is what keeps a forgotten daemon from staying forever.
 %%
 %% Requests (Erlang terms, one per line):
 %%   {compile, EtfPath, ErlFlag}.  → OK | ERR <base64 of the text>
@@ -18,6 +25,8 @@
 %% The forms are an ETF blob `[{Base, Forms, SourcePath}, …]` (see eel/etf.py).
 
 -define(PROTOCOL, "2").
+
+-define(IDLE_MS, 30 * 60 * 1000).
 
 main([]) ->
     loop(0);
@@ -50,6 +59,16 @@ loop_step(Compiled, Next) ->
 
 %% --- daemon mode ---
 
+%% No client for this long: the daemon removes its files and exits.
+%% (no `catch ...`: OTP 29 warns about it, and a warning on stdout is a broken protocol)
+idle_ms() ->
+    try list_to_integer(os:getenv("EEL_DAEMON_IDLE_MS", "")) of
+        Ms when Ms >= 0 -> Ms;
+        _ -> ?IDLE_MS
+    catch
+        _:_ -> ?IDLE_MS
+    end.
+
 daemon(SocketPath, PidFile, Build) ->
     Options = [
         {ifaddr, {local, SocketPath}},
@@ -63,37 +82,51 @@ daemon(SocketPath, PidFile, Build) ->
         {ok, Listen} ->
             filelib:ensure_dir(PidFile),
             ok = file:write_file(PidFile, os:getpid()),
-            %% the parent (the build server) holds our stdin as a pipe: closed means it died
-            _Watchdog = spawn(fun watch_parent/0),
-            accept(Listen, SocketPath, PidFile, Build, 0);
+            accept(Listen, SocketPath, PidFile, Build, 0, now_ms());
         {error, Reason} ->
             io:format(standard_error, "cannot listen on ~ts: ~p~n", [SocketPath, Reason]),
             file:delete(PidFile),
             halt(2)
     end.
 
-%% the daemon lives only with its parent: EOF on stdin means the parent is gone
-watch_parent() ->
-    case io:get_line("") of
-        eof -> halt(0);
-        _ -> watch_parent()
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+%% The idle clock starts when the last client was *served*: a request may take long (a big
+%% build), and that time is work, not idleness.
+accept(Listen, SocketPath, PidFile, Build, Compiled, Served) ->
+    Limit = idle_ms(),
+    Idle = now_ms() - Served,
+    if Idle >= Limit ->
+            io:format(standard_error, "idle for ~p ms, exiting~n", [Idle]),
+            leave(Listen, SocketPath, PidFile);
+       true ->
+            case gen_tcp:accept(Listen, Limit - Idle) of
+                {ok, Socket} ->
+                    case serve(Socket, Build, Compiled) of
+                        {stop, _} ->
+                            leave(Listen, SocketPath, PidFile);
+                        Next ->
+                            accept(Listen, SocketPath, PidFile, Build, Next, now_ms())
+                    end;
+                {error, _} ->
+                    accept(Listen, SocketPath, PidFile, Build, Compiled, Served)
+            end
     end.
 
-accept(Listen, SocketPath, PidFile, Build, Compiled) ->
-    case gen_tcp:accept(Listen) of
-        {ok, Socket} ->
-            case serve(Socket, Build, Compiled) of
-                {stop, _} ->
-                    gen_tcp:close(Listen),
-                    file:delete(SocketPath),
-                    file:delete(PidFile),
-                    halt(0);
-                Next ->
-                    accept(Listen, SocketPath, PidFile, Build, Next)
-            end;
-        {error, _} ->
-            accept(Listen, SocketPath, PidFile, Build, Compiled)
-    end.
+%% The socket and the pid file go only when they are still ours: a daemon that was busy
+%% while a client gave up on it may find another one in its place.
+leave(Listen, SocketPath, PidFile) ->
+    gen_tcp:close(Listen),
+    Me = list_to_binary(os:getpid()),
+    case file:read_file(PidFile) of
+        {ok, Me} ->
+            file:delete(SocketPath),
+            file:delete(PidFile);
+        _ ->
+            ok
+    end,
+    halt(0).
 
 serve(Socket, Build, Compiled) ->
     case gen_tcp:recv(Socket, 0, 60000) of
