@@ -1,8 +1,0 @@
-I want to set up Jupyter notebooks for eel.
-
-But I do not want to make a kernel for the eel language — something else instead. The point is that
-I want to reuse static analysis, autocomplete and the rest of Python's tooling. Do you see a way to
-do that?
-
-If not, we should use the Python kernel but ignore the execution result, and instead use some
-post-cell hook to compile the cell and evaluate it in an Erlang console.

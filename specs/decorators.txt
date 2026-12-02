@@ -1,7 +1,0 @@
-Add support for decorators; functions can be decorated.
-
-The decorator syntax is Python's. The richest form is shown below:
-
-@mod.funtion(x, y, z)
-def f():
-  pass
