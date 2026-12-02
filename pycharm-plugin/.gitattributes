@@ -1,0 +1,4 @@
+# gradlew must stay LF whatever core.autocrlf says, or Git Bash cannot run it
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

@@ -1,0 +1,33 @@
+<idea-plugin>
+    <!-- The plugin id doubles as the Gradle group; keep both in sync with gradle.properties -->
+    <id>eel.ide</id>
+    <name>Eel</name>
+    <vendor url="https://github.com/eel-lang/eelang">Eel</vendor>
+
+    <description><![CDATA[
+        <p>Language support for <a href="https://github.com/eel-lang/eelang">eel</a>, a Gleam-like
+        language for the BEAM with Python syntax.</p>
+        <p>Eel is Python syntax, so the plugin keeps everything the Python plugin provides &mdash;
+        the parser, highlighting, completion, navigation &mdash; and adjusts it to eel's rules:
+        capitalized names are atoms, a dictionary pattern is an assignment, the last expression
+        of a body is its value. It works on <code>.eel</code> files and in Jupyter notebooks
+        run by the eel kernel.</p>
+    ]]></description>
+
+    <!-- the Community Python plugin is the base of the Professional one, so this works in both -->
+    <depends>com.intellij.modules.platform</depends>
+    <depends>PythonCore</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- eel is a dialect of Python: the file type, the language and the parser definition
+             give .eel files their own identity, everything else comes from the Python plugin -->
+        <fileType name="Eel" language="Eel" extensions="eel" implementationClass="eel.ide.EelFileType" fieldName="INSTANCE"/>
+        <lang.parserDefinition language="Eel" implementationClass="eel.ide.EelParserDefinition"/>
+
+        <!-- the rest is registered for Python, so it reaches .eel files and notebook cells alike;
+             each extension asks isEel() before it does anything -->
+        <annotator language="Python" implementationClass="eel.ide.EelAnnotator"/>
+        <python.inspectionExtension implementationClass="eel.ide.EelInspectionExtension"/>
+        <python.visitorFilter language="Eel" implementationClass="eel.ide.EelVisitorFilter"/>
+    </extensions>
+</idea-plugin>

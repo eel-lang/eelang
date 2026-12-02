@@ -1,0 +1,405 @@
+package eel.ide
+
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.jetbrains.python.PythonFileType
+import com.jetbrains.python.inspections.PyStatementEffectInspection
+import com.jetbrains.python.inspections.unresolvedReference.PyUnresolvedReferencesInspection
+import com.jetbrains.python.inspections.unusedLocal.PyUnusedLocalVariableInspection
+
+/**
+ * Highlighting-level checks of an eel file: the Python inspections that would complain about valid
+ * eel stay quiet, and what eel itself forbids is an error.
+ */
+class EelHighlightingTest : BasePlatformTestCase() {
+    override fun setUp() {
+        super.setUp()
+        myFixture.enableInspections(
+            PyUnresolvedReferencesInspection::class.java,
+            PyStatementEffectInspection::class.java,
+            PyUnusedLocalVariableInspection::class.java,
+        )
+    }
+
+    private fun checkEel(code: String) {
+        myFixture.configureByText(EelFileType, code.trimIndent())
+        myFixture.checkHighlighting()
+    }
+
+    // ---- valid eel that Python would complain about ---------------------------------------------
+
+    fun test_atoms_patterns_and_receive_raise_no_python_complaints() = checkEel(
+        """
+        def classify(code, payload):
+            match code, payload:
+                case 1, list():
+                    Ok
+                case 1, n if n > 100:
+                    Error
+                case 1, n:
+                    n
+                case _, _:
+                    None
+
+        def unpack(d):
+            {"key": [x, y], Ok: tag} = d
+            (x, y, tag)
+
+        def listen():
+            match receive():
+                case {'type': Ok, 'value': v}:
+                    v
+                case Timeout(100):
+                    None
+
+        def ping(pid):
+            send(pid, Ok)
+            spawn(lambda: ping(self()))
+            None
+
+        def rebinding(n):
+            x = 1
+            x = x + n
+            x
+        """,
+    )
+
+    fun test_the_last_expression_of_a_body_is_its_value() = checkEel(
+        """
+        def sign(n):
+            if n < 0:
+                -1
+            elif n == 0:
+                y = 0
+                y
+            else:
+                1
+
+        def doubled(n):
+            x = n * 2
+        """,
+    )
+
+    fun test_or_assign_merges_maps() = checkEel(
+        """
+        def merge(a, b):
+            a |= b
+            a
+        """,
+    )
+
+    fun test_module_level_defs_and_imports() = checkEel(
+        """
+        from lists import reverse
+        import a.b.c as u
+        from a.b import f as g
+
+        def hello(x):
+            u.f(g(x), reverse([1, 2]))
+        """,
+    )
+
+    // ---- what eel forbids -----------------------------------------------------------------------
+
+    fun test_loops_are_forbidden() = checkEel(
+        """
+        def f(xs):
+            <error descr="loop for is forbidden — eel has no mutation">for</error> x in xs:
+                x
+            <error descr="loop while is forbidden — eel has no mutation">while</error> xs:
+                xs
+        """,
+    )
+
+    fun test_classes_are_not_supported() = checkEel(
+        """
+        <error descr="classes are not supported — eel has no types">class</error> T:
+            pass
+        """,
+    )
+
+    fun test_del_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="del is forbidden">del</error> x
+        """,
+    )
+
+    fun test_mutating_assignment_is_not_supported() = checkEel(
+        """
+        def f(x):
+            x <error descr="mutating assignment += is not supported">+=</error> 1
+            x
+        """,
+    )
+
+    fun test_or_assign_needs_a_name() = checkEel(
+        """
+        def merge(a, b):
+            <error descr="|= is only allowed on a name">a['k']</error> |= b
+            a
+        """,
+    )
+
+    fun test_is_is_not_supported() = checkEel(
+        """
+        def same(a, b):
+            a <error descr="the is operator is not supported in eel">is</error> b
+        """,
+    )
+
+    fun test_comparison_chains_are_not_supported_yet() = checkEel(
+        """
+        def between(a, b, c):
+            <error>a < b < c</error>
+        """,
+    )
+
+    fun test_bitwise_operators_are_not_supported() = checkEel(
+        """
+        def both(a, b):
+            a <error>&</error> b
+        """,
+    )
+
+    fun test_invert_is_not_supported() = checkEel(
+        """
+        def inv(a):
+            <error descr="operator ~ is not supported in eel">~</error>a
+        """,
+    )
+
+    fun test_fstrings_and_bytes_are_not_supported() = checkEel(
+        """
+        def f():
+            x = <error descr="f-strings are not supported in eel">f"n"</error>
+            y = <error descr="bytes literals are not supported in eel">b"x"</error>
+            1
+        """,
+    )
+
+    fun test_sets_are_not_supported() = checkEel(
+        """
+        def f(xs):
+            a = <error descr="eel has no sets — a set literal is not supported">{1, 2}</error>
+            b = <error descr="eel has no sets — set comprehension is not supported">{x for x in xs}</error>
+            c = <error descr="generator expressions are not supported yet">(x for x in xs)</error>
+            1
+        """,
+    )
+
+    fun test_slices_are_not_supported_yet() = checkEel(
+        """
+        def f(xs):
+            xs[<error descr="slices are not supported yet">1:2</error>]
+        """,
+    )
+
+    fun test_named_and_star_arguments_are_not_supported() = checkEel(
+        """
+        def g(a):
+            a
+
+        def h(xs):
+            g(<error descr="named arguments are not supported">x=1</error>)
+            g(<error descr="star arguments are not supported in eel">*xs</error>)
+            g(<error>**xs</error>)
+            "a".split(<error descr="named method arguments are not supported">sep=" "</error>)
+        """,
+    )
+
+    fun test_atoms_take_no_arguments() = checkEel(
+        """
+        def f():
+            <error descr="capitalized names are atoms — they take no arguments">Ok(1)</error>
+        """,
+    )
+
+    fun test_receive_takes_no_arguments() = checkEel(
+        """
+        def f():
+            <error descr="receive takes no arguments (use `case Timeout(ms):` for a timeout)">receive(100)</error>
+        """,
+    )
+
+    fun test_assignment_targets() = checkEel(
+        """
+        def f(xs, obj, d):
+            {"k": v} = d
+            [h, *t] = xs
+            <error descr="unsupported assignment target (index/attribute)">xs[0]</error> = 1
+            <error descr="unsupported assignment target (index/attribute)">obj.attr</error> = 1
+            <error descr="chained assignment a = b = … is not supported">a = b = 1</error>
+            (v, h, t)
+        """,
+    )
+
+    fun test_star_in_a_pattern() = checkEel(
+        """
+        def f(xs):
+            [<error descr="only one star, and at the end of the pattern">*a</error>, b] = xs
+            (a, b)
+        """,
+    )
+
+    fun test_return_only_in_tail_position() = checkEel(
+        """
+        def f(x):
+            <error descr="return is allowed only in tail position">return</error> x
+            1
+
+        def g(x):
+            if x:
+                <error descr="return is allowed only in tail position">return</error> 1
+            2
+
+        def h(x):
+            if x:
+                return 1
+            else:
+                return 2
+        """,
+    )
+
+    fun test_functions_are_lowercase() = checkEel(
+        """
+        def <error descr="capitalized names are atoms — a function name is lowercase">Ok</error>():
+            1
+
+        def <error descr="'receive' is reserved by the compiler">receive</error>():
+            None
+
+        def g(<error descr="capitalized names are atoms — a parameter name is lowercase">X</error>):
+            X
+
+        def h(<error descr="parameters with defaults/vararg are not supported yet">a=1</error>):
+            a
+
+        def i(<error descr="parameters with defaults/vararg are not supported yet">*args</error>):
+            args
+        """,
+    )
+
+    fun test_import_forms() = checkEel(
+        """
+        <error descr="import * is not supported">from lists import *</error>
+        <error descr="relative imports are not supported">from . import x</error>
+        """,
+    )
+
+    fun test_attribute_access_is_not_supported() = checkEel(
+        """
+        def f(p):
+            <error descr="attribute access is not supported in eel — call a method instead">p.x</error>
+            "a".upper()
+        """,
+    )
+
+    fun test_match_needs_two_branches() = checkEel(
+        """
+        def f(x):
+            <error descr="match needs two or more branches — for a single pattern use `Pattern = expr`">match</error> x:
+                case 1:
+                    2
+        """,
+    )
+
+    fun test_timeout_belongs_to_receive() = checkEel(
+        """
+        def f(x):
+            match x:
+                case 1:
+                    2
+                case <error descr="Timeout is only allowed inside `match receive():`">Timeout</error>(100):
+                    3
+                case _:
+                    4
+
+        def g(x):
+            match receive():
+                case Ok:
+                    1
+                case <error descr="the Timeout clause must be the last one">Timeout</error>(100):
+                    2
+                case Error:
+                    3
+
+        def h(x):
+            match receive():
+                case Ok:
+                    1
+                case Timeout(100) <error descr="the Timeout clause takes no guard">if x</error>:
+                    2
+
+        def i():
+            match receive():
+                case Ok:
+                    1
+                case <error descr="Timeout takes exactly one positional argument (milliseconds)">Timeout</error>():
+                    2
+
+        def j():
+            match receive():
+                case Ok:
+                    1
+                case <error descr="Timeout takes exactly one positional argument (milliseconds)">Timeout</error>(100, 200):
+                    2
+        """,
+    )
+
+    fun test_patterns() = checkEel(
+        """
+        def f(x, y):
+            match x:
+                case <error descr="capitalized pattern takes no arguments — eel has no types in this release">Ok(1)</error>:
+                    1
+                case <error descr="int() takes no arguments">int(1)</error>:
+                    2
+                case <error descr="unknown pattern foo(…) — type patterns are int, float, bool, str, list, tuple, dict">foo(1)</error>:
+                    3
+                case <error descr="as-pattern is not supported">[1] as y</error>:
+                    y
+                case {<error descr="**rest in a pattern is not supported">**rest</error>}:
+                    4
+                case [*a, b] | [1, 2]:
+                    (a, b)
+                case _:
+                    0
+        """,
+    )
+
+    fun test_star_comes_last_in_a_pattern() = checkEel(
+        """
+        def f(x):
+            match x:
+                case [<error descr="only one star, and at the end of the pattern">*a, b</error>]:
+                    a
+                case _:
+                    0
+        """,
+    )
+
+    fun test_module_level_holds_defs_and_imports_only() = checkEel(
+        """
+        <error descr="only def/from…import/import are allowed at the top level">x</error> = 1
+        <error descr="only def/from…import/import are allowed at the top level">'doc'</error>
+        from lists import reverse
+        def f():
+            1
+        """,
+    )
+
+    // ---- plain Python is left alone -------------------------------------------------------------
+
+    fun test_python_file_keeps_python_rules() {
+        myFixture.configureByText(
+            PythonFileType.INSTANCE,
+            """
+            <error>{'k': v}</error> = d
+            x = <error>Ok</error>
+            def f():
+                <warning>x + 1</warning>
+            """.trimIndent(),
+        )
+        myFixture.checkHighlighting()
+    }
+}
