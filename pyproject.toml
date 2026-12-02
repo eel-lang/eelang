@@ -18,6 +18,9 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Compilers",
 ]
+dependencies = [
+    "jupyter>=1.1.1",
+]
 
 [project.urls]
 Repository = "https://github.com/eel-lang/eelang"
