@@ -1,4 +1,4 @@
-"""Atoms are bare capitalized names, spelled by one rule (REVIEW-MASTER §1.4).
+"""Atoms are bare capitalized names, spelled by one rule.
 
 A word boundary is a lowercase letter or a digit followed by an uppercase one, or the last
 capital of a run followed by a lowercase one; underscores are kept as written. The rule

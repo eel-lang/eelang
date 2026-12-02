@@ -35,7 +35,7 @@ class Runner:
 
     def run(self, code: str) -> tuple[str, str, str]:
         if not code.strip():
-            # an empty cell is not a repeat of the previous one (REVIEW §6)
+            # an empty cell is not a repeat of the previous one
             return "ok", "", ""
         try:
             forms, only_definitions = self.session.compile(code)

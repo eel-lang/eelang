@@ -1,4 +1,4 @@
-"""Notebook cells through the real `Runner` (REVIEW-MASTER §1.1в, §3.2; HANDOFF §4).
+"""Notebook cells through the real `Runner`.
 
 A cell is the body of a function that the next cells continue: the names it reads come in
 as parameters, the names it assigns go out as `{Name, Value}` pairs, and a branch that is
@@ -36,7 +36,7 @@ def _cells(runner, *cells: str) -> list[tuple[str, str, str]]:
     return results
 
 
-# --- REVIEW §1.1в: a binding made in the last branch of a cell survives it ---
+# --- a binding made in the last branch of a cell survives it ---
 
 
 def test_a_trailing_branch_keeps_its_binding(runner):
@@ -81,7 +81,7 @@ def test_the_value_of_a_trailing_branch_is_the_branchs_value(runner):
         "ok", "", '<<"other">>')
 
 
-# --- REVIEW §1.0 in a cell: reading after a branch ---
+# --- reading after a branch in a cell ---
 
 
 def test_a_name_read_through_an_index_after_a_branch(runner):

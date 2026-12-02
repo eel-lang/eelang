@@ -1,5 +1,5 @@
 """Where eel departs from Python, and what it borrows from it (goal-and-requirements.md,
-"Deviations from Python"; REVIEW-MASTER §2.5–2.11, §9.8).
+"Deviations from Python").
 
 Each test is one documented decision: sequences compare lexicographically as in Python, a
 string iterates by characters, a module function is a value, the timeout of a receive
@@ -19,7 +19,7 @@ from platform_support import eval_module, run_module
 
 needs_erl = pytest.mark.skipif(not __import__("shutil").which("erl"), reason="erl is not in PATH")
 
-# --- sequences compare as in Python (REVIEW §2.6) ---
+# --- sequences compare as in Python ---
 
 SEQUENCES = '''
 def lists():
@@ -55,7 +55,7 @@ def test_values_of_different_types_inside_a_sequence_crash():
         assert code != 0 and "bad_compare" in err, call
 
 
-# --- a string iterates by characters (REVIEW §2.7) ---
+# --- a string iterates by characters ---
 
 STRINGS = '''
 def chars(s):
@@ -86,7 +86,7 @@ def test_a_non_iterable_crashes_with_a_named_reason():
     assert code != 0 and "bad_generator" in err
 
 
-# --- a module function is a value (REVIEW §2.8) ---
+# --- a module function is a value ---
 
 FUNCTIONS = '''
 def single():
@@ -152,7 +152,7 @@ def test_calling_an_arbitrary_expression_is_not_supported():
         compile_source("def f():\n    (lambda: 1)()\n", "src/m.eel", "m")
 
 
-# --- the timeout of a receive takes a name (REVIEW §1.5) ---
+# --- the timeout of a receive takes a name ---
 
 TIMEOUTS = '''
 def wait(ms):
@@ -213,7 +213,7 @@ def test_what_the_timeout_clause_accepts():
         compile_source("def f(v):\n    match v:\n        case Timeout(5):\n            0\n", "src/m.eel", "m")
 
 
-# --- the order of a dict is the order of its terms (REVIEW §2.9) ---
+# --- the order of a dict is the order of its terms ---
 
 DICTS = '''
 def items():

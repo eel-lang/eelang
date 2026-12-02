@@ -1,4 +1,4 @@
-"""Inline snapshots of the generated Erlang (REVIEW-MASTER §3.10, §9.9).
+"""Inline snapshots of the generated Erlang.
 
 The text is what `eel build --erl` writes: the forms pretty-printed by `erl_pp`, read and
 reviewed as code. This is the level where a missing join and a name minted twice are

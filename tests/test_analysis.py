@@ -1,4 +1,4 @@
-"""The name analysis, as pure functions over the IR (REVIEW-MASTER §9.2).
+"""The name analysis, as pure functions over the IR.
 
 What a construct reads and assigns decides the join after a branch. These tests check it
 on sets, without Erlang: the semantics are in `test_joins.py`, the walker itself in
@@ -170,7 +170,7 @@ def test_the_join_sees_every_way_of_reading():
 
 
 def test_the_join_sees_a_call_of_the_name():
-    """REVIEW §1.0's family: a closure reassigned in a branch and called after it."""
+    """A closure reassigned in a branch and called after it."""
     assert _join("def f(c):\n    g = lambda: 1\n    if c:\n        g = lambda: 2\n    g()\n", 1) == {"g"}
 
 

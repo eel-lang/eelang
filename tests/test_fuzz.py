@@ -1,9 +1,9 @@
-"""A small grammatical fuzzer against the CPython oracle (REVIEW-MASTER §9.9).
+"""A small grammatical fuzzer against the CPython oracle.
 
 Random programs of assignments, `if/elif/else` and `match` with guards, closed by reads of
 every kind — a name, an index, `in`, a conditional expression, a call — run under CPython
 and under eel; the printed lines must be the same. This is the net that catches a silently
-wrong join: every program of REVIEW §1.0–1.1 has this shape.
+wrong join: every program has this shape.
 
 The programs stay in the intersection of the two worlds: integers, lists of integers,
 strings, booleans and lambdas; every variable is bound before the first branch that

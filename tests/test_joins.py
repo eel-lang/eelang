@@ -1,4 +1,4 @@
-"""Branches and the join of their names (REVIEW-MASTER §1.0–1.1, §3.1–3.3).
+"""Branches and the join of their names.
 
 A branch in the middle of a body hands on the names read after it — however they are read;
 a branch that is the last statement of a block continues that block: its value and its
@@ -26,7 +26,7 @@ def _body(source: str, name: str = "f") -> list:
     return fn[4][0][4]
 
 
-# --- REVIEW §1.1: a trailing branch keeps its bindings ---
+# --- a trailing branch keeps its bindings ---
 
 
 @needs_erl
@@ -132,7 +132,7 @@ def test_a_trailing_branch_is_the_value_and_the_names_of_a_case_body():
         '<<"a">>', '<<"b">>', '<<"c">>']
 
 
-# --- REVIEW §1.0: every way of reading a name after a branch sees the new version ---
+# --- every way of reading a name after a branch sees the new version ---
 
 
 @needs_erl

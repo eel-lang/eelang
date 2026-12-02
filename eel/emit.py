@@ -1,6 +1,6 @@
 """The generator: IR → the Erlang Abstract Format.
 
-Three things are kept apart on purpose (REVIEW-MASTER §9):
+Three things are kept apart on purpose:
 
 - *what a construct reads and assigns* is decided by :mod:`eel.analysis` — pure functions
   over the one IR walker; nothing here walks the tree to find a name;

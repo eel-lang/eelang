@@ -1,4 +1,4 @@
-"""Or-patterns `p1 | p2`: one clause per alternative, sharing the body (REVIEW-MASTER §2.1–2.2).
+"""Or-patterns `p1 | p2`: one clause per alternative, sharing the body.
 
 The alternatives must bind the same names — then each clause binds them under the same
 Erlang names, and the case body and its guard are written once per clause. Type patterns

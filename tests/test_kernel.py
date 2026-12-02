@@ -40,7 +40,7 @@ def test_state_flows_between_cells(runner):
 @needs_erl
 def test_an_empty_cell_does_nothing(runner):
     assert runner.run("x = 1")[2] == "1"
-    # an empty cell must not repeat the previous one (REVIEW §6)
+    # an empty cell must not repeat the previous one
     assert runner.run("") == ("ok", "", "")
     assert runner.run("   \n\n") == ("ok", "", "")
 
@@ -139,7 +139,7 @@ def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch)
         assert ("result", "42") in run("x = 21\nx * 2")
         assert ("stream", "stdout", "hi\n") in run('print("hi")\n(Ok, x)')
         assert any(m[0] == "stream" and m[1] == "stderr" for m in run("for i in [1]:\n    i"))
-        assert run("") == []                       # an empty cell does nothing (REVIEW §6)
+        assert run("") == []                       # an empty cell does nothing
         assert ("result", "2") in run("1 + 1")     # the session survived the error
     finally:
         kc.stop_channels()

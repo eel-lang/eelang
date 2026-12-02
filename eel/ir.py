@@ -1,6 +1,6 @@
 """Eel's intermediate representation: a syntax tree with eel's semantics.
 
-Two rules keep every pass complete (REVIEW-MASTER §9.1):
+Two rules keep every pass complete:
 
 - every node is a frozen dataclass, and every field that holds nodes is declared with a
   **role** — what the child is used for: an expression (read), a block of statements, a

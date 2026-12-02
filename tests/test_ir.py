@@ -1,4 +1,4 @@
-"""The one IR walker is complete (REVIEW-MASTER §9.1).
+"""The one IR walker is complete.
 
 Every pass finds names through :mod:`eel.visit`; a node class the walker does not see whole
 would mis-compile a user's program silently. So the completeness is a test, in three layers:

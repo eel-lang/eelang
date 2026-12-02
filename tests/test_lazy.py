@@ -1,4 +1,4 @@
-"""`and`/`or` are lazy and return an operand; `not` is a boolean (REVIEW-MASTER §1.2).
+"""`and`/`or` are lazy and return an operand; `not` is a boolean.
 
 Control flow is a `case` over Python's truthiness of the left operand — never a runtime
 call with both operands evaluated. The same lowering serves the conditions of `if` and the

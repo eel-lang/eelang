@@ -1,4 +1,4 @@
-"""Guards (DECISIONS.md, question 1; REVIEW-MASTER §1.3, §3.5).
+"""Guards.
 
 A guard is an Erlang guard: what Erlang accepts as one, nothing more. Inside it the term
 order is Erlang's — `5 < "zzz"` is true — and an exception is false. What is Python's is
