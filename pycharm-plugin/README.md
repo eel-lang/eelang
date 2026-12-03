@@ -23,10 +23,13 @@ adds is what eel reads differently, and what eel does not have:
   lowercase name;
 - atoms: a capitalized name is an atom literal, so it is highlighted as a predefined constant
   and takes no arguments, and a function, parameter or decorator name is lowercase;
+- completion offers only eel's own names — parameters, locals, module functions, imports, the
+  builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
+  atoms spelled in the file — never Python's builtins and exceptions;
 - the Python inspections are told what eel means: the last value of a body is the body's value,
   and a discarded value, an unused binding or a rebinding is not a warning (the compiler compiles
   with `nowarn_unused_vars`), while `{"key": x} = data` is a pattern rather than an assignment to
-  a dictionary literal.
+  a dictionary literal, and `case {Ok: x}:` is an atom key rather than a Python error.
 
 - the name rules of the compiler: a duplicate `def` of the same name and arity, a reserved name, a
   call of an arity nobody defines, a module function with several arities / an imported function /
@@ -35,7 +38,7 @@ adds is what eel reads differently, and what eel does not have:
 Not implemented yet: a name read after a branch that is not bound on every path (a dataflow join),
 exact diagnostics from the eel compiler itself (`ExternalAnnotator`), resolution of
 `from a.b import f` into `src/a/b.eel` (which would also make the arity checks work across
-modules), completion of `receive`/`send`/`self`/`spawn` and of arity overloads.
+modules), and arity-aware completion of overloaded functions.
 
 `EelCorpusTest` runs the annotator over `tests/differential_programs/*.eel` — programs the eel
 suite compiles and runs — and asserts it says nothing: a rule stricter than the compiler fails

@@ -63,6 +63,26 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_an_atom_key_of_a_case_mapping_is_not_a_python_error() = checkEel(
+        """
+        def kind(d):
+            match d:
+                case {Ok: x}:
+                    x
+                case {MyError: x}:
+                    x
+                case _:
+                    None
+
+        def nested(d):
+            match d:
+                case {Info: {Ok: x}}:
+                    x
+                case _:
+                    None
+        """,
+    )
+
     fun test_the_last_expression_of_a_body_is_its_value() = checkEel(
         """
         def sign(n):

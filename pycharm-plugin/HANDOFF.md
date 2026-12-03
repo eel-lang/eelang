@@ -255,9 +255,10 @@ Still not checked (deliberately, they need dataflow the PSI does not give for fr
    (`127.0.0.1:9119`) is down.
 3. **Stage 2**: an `ExternalAnnotator` that runs the real compiler for the diagnostics the PSI
    cannot reach (needs a `python -m eel check FILE` command in `eel/`), a `PyImportResolver` for
-   `from a.b import f` → `src/a/b.eel`, completion of `receive`/`send`/`self`/`spawn` and of arity
-   overloads. With an arity-aware import resolver the arity and value checks would also work across
-   modules, which is where most real eel code lives.
+   `from a.b import f` → `src/a/b.eel`, and arity-aware completion of overloaded functions. With an
+   arity-aware import resolver the arity and value checks would also work across modules, which is
+   where most real eel code lives. (Basic eel-only completion — names, builtins, `receive`/`Timeout`,
+   atoms — landed in `EelCompletionContributor`; it runs first and `stopHere()`s the Python contributors.)
 4. The template's GitHub workflows only run from a repo root, so they do nothing here.
 
 ## 10. The eel side (changed in this round)
@@ -275,7 +276,17 @@ Still not checked (deliberately, they need dataflow the PSI does not give for fr
   (`os.kill` cannot deliver SIGINT to a console child) and the CLI helper no longer passes
   `--no-daemon` to `eel shell`.
 
-## 11. Open questions for the owner
+## 11. The atom-key rewrite (this round)
+
+`case {Ok: x}:` is a mapping pattern whose key is an atom, but CPython's parser reads a bare
+capitalized key as a capture and rejects it with `invalid syntax`. `rewrite_case_atom_keys`
+(frontend.py) rewrites the key into `__eel_key__.Ok` before `ast.parse`, and `_mapping_key` reads
+it back as the atom `ok`; `__eel_key__` is added to `RESERVED_NAMES`. Literal keys (`'k'`, `1`,
+`True`, `-1`) already parse, so they are untouched. Covered by
+`tests/test_atoms.py::test_an_atom_key_in_a_case_mapping_pattern` and
+`::test_an_atom_key_in_a_case_pattern_matches`.
+
+## 12. Open questions for the owner
 
 - Keep the plugin in this repo, or move `pycharm-plugin/` to its own repository?
 - Is the plugin id `eel.ide` fine? (It is the Gradle `group` as well.)

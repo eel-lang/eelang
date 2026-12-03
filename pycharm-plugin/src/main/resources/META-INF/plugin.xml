@@ -28,6 +28,7 @@
              each extension asks isEel() before it does anything -->
         <annotator language="Python" implementationClass="eel.ide.EelAnnotator"/>
         <daemon.highlightInfoFilter implementation="eel.ide.EelHighlightInfoFilter"/>
+        <completion.contributor language="Python" implementationClass="eel.ide.EelCompletionContributor" order="first"/>
     </extensions>
 
     <!-- the Python extension points live in the Pythonid namespace, not in com.intellij -->

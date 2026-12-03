@@ -19,11 +19,15 @@
   in a guard — it has to stay an Erlang guard
 - or-patterns (`case p1 | p2:`) must bind the same names; a capitalized name is an atom
 - names: a duplicate `def` of the same name and arity, a reserved name (`receive`, `Timeout`,
-  `eel_rt`, `__eel_match__`), a call of a function arity nobody defines, a module function with
+  `eel_rt`, `__eel_match__`, `__eel_key__`), a call of a function arity nobody defines, a module function with
   several arities / an imported function / a builtin used as a value, the fixed arity of a builtin
   (`print`, `zip`, `len`, `send`, `self`, `spawn`, `enumerate`, `range`), and a rebinding of a name a
   closure has already read
+- completion offers only eel's own names — parameters, locals, module functions, imports, the
+  builtins, `receive`/`Timeout`, and the atoms spelled in the file — never Python's builtins
 - a dictionary target (`{"k": v} = d`) binds its values, and a comprehension target is local to the
   comprehension — the name rules see both the way the compiler does
+- an atom key of a case mapping (`case {Ok: x}:`) is an atom, not the Python error
+  "Key pattern can only be a value pattern or a literal pattern"
 - the Python inspections are told what eel means: a body's last value is its value, a discarded
   value / unused binding / rebinding is not a warning, `{"key": x} = data` is a pattern

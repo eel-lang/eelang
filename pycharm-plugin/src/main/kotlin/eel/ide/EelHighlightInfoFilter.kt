@@ -8,9 +8,11 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.jetbrains.python.PyPsiBundle
 import com.jetbrains.python.PyTokenTypes
 import com.jetbrains.python.psi.PyAssignmentStatement
+import com.jetbrains.python.psi.PyCapturePattern
 import com.jetbrains.python.psi.PyCaseClause
 import com.jetbrains.python.psi.PyDictLiteralExpression
 import com.jetbrains.python.psi.PyKeyValueExpression
+import com.jetbrains.python.psi.PyKeyValuePattern
 import com.jetbrains.python.psi.PyListLiteralExpression
 import com.jetbrains.python.psi.PyParenthesizedExpression
 import com.jetbrains.python.psi.PyPattern
@@ -31,6 +33,8 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         val description = info.description ?: return true
         return when {
             description == CANT_ASSIGN_TO_LITERAL -> !info.rangeHoldsDictPattern(file)
+            // `case {Ok: x}:` — a capitalized key is an atom, not a capture Python rejects
+            description == KEY_PATTERN_ONLY_VALUE_OR_LITERAL -> !info.isAtomMappingKey(file)
             // eel checks or-patterns itself: EelAnnotator states the rule the compiler has
             description == UNREACHABLE_ALTERNATIVE || DOES_NOT_BIND.any { description.startsWith(it) } -> false
             // Python reads a capture as irrefutable; in eel a capitalized one is an atom and a
@@ -43,6 +47,13 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
     /** `{"k": x} = d` — the dictionary is a target of `=`, so it is a pattern. */
     private fun HighlightInfo.rangeHoldsDictPattern(file: PsiFile): Boolean =
         dictLiteralAt(file, startOffset)?.isAssignmentPattern() == true
+
+    /** `case {Ok: x}:` — the key is a capture Python rejects, but eel reads it as the atom `ok`. */
+    private fun HighlightInfo.isAtomMappingKey(file: PsiFile): Boolean {
+        val element = file.findElementAt(startOffset) ?: return false
+        val keyValue = PsiTreeUtil.getParentOfType(element, PyKeyValuePattern::class.java) ?: return false
+        return (keyValue.keyPattern as? PyCapturePattern)?.let { EelNames.isAtom(it.getTarget().name) } == true
+    }
 
     /** The dictionary literal a problem's range starts at, if it is one. */
     private fun dictLiteralAt(file: PsiFile, offset: Int): PyDictLiteralExpression? {
@@ -78,6 +89,7 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
 
     private companion object {
         val CANT_ASSIGN_TO_LITERAL = PyPsiBundle.message("ANN.cant.assign.to.literal")
+        val KEY_PATTERN_ONLY_VALUE_OR_LITERAL = PyPsiBundle.message("ANN.patterns.key.pattern.can.only.be.value.or.literal.pattern")
         val UNREACHABLE_CASE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.case.clauses.unreachable")
         val UNREACHABLE_ALTERNATIVE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.alternatives.unreachable")
         // the message is a MessageFormat choice: one name or several
