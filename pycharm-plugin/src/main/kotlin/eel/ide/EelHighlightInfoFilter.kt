@@ -32,9 +32,10 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         val description = info.description ?: return true
         return when {
             description == CANT_ASSIGN_TO_LITERAL -> !info.rangeHoldsDictPattern(file)
-            description == UNREACHABLE_CASE || description == UNREACHABLE_ALTERNATIVE ||
-                description.startsWith(DOES_NOT_BIND) ->
-                patternAt(file, info.startOffset)?.containsAtom() != true
+            // eel checks or-patterns itself: EelAnnotator states the rule the compiler has
+            description == UNREACHABLE_ALTERNATIVE || DOES_NOT_BIND.any { description.startsWith(it) } -> false
+            // and a capitalized capture is an atom, so Python's conclusion is wrong for eel
+            description == UNREACHABLE_CASE -> patternAt(file, info.startOffset)?.containsAtom() != true
             else -> true
         }
     }
@@ -84,6 +85,9 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         val CANT_ASSIGN_TO_LITERAL = PyPsiBundle.message("ANN.cant.assign.to.literal")
         val UNREACHABLE_CASE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.case.clauses.unreachable")
         val UNREACHABLE_ALTERNATIVE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.alternatives.unreachable")
-        val DOES_NOT_BIND = PyPsiBundle.message("ANN.patterns.pattern.does.not.bind.names", 1, "")
+        // the message is a MessageFormat choice: one name or several
+        val DOES_NOT_BIND = listOf(1, 2).map {
+            PyPsiBundle.message("ANN.patterns.pattern.does.not.bind.names", it, "")
+        }
     }
 }

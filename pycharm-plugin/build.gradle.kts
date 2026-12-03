@@ -25,5 +25,17 @@ dependencies {
         // the Python plugin (the Community one; PyCharm Professional's Python plugin builds on it)
         bundledPlugin("PythonCore")
         testFramework(TestFrameworkType.Platform)
+        // the IntelliJ Plugin Verifier CLI, used by `./gradlew verifyPlugin`
+        pluginVerifier()
+    }
+}
+
+intellijPlatform {
+    pluginVerification {
+        ides {
+            // the same PyCharm the plugin is built against: verifying against another build would
+            // download it, and this machine builds offline against what is installed
+            local(pycharmHome)
+        }
     }
 }

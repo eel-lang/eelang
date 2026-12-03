@@ -27,6 +27,7 @@ import com.jetbrains.python.psi.PyCaseClause
 import com.jetbrains.python.psi.PyClass
 import com.jetbrains.python.psi.PyClassPattern
 import com.jetbrains.python.psi.PyComprehensionElement
+import com.jetbrains.python.psi.PyConditionalExpression
 import com.jetbrains.python.psi.PyDecorator
 import com.jetbrains.python.psi.PyDelStatement
 import com.jetbrains.python.psi.PyDictCompExpression
@@ -50,9 +51,11 @@ import com.jetbrains.python.psi.PyListCompExpression
 import com.jetbrains.python.psi.PyListLiteralExpression
 import com.jetbrains.python.psi.PyLiteralPattern
 import com.jetbrains.python.psi.PyMatchStatement
+import com.jetbrains.python.psi.PyNamedParameter
 import com.jetbrains.python.psi.PyNoneLiteralExpression
 import com.jetbrains.python.psi.PyNonlocalStatement
 import com.jetbrains.python.psi.PyNumericLiteralExpression
+import com.jetbrains.python.psi.PyOrPattern
 import com.jetbrains.python.psi.PyParameterList
 import com.jetbrains.python.psi.PyParenthesizedExpression
 import com.jetbrains.python.psi.PyPattern
@@ -144,9 +147,66 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
                     error(node, "Timeout is only allowed inside `match receive():`")
                 }
                 EelNames.MATCH_MARKER -> error(node, "'__eel_match__' is reserved by the compiler")
+                else -> checkNameAsValue(node)
             }
         } else if (!node.isAllowedQualifiedUse()) {
             error(node, "attribute access is not supported in eel — call a method instead")
+        }
+    }
+
+    /**
+     * A bare name as a value has to *be* one: a local, a module function of one arity — an imported
+     * function and a builtin are called, not passed around, and a name with several arities cannot
+     * choose one.
+     */
+    private fun checkNameAsValue(node: PyReferenceExpression) {
+        if (!node.isReadAsValue()) return
+        val name = node.name ?: return
+        val file = node.containingFile as? PyFile ?: return
+        if (node.enclosingScopes().any { name in it.locals }) return
+        val arities = file.moduleFunctions()[name]
+        when {
+            arities != null && arities.size > 1 -> error(
+                node,
+                "$name has several arities (${listing(name, arities)}) — a bare name cannot choose one",
+            )
+            arities == null && name in file.importedNames() ->
+                error(node, "an imported function is not a value — wrap it in a lambda")
+            arities == null && name in EelNames.BUILTIN_FUNCTIONS -> error(node, "builtin '$name' is not a value")
+        }
+    }
+
+    /** The reference is read, not called, bound or otherwise already accounted for. */
+    private fun PyReferenceExpression.isReadAsValue(): Boolean {
+        val parent = parent
+        return !isBoundHere() &&
+            !(parent is PyCallExpression && parent.callee === this) &&
+            // `u.f(x)`: the qualifier of a qualified name is a module, not a value
+            !(parent is PyReferenceExpression && parent.qualifier === this) &&
+            parent !is PyDecorator &&
+            PsiTreeUtil.getParentOfType(this, PyImportStatementBase::class.java) == null &&
+            containingAnnotation() == null
+    }
+
+    /**
+     * A call resolves by name: a closure, a module function, an imported function or a builtin. An
+     * eel function is called by *(name, arity)*, so an arity nobody defines is a compile error.
+     */
+    private fun checkCall(node: PyCallExpression) {
+        val callee = node.callee as? PyReferenceExpression ?: return
+        if (callee.isQualified) return
+        val name = callee.name ?: return
+        val arity = node.arguments.size
+        val scopes = callee.enclosingScopes()
+        val owner = scopes.firstOrNull { name in it.locals }
+        val arities = when {
+            // a closure of a known arity
+            owner != null -> owner.closureArities(name) ?: return
+            // a module function; an import, a builtin or an unknown name is not this check's business
+            else -> (node.containingFile as? PyFile)?.moduleFunctions()?.get(name) ?: return
+        }
+        if (arity !in arities) {
+            error(callee, "function $name/$arity is not defined (have: ${listing(name, arities)})")
         }
     }
 
@@ -206,6 +266,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     override fun visitPyYieldExpression(node: PyYieldExpression) =
         errorAtKeyword(node, PyTokenTypes.YIELD_KEYWORD, "yield is not supported in eel")
 
+
     override fun visitPyReturnStatement(node: PyReturnStatement) {
         // the value of a body is its last expression; `return` only spells that out
         if (!node.isInTailPosition()) {
@@ -237,13 +298,37 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
                 return
             }
         }
-        node.rawTargets.forEach { checkPattern(it, starNeedsLowercase = true) }
+        node.rawTargets.forEach { target ->
+            checkPattern(target, starNeedsLowercase = true)
+            target.boundNames().forEach { (name, element) -> checkCapturedRebinding(node, name, element) }
+        }
+    }
+
+    /**
+     * Capture is by value at the point the closure is written: after `lambda: y` (or a nested `def`
+     * reading `y`) the name `y` belongs to that closure, so rebinding it would change what the
+     * closure saw — the compiler makes that an error.
+     */
+    private fun checkCapturedRebinding(statement: PyStatement, name: String, target: PsiElement) {
+        val owner = PsiTreeUtil.getParentOfType(statement, PyFunction::class.java, true) ?: return
+        val reads = PsiTreeUtil.collectElementsOfType(owner, PyReferenceExpression::class.java)
+        for (read in reads) {
+            if (read.name != name || read.isQualified || read.textOffset >= statement.textOffset) continue
+            val scopes = read.enclosingScopes()
+            val binding = scopes.firstOrNull { name in it.locals } ?: continue
+            if (binding.owner !== owner) continue
+            // a read at the same level does not capture; one inside a closure does
+            if (scopes.takeWhile { it !== binding }.none { it.isClosure }) continue
+            error(target, "name '$name' is captured by a closure and cannot be rebound")
+            return
+        }
     }
 
     override fun visitPyAugAssignmentStatement(node: PyAugAssignmentStatement) {
         val operation = node.operation
         if (operation?.text == "|=") {
             if (!node.target.isPlainName()) error(node.target, "|= is only allowed on a name")
+            node.target.boundNames().forEach { (name, element) -> checkCapturedRebinding(node, name, element) }
         } else {
             error(operation ?: node, "mutating assignment ${operation?.text ?: ""} is not supported")
         }
@@ -305,6 +390,9 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     private val allowedBinaryOperators =
         setOf("+", "-", "*", "/", "//", "%", "**", "and", "or") + comparisons - setOf("is", "is not")
 
+    /** What Erlang has a guard for: arithmetic and comparisons; `and`/`or` are guard expressions too. */
+    private val guardOperators = setOf("+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "and", "or")
+
     override fun visitPyBinaryExpression(node: PyBinaryExpression) {
         val operation = node.psiOperator ?: return
         val text = node.operatorTokensText
@@ -320,6 +408,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     }
 
     override fun visitPyPrefixExpression(node: PyPrefixExpression) {
+        // `await x` is a prefix expression too, and Python's own annotator already rejects it
         val operator = node.psiOperator
         if (operator?.text == "~") error(operator, "operator ~ is not supported in eel")
     }
@@ -333,6 +422,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
         if (EelNames.isAtom(bareName)) {
             error(node, "capitalized names are atoms — they take no arguments")
         }
+        if (bareName != null) checkCall(node)
         for (argument in node.arguments) {
             when {
                 argument is PyKeywordArgument -> error(
@@ -385,14 +475,39 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
 
     override fun visitPyFunction(node: PyFunction) {
         val name = node.name
-        if (name == EelNames.RECEIVE) {
-            error(node.nameIdentifier ?: node, "'receive' is reserved by the compiler")
+        if (name in EelNames.RESERVED) {
+            error(node.nameIdentifier ?: node, "name '$name' is reserved by the compiler")
         } else if (EelNames.isAtom(name)) {
             error(node.nameIdentifier ?: node, "capitalized names are atoms — a function name is lowercase")
+        }
+        val identifier = node.nameIdentifier ?: node
+        if (node.parent is PyFile) {
+            checkDuplicateDefinition(node)
+        } else if (name != null) {
+            // a nested def binds its name in the enclosing function's scope
+            checkCapturedRebinding(node, name, identifier)
         }
         if (node.isAsync) errorAtKeyword(node, PyTokenTypes.ASYNC_KEYWORD, "async functions are not supported in eel")
         checkParameters(node.parameterList)
         node.decoratorList?.decorators?.forEach { checkDecorator(it) }
+    }
+
+    /**
+     * As in Erlang and Gleam, `fib/1` and `fib/3` are different functions, so a module may define
+     * both — but the same name and arity twice is one definition too many.
+     */
+    private fun checkDuplicateDefinition(function: PyFunction) {
+        val file = function.containingFile ?: return
+        val name = function.name ?: return
+        val arity = function.arity()
+        var sibling: PsiElement? = file.firstChild
+        while (sibling != null && sibling.textOffset < function.textOffset) {
+            if (sibling is PyFunction && sibling.name == name && sibling.arity() == arity) {
+                error(function.nameIdentifier ?: function, "duplicate definition of function $name/$arity")
+                return
+            }
+            sibling = sibling.nextSibling
+        }
     }
 
     override fun visitPyLambdaExpression(node: PyLambdaExpression) = checkParameters(node.parameterList)
@@ -445,10 +560,18 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     /**
      * `case Timeout(ms):` — the guard belongs to the clause, not to the pattern, and an
      * annotation's range must lie inside the element being annotated: it is reported here.
+     * Any other guard is checked against what Erlang accepts in a guard.
      */
     override fun visitPyCaseClause(node: PyCaseClause) {
-        if (!node.pattern.isTimeout()) return
         val guard = node.guardCondition ?: return
+        if (node.pattern.isTimeout()) {
+            reportTimeoutGuard(node, guard)
+        } else {
+            checkGuard(guard)
+        }
+    }
+
+    private fun reportTimeoutGuard(node: PyCaseClause, guard: PyExpression) {
         val keyword = node.node.findLeaf(PyTokenTypes.IF_KEYWORD)
         if (keyword == null) {
             error(guard, "the Timeout clause takes no guard")
@@ -457,6 +580,35 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
                 .range(TextRange(keyword.startOffset, guard.textRange.endOffset))
                 .create()
         }
+    }
+
+    /**
+     * A guard is not `if`: it must stay an Erlang guard, so it compares and computes arithmetic
+     * over names and literals, and can do nothing else. Calls, indexing, comprehensions, `a if c
+     * else b`, `in` and the operators Erlang has no guard for are compile errors.
+     */
+    private fun checkGuard(guard: PyExpression) {
+        val offending = PsiTreeUtil.collectElements(guard) { guardMessage(it) != null }
+        for (element in offending) {
+            // the outermost offending element is the one to report: the rest is inside it
+            if (offending.any { it !== element && PsiTreeUtil.isAncestor(it, element, false) }) continue
+            error(element, guardMessage(element)!!)
+        }
+    }
+
+    /** What a guard may not hold — null when [element] is fine there. */
+    private fun guardMessage(element: PsiElement): String? = when (element) {
+        is PyCallExpression, is PySubscriptionExpression, is PyLambdaExpression,
+        is PyListCompExpression, is PyDictCompExpression, is PyConditionalExpression ->
+            GUARD_CANNOT_COMPUTE
+        is PyBinaryExpression -> when (val text = element.operatorTokensText) {
+            "in", "not in" -> GUARD_CANNOT_COMPUTE
+            in guardOperators -> null
+            // `is` is rejected everywhere, by visitPyBinaryExpression
+            "is", "is not" -> null
+            else -> "`$text` is not allowed in a guard — move the computation into the branch body"
+        }
+        else -> null
     }
 
     override fun visitPyClassPattern(node: PyClassPattern) {
@@ -496,6 +648,15 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
 
     override fun visitPyAsPattern(node: PyAsPattern) = error(node, "as-pattern is not supported")
 
+    /**
+     * `case (Ok, r) | (Error, r):` — one clause per alternative, so they must bind the same names.
+     * A capitalized name is an atom: it binds nothing.
+     */
+    override fun visitPyOrPattern(node: PyOrPattern) {
+        val alternatives = node.alternatives.map { it.patternNames() }.toSet()
+        if (alternatives.size > 1) error(node, "or-pattern alternatives must bind the same names")
+    }
+
     override fun visitPyDoubleStarPattern(node: PyDoubleStarPattern) =
         error(node, "**rest in a pattern is not supported")
 
@@ -510,6 +671,8 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
 
 // ---- helpers ------------------------------------------------------------------------------------
 
+private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute — move it into the branch body"
+
 /** The first leaf of [type] in the subtree, in document order: a keyword is a token, not an element. */
 private fun ASTNode.findLeaf(type: IElementType): ASTNode? {
     var child = firstChildNode
@@ -520,6 +683,10 @@ private fun ASTNode.findLeaf(type: IElementType): ASTNode? {
     }
     return null
 }
+
+/** `f/1, f/3` — how eel names a function: by name and arity, sorted as the compiler sorts them. */
+private fun listing(name: String, arities: Set<Int>): String =
+    arities.sorted().joinToString { "$name/$it" }
 
 /** A bare lowercase name: neither an attribute, nor a subscript, nor an atom. */
 private fun PyExpression?.isPlainName(): Boolean =
@@ -538,6 +705,32 @@ private fun PsiElement.containingAnnotation(): PsiElement? =
 
 private fun PyPatternArgumentList.keywordPatterns(): List<PyKeywordPattern> =
     PsiTreeUtil.getChildrenOfTypeAsList(this, PyKeywordPattern::class.java)
+
+/** The names a binding pattern binds, with the element each is written at. */
+private fun PyExpression.boundNames(): List<Pair<String, PsiElement>> {
+    val names = mutableListOf<Pair<String, PsiElement>>()
+    fun walk(element: PsiElement) {
+        when (element) {
+            is PyStarExpression -> element.expression?.let(::walk)
+            is PyTupleExpression -> element.elements.forEach(::walk)
+            is PyListLiteralExpression -> element.elements.forEach(::walk)
+            is PyParenthesizedExpression -> element.containedExpression?.let(::walk)
+            is PyDictLiteralExpression -> element.elements.forEach { it.value?.let(::walk) }
+            is PyTargetExpression -> names += (element.name ?: return) to element
+            is PyReferenceExpression -> if (!element.isQualified) names += (element.name ?: return) to element
+        }
+    }
+    walk(this)
+    // an atom (`Ok = f()`) is a value check, not a binding
+    return names.filterNot { EelNames.isAtom(it.first) }
+}
+
+/** The names a pattern binds: what the alternatives of an or-pattern must agree on. */
+private fun PyPattern.patternNames(): Set<String> =
+    PsiTreeUtil.collectElementsOfType(this, PyCapturePattern::class.java)
+        .mapNotNull { it.getTarget().name }
+        .filterNot { EelNames.isAtom(it) }
+        .toSet()
 
 private fun PyExpression?.isReceive(): Boolean =
     this is PyCallExpression && arguments.isEmpty() &&

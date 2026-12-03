@@ -290,7 +290,13 @@ class EelHighlightingTest : BasePlatformTestCase() {
         def <error descr="capitalized names are atoms — a function name is lowercase">Ok</error>():
             1
 
-        def <error descr="'receive' is reserved by the compiler">receive</error>():
+        def <error descr="name 'receive' is reserved by the compiler">receive</error>():
+            None
+
+        def <error descr="name 'Timeout' is reserved by the compiler">Timeout</error>():
+            None
+
+        def <error descr="name 'eel_rt' is reserved by the compiler">eel_rt</error>():
             None
 
         def g(<error descr="capitalized names are atoms — a parameter name is lowercase">X</error>):
@@ -301,6 +307,153 @@ class EelHighlightingTest : BasePlatformTestCase() {
 
         def i(<error descr="parameters with defaults/vararg are not supported yet">*args</error>):
             args
+        """,
+    )
+
+    fun test_duplicate_definitions_by_arity() = checkEel(
+        """
+        def f(a):
+            a
+
+        def f(a, b):
+            b
+
+        def <error descr="duplicate definition of function f/1">f</error>(x):
+            x
+        """,
+    )
+
+    fun test_a_call_is_by_name_and_arity() = checkEel(
+        """
+        def one(a):
+            a
+
+        def two(a, b):
+            b
+
+        def use(x):
+            one(x)
+            two(x, x)
+            <error descr="function one/2 is not defined (have: one/1)">one</error>(x, x)
+            <error descr="function two/1 is not defined (have: two/2)">two</error>(x)
+
+        def closures(x):
+            def g(a):
+                a
+
+            g(x)
+            <error descr="function g/2 is not defined (have: g/1)">g</error>(x, x)
+        """,
+    )
+
+    fun test_a_name_with_several_arities_is_not_a_value() = checkEel(
+        """
+        def fib(n):
+            n
+
+        def fib(n, acc):
+            acc
+
+        def use(x):
+            <error descr="fib has several arities (fib/1, fib/2) — a bare name cannot choose one">fib</error>
+            g = <error descr="fib has several arities (fib/1, fib/2) — a bare name cannot choose one">fib</error>
+            (g, x)
+        """,
+    )
+
+    fun test_a_captured_name_cannot_be_rebound() = checkEel(
+        """
+        def captured():
+            y = 1
+            def g(x):
+                x + y
+            <error descr="name 'y' is captured by a closure and cannot be rebound">y</error> = 100
+            g(1)
+
+        def with_lambda():
+            y = 1
+            f = lambda: y
+            <error descr="name 'y' is captured by a closure and cannot be rebound">y</error> = 2
+            f()
+
+        def through_two_closures():
+            y = 1
+            def g():
+                def h():
+                    y
+                h()
+            <error descr="name 'y' is captured by a closure and cannot be rebound">y</error> = 2
+            g()
+
+        def calling_a_closure_captures_it():
+            def g():
+                1
+            def h():
+                g()
+            def <error descr="name 'g' is captured by a closure and cannot be rebound">g</error>(a):
+                a
+            h()
+        """,
+    )
+
+    fun test_valid_rebindings_stay_clean() = checkEel(
+        """
+        def rebind_before_the_closure():
+            y = 1
+            y = 2
+            def g(x):
+                x + y
+            g(1)
+
+        def closure_of_its_own_name():
+            y = 1
+            def g(y):
+                y
+            y = 2
+            g(y)
+
+        def a_good_rebinding():
+            y = 1
+            y = 2
+            y
+        """,
+    )
+
+    fun test_an_import_and_a_builtin_are_not_values() = checkEel(
+        """
+        from lists import reverse
+        import a.b as u
+
+        def use(xs):
+            <error descr="an imported function is not a value — wrap it in a lambda">reverse</error>
+            <error descr="an imported function is not a value — wrap it in a lambda">u</error>
+            <error descr="builtin 'print' is not a value">print</error>
+            reverse(xs)
+            u.f(xs)
+            print(xs)
+        """,
+    )
+
+    fun test_a_local_shadows_the_module_and_the_builtins() = checkEel(
+        """
+        def fib(n):
+            n
+
+        def fib(n, acc):
+            acc
+
+        def use(fib, print):
+            fib
+            print
+            g = lambda: fib
+            g()
+
+        def shadowed():
+            def print(x):
+                x
+
+            print(1)
+            print
         """,
     )
 
@@ -371,6 +524,31 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_a_guard_computes_nothing() = checkEel(
+        """
+        def f(x):
+            match x:
+                case 1 if <error descr="a guard cannot compute — move it into the branch body">g(x)</error>:
+                    1
+                case 2 if <error descr="a guard cannot compute — move it into the branch body">x in xs</error>:
+                    2
+                case 3 if <error descr="a guard cannot compute — move it into the branch body">x[0]</error>:
+                    3
+                case 4 if <error descr="a guard cannot compute — move it into the branch body">x if x else 0</error>:
+                    4
+                case 5 if <error descr="`%` is not allowed in a guard — move the computation into the branch body">x % 2</error> == 0:
+                    5
+                case 6 if <error descr="`//` is not allowed in a guard — move the computation into the branch body">x // 2</error> == 0:
+                    6
+                case 7 if <error descr="`**` is not allowed in a guard — move the computation into the branch body">x ** 2</error> > 0:
+                    7
+                case y if x > 0 and -1 < x or y:
+                    y
+                case _:
+                    0
+        """,
+    )
+
     fun test_patterns() = checkEel(
         """
         def f(x, y):
@@ -387,6 +565,21 @@ class EelHighlightingTest : BasePlatformTestCase() {
                     4
                 case (1, *a) | (2, *a):
                     a
+                case _:
+                    0
+        """,
+    )
+
+    fun test_or_pattern_alternatives_bind_the_same_names() = checkEel(
+        """
+        def f(v):
+            match v:
+                case (Ok, r) | (Error, r):
+                    r
+                case (1, *a) | (2, *a):
+                    a
+                case <error descr="or-pattern alternatives must bind the same names">(Ok, v) | Error</error>:
+                    1
                 case _:
                     0
         """,

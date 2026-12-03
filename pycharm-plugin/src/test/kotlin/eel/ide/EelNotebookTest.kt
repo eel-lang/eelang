@@ -1,12 +1,9 @@
 package eel.ide
 
-import com.intellij.codeInsight.daemon.impl.AnnotationHolderImpl
-import com.intellij.codeInsight.daemon.impl.AnnotationSessionImpl
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiManager
-import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.jetbrains.python.psi.PyFile
@@ -31,22 +28,22 @@ class EelNotebookTest : BasePlatformTestCase() {
 
     fun test_eel_rules_reach_a_notebook_cell() {
         val python = pythonViewOf(notebook("eel", "x = 1\\nfor x in xs:\\n    x\\n"))
-        val messages = messagesOf(python)
+        val messages = annotatorMessages(python)
         assertEquals(listOf("loop for is forbidden — eel has no mutation"), messages)
     }
 
     fun test_a_cell_is_a_body_so_return_belongs_in_its_tail() {
         // two cells: `return` is in tail position in each of them
         val python = pythonViewOf(twoCellNotebook("return 1\\n", "x = 2\\nreturn x\\n"))
-        assertEquals(emptyList<String>(), messagesOf(python))
+        assertEquals(emptyList<String>(), annotatorMessages(python))
         // and inside one cell it is not: something follows it
         val sameCell = pythonViewOf(notebook("eel", "return 1\\n2\\n"))
-        assertEquals(listOf("return is allowed only in tail position"), messagesOf(sameCell))
+        assertEquals(listOf("return is allowed only in tail position"), annotatorMessages(sameCell))
     }
 
     fun test_python_rules_reach_a_notebook_of_another_kernel() {
         val python = pythonViewOf(notebook("python3", "x = 1\\nfor x in xs:\\n    x\\n"))
-        assertEquals(emptyList<String>(), messagesOf(python))
+        assertEquals(emptyList<String>(), annotatorMessages(python))
     }
 
     fun test_the_kernel_is_read_again_when_the_notebook_changes() {
@@ -123,15 +120,4 @@ class EelNotebookTest : BasePlatformTestCase() {
         return files.filterIsInstance<PyFile>().single()
     }
 
-    /** What [EelAnnotator] says about the file — the platform runs it once per element. */
-    @Suppress("DEPRECATION")
-    private fun messagesOf(file: PsiFile): List<String> {
-        val annotator = EelAnnotator()
-        return AnnotationSessionImpl.computeWithSession(file, true, annotator) { holder ->
-            val annotations = holder as AnnotationHolderImpl
-            PsiTreeUtil.collectElements(file) { true }.forEach { annotations.runAnnotatorWithContext(it, annotator) }
-            annotations.assertAllAnnotationsCreated()
-            annotations.mapNotNull { it.message }
-        }
-    }
 }
