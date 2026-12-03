@@ -32,7 +32,7 @@ class Session:
         ``suppress_output`` is True when the cell only defines (def/import). On any error
         the session is exactly as it was before the cell.
         """
-        source = frontend.rewrite_dict_targets(source)
+        source = frontend.rewrite_case_atom_keys(frontend.rewrite_dict_targets(source))
         toks = frontend._SourceChars(source)
         tree = ast.parse(source)
 

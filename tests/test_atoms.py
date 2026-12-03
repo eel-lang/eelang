@@ -81,6 +81,33 @@ def test_an_atom_in_every_position():
     assert assignment[4][0][4][0][2] == (Atom("atom"), 12, Atom("ok"))
 
 
+def test_an_atom_key_in_a_case_mapping_pattern():
+    forms = compile_source(
+        "def f(d):\n"
+        "    match d:\n"
+        "        case {Ok: x}:\n            x\n"
+        "        case _:\n            None\n",
+        "src/m.eel", "m")
+    function = next(f for f in forms if f[0] == Atom("function"))
+    case_stmt = function[4][0][4][0]          # the match's `case`
+    pattern = case_stmt[3][0][2][0]           # the first clause's pattern
+    key = pattern[2][0][2]                    # `{Ok: x}` → the key
+    assert key == (Atom("atom"), 3, Atom("ok"))
+
+
+@needs_erl
+def test_an_atom_key_in_a_case_pattern_matches():
+    source = (
+        "def f(d):\n"
+        "    match d:\n"
+        "        case {Ok: x}:\n            x\n"
+        "        case _:\n            None\n"
+    )
+    assert run_module(source, [
+        "m:f(#{ok => 1})", "m:f(#{ok => 2, other => 3})", "m:f(#{error => 1})",
+    ]) == ["1", "2", "nil"]
+
+
 @needs_erl
 def test_atoms_in_erl():
     source = (

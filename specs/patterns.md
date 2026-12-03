@@ -81,7 +81,13 @@ with a dictionary pattern. The token scan looks for the first `=` at bracket dep
 (skipping `==`, `!=`, `<=`, `>=`); a `{` anywhere in the target side triggers the rewrite.
 Nested dictionaries inside tuple/list targets rewrite too. Positions are preserved (the
 statement stays one line). `__eel_match__` is a reserved name. The same mechanism served the
-old constructor patterns; it is the only place eel syntax leaves Python.
+old constructor patterns.
+
+An atom key of a `case` mapping leaves Python the same way: `case {Ok: x}:` is not valid
+Python (a mapping key is a literal or a value pattern, and a bare capitalized name is
+neither), so it is rewritten into `case {__eel_key__.Ok: x}:` before parsing and read back
+as the atom `ok`. `__eel_key__` is a reserved name. These two rewrites are the only places
+eel syntax leaves Python.
 
 ## Not supported
 

@@ -37,7 +37,7 @@ from .visit import walk
 # Built-in functions: available until the user defines the name themselves.
 BUILTINS = frozenset({"print", "zip", "enumerate", "range", "len", "send", "self", "spawn"})
 
-RESERVED_NAMES = frozenset({"receive", "Timeout", "eel_rt", "__eel_match__"})
+RESERVED_NAMES = frozenset({"receive", "Timeout", "eel_rt", "__eel_match__", "__eel_key__"})
 
 COMPILE_OPTS = [
     Atom("no_auto_import"),

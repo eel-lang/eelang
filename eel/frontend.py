@@ -12,13 +12,14 @@ The language rules this file owns:
 - an ``if``/``elif`` chain is one statement with a flat list of branches (a hand-written
   ``else: if …`` is flattened the same way — the semantics are identical);
 - a dictionary pattern as an assignment target is not valid Python, so it is rewritten
-  into the marker call ``__eel_match__(Target, Expr)`` before parsing (the only place eel
-  syntax leaves Python);
+  into the marker call ``__eel_match__(Target, Expr)`` before parsing; an atom key of a
+  ``case`` mapping (``case {Ok: x}:``) is rewritten into ``__eel_key__.Ok`` the same way —
+  the two places eel syntax leaves Python;
 - list and tuple *match* patterns are told apart by their brackets — the AST does not keep
   them, so the frontend recovers the bracket with the tokenizer;
 - ``match x, y:`` matches a pair of values; ``case 1, list():`` uses a type pattern (a
   check, not a binding); ``case Timeout(ms):`` takes any expression;
-- ``receive``, ``Timeout`` and ``__eel_match__`` are reserved; ``return`` only in tail
+- ``receive``, ``Timeout``, ``__eel_match__`` and ``__eel_key__`` are reserved; ``return`` only in tail
   position.
 """
 
@@ -59,6 +60,11 @@ TYPE_CHECKERS = ("int", "float", "bool", "str", "list", "tuple", "dict")
 #: `__eel_match__({"k": x}, expr)`, because CPython rejects a dict literal as a target.
 MATCH_MARKER = "__eel_match__"
 
+#: The atom-key marker in a `case` mapping: `case {Ok: x}:` is rewritten into
+#: `case {__eel_key__.Ok: x}:` because CPython rejects a bare capitalized key, and
+#: `_mapping_key` reads it back as the atom `ok`.
+ATOM_KEY_MARKER = "__eel_key__"
+
 
 def snake_case(name: str) -> str:
     """An atom's name from its capitalized spelling.
@@ -74,7 +80,7 @@ def snake_case(name: str) -> str:
 
 
 def parse_module(source: str, path: str, name: str) -> ir.Module:
-    source = rewrite_dict_targets(source)
+    source = rewrite_case_atom_keys(rewrite_dict_targets(source))
     toks = _SourceChars(source)
     try:
         tree = ast.parse(source)
@@ -191,6 +197,72 @@ def rewrite_dict_targets(source: str) -> str:
         lhs = source[start_off:eq_off].rstrip()
         rhs = source[eq_off + 1:end_off].strip()
         edits.append((start_off, end_off, f"{MATCH_MARKER}({lhs}, {rhs})"))
+
+    for start_off, end_off, replacement in reversed(edits):
+        source = source[:start_off] + replacement + source[end_off:]
+    return source
+
+
+def rewrite_case_atom_keys(source: str) -> str:
+    """``case {Ok: x}:`` → ``case {__eel_key__.Ok: x}:``.
+
+    A capitalized key of a mapping pattern is an atom — but CPython's parser reads a bare
+    capitalized name there as a capture, which a mapping key cannot be, and rejects the
+    program with ``invalid syntax``. The key is rewritten into the dotted value pattern
+    ``__eel_key__.Ok`` (which CPython accepts as a value pattern), and ``_mapping_key``
+    reads it back as the atom ``ok``. Nested mappings rewrite too.
+    """
+    if "case" not in source:
+        return source
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return source
+
+    lines = source.splitlines(keepends=True)
+    starts, acc = [], 0
+    for line in lines:
+        starts.append(acc)
+        acc += len(line)
+
+    def offset(pos):
+        row, col = pos
+        return (starts[row - 1] if 0 < row <= len(starts) else len(source)) + col
+
+    def ranges():
+        start = 0
+        for i, t in enumerate(tokens):
+            if t.type == tokenize.NEWLINE:
+                yield start, i
+                start = i + 1
+        yield start, len(tokens)
+
+    edits = []
+    for beg, end in ranges():
+        stmt = [t for t in tokens[beg:end] if t.type not in (
+            tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)]
+        if not stmt or not (stmt[0].type == tokenize.NAME and stmt[0].string == "case"):
+            continue
+        stack = []
+        for i, t in enumerate(stmt):
+            if t.type == tokenize.OP:
+                if t.string in "([{":
+                    stack.append(t.string)
+                elif t.string in ")]}" and stack:
+                    stack.pop()
+                continue
+            # a capitalized NAME directly inside `{…}` followed by `:` is an atom key
+            if (
+                t.type == tokenize.NAME
+                and stack
+                and stack[-1] == "{"
+                and t.string[0].isupper()
+                and t.string not in ("True", "False", "None")
+                and i + 1 < len(stmt)
+                and stmt[i + 1].type == tokenize.OP
+                and stmt[i + 1].string == ":"
+            ):
+                edits.append((offset(t.start), offset(t.end), f"{ATOM_KEY_MARKER}.{t.string}"))
 
     for start_off, end_off, replacement in reversed(edits):
         source = source[:start_off] + replacement + source[end_off:]
@@ -611,7 +683,7 @@ def _match_pattern(node: ast.AST, toks: dict) -> object:
         if node.rest:
             raise EelError(f"{node.lineno}: **rest in a pattern is not supported")
         items = tuple(
-            ir.MapField(key=_expr(k, toks), value=_match_pattern(p, toks))
+            ir.MapField(key=_mapping_key(k, toks), value=_match_pattern(p, toks))
             for k, p in zip(node.keys, node.patterns)
         )
         return ir.PMap(items=items, line=node.lineno)
@@ -635,6 +707,21 @@ def _match_pattern(node: ast.AST, toks: dict) -> object:
             f"type patterns are {', '.join(TYPE_CHECKERS)}"
         )
     raise EelError(f"{node.lineno}: pattern {type(node).__name__} is not supported")
+
+
+def _mapping_key(node: ast.AST, toks: dict):
+    """A mapping-pattern key: a literal, or the atom ``rewrite_case_atom_keys`` spelled.
+
+    ``case {Ok: x}:`` was rewritten to ``case {__eel_key__.Ok: x}:`` before parsing, so a
+    dotted key rooted at the marker is the atom ``ok`` — not attribute access.
+    """
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == ATOM_KEY_MARKER
+    ):
+        return ir.AtomLit(name=snake_case(node.attr), line=node.lineno)
+    return _expr(node, toks)
 
 
 def _expr(node: ast.AST, toks: dict) -> object:
