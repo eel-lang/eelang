@@ -9,7 +9,6 @@ import com.jetbrains.python.PyPsiBundle
 import com.jetbrains.python.PyTokenTypes
 import com.jetbrains.python.psi.PyAssignmentStatement
 import com.jetbrains.python.psi.PyCaseClause
-import com.jetbrains.python.psi.PyCapturePattern
 import com.jetbrains.python.psi.PyDictLiteralExpression
 import com.jetbrains.python.psi.PyKeyValueExpression
 import com.jetbrains.python.psi.PyListLiteralExpression
@@ -34,8 +33,9 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
             description == CANT_ASSIGN_TO_LITERAL -> !info.rangeHoldsDictPattern(file)
             // eel checks or-patterns itself: EelAnnotator states the rule the compiler has
             description == UNREACHABLE_ALTERNATIVE || DOES_NOT_BIND.any { description.startsWith(it) } -> false
-            // and a capitalized capture is an atom, so Python's conclusion is wrong for eel
-            description == UNREACHABLE_CASE -> patternAt(file, info.startOffset)?.containsAtom() != true
+            // Python reads a capture as irrefutable; in eel a capitalized one is an atom and a
+            // `_`/lowercase capture is a binding the compiler accepts — so the clause is never dead
+            description == UNREACHABLE_CASE -> patternAt(file, info.startOffset)?.isIrrefutable != true
             else -> true
         }
     }
@@ -59,11 +59,6 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         PsiTreeUtil.getParentOfType(element, PyCaseClause::class.java)?.let { return it.pattern }
         return PsiTreeUtil.getParentOfType(element, PyPattern::class.java)
     }
-
-    /** A capitalized name is an atom literal, not a capture that binds everything. */
-    private fun PyPattern.containsAtom(): Boolean =
-        PsiTreeUtil.collectElementsOfType(this, PyCapturePattern::class.java)
-            .any { EelNames.isAtom(it.getTarget().name) }
 
     /** The literal is a target of `=`, maybe through a tuple / list / parentheses and dict values. */
     private fun PyDictLiteralExpression.isAssignmentPattern(): Boolean {

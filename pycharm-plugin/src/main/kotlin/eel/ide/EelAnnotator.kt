@@ -173,6 +173,8 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
             arities == null && name in file.importedNames() ->
                 error(node, "an imported function is not a value — wrap it in a lambda")
             arities == null && name in EelNames.BUILTIN_FUNCTIONS -> error(node, "builtin '$name' is not a value")
+            // `receive()` is the selective receive; a bare `receive` is just an undefined name
+            name == EelNames.RECEIVE -> error(node, "name 'receive' is not defined")
         }
     }
 
@@ -197,17 +199,40 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
         if (callee.isQualified) return
         val name = callee.name ?: return
         val arity = node.arguments.size
-        val scopes = callee.enclosingScopes()
-        val owner = scopes.firstOrNull { name in it.locals }
-        val arities = when {
-            // a closure of a known arity
-            owner != null -> owner.closureArities(name) ?: return
-            // a module function; an import, a builtin or an unknown name is not this check's business
-            else -> (node.containingFile as? PyFile)?.moduleFunctions()?.get(name) ?: return
+        val owner = callee.enclosingScopes().firstOrNull { name in it.locals }
+        if (owner != null) {
+            // a closure of a known arity; a value-local (a parameter, an assigned name) is unknowable
+            val arities = owner.closureArities(name) ?: return
+            if (arity !in arities) {
+                error(callee, "function $name/$arity is not defined (have: ${listing(name, arities)})")
+            }
+            return
         }
-        if (arity !in arities) {
-            error(callee, "function $name/$arity is not defined (have: ${listing(name, arities)})")
+        // a module function has known arities; an import has none; a builtin has its own
+        val moduleArities = (node.containingFile as? PyFile)?.moduleFunctions()?.get(name)
+        if (moduleArities != null) {
+            if (arity !in moduleArities) {
+                error(callee, "function $name/$arity is not defined (have: ${listing(name, moduleArities)})")
+            }
+            return
         }
+        checkBuiltinArity(name, arity, callee)
+    }
+
+    /** The arities the compiler fixes for its builtins, with its own messages (`emit.builtin_form`). */
+    private fun checkBuiltinArity(name: String, arity: Int, callee: PsiElement) {
+        val message = when (name) {
+            "print" -> if (arity != 1) "print takes exactly one argument, got $arity" else null
+            "zip" -> if (arity != 2) "zip takes exactly two lists, got $arity" else null
+            "enumerate" -> if (arity !in 1..2) "enumerate takes one or two arguments, got $arity" else null
+            "len" -> if (arity != 1) "len takes one argument, got $arity" else null
+            "send" -> if (arity != 2) "send takes a pid and a message, got $arity arguments" else null
+            "self" -> if (arity != 0) "self takes no arguments, got $arity" else null
+            "spawn" -> if (arity != 1) "spawn takes one function, got $arity arguments" else null
+            "range" -> if (arity !in 1..3) "range takes one to three arguments, got $arity" else null
+            else -> null
+        }
+        if (message != null) error(callee, message)
     }
 
     /**

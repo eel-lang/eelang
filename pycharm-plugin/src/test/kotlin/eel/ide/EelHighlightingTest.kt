@@ -464,6 +464,65 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_a_dict_target_binds_its_values() = checkEel(
+        """
+        from lists import reverse
+
+        def f(d):
+            {"k": reverse} = d
+            reverse
+
+        def g(d):
+            {"k": print} = d
+            print
+        """,
+    )
+
+    fun test_a_comprehension_target_does_not_shadow_the_builtin() = checkEel(
+        """
+        def f(xs):
+            [len for len in xs]
+            lambda: <error descr="builtin 'len' is not a value">len</error>
+        """,
+    )
+
+    fun test_builtin_arity_is_checked() = checkEel(
+        """
+        def f(x):
+            <error descr="print takes exactly one argument, got 2">print</error>(x, x)
+            <error descr="zip takes exactly two lists, got 1">zip</error>(x)
+            <error descr="range takes one to three arguments, got 0">range</error>()
+            <error descr="self takes no arguments, got 1">self</error>(x)
+            print(x)
+            range(1, 2, 3)
+        """,
+    )
+
+    fun test_a_bare_receive_is_an_undefined_name() = checkEel(
+        """
+        def f():
+            <error descr="name 'receive' is not defined">receive</error>
+        """,
+    )
+
+    fun test_a_wildcard_or_capture_is_not_dead_code() = checkEel(
+        """
+        def f(x):
+            match x:
+                case _:
+                    1
+                case 2:
+                    2
+
+        def g(x):
+            match x:
+                case n:
+                    n
+                case 2:
+                    2
+        """,
+    )
+
     fun test_attribute_access_is_not_supported() = checkEel(
         """
         def f(p):

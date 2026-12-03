@@ -20,7 +20,10 @@
 - or-patterns (`case p1 | p2:`) must bind the same names; a capitalized name is an atom
 - names: a duplicate `def` of the same name and arity, a reserved name (`receive`, `Timeout`,
   `eel_rt`, `__eel_match__`), a call of a function arity nobody defines, a module function with
-  several arities / an imported function / a builtin used as a value, and a rebinding of a name a
+  several arities / an imported function / a builtin used as a value, the fixed arity of a builtin
+  (`print`, `zip`, `len`, `send`, `self`, `spawn`, `enumerate`, `range`), and a rebinding of a name a
   closure has already read
+- a dictionary target (`{"k": v} = d`) binds its values, and a comprehension target is local to the
+  comprehension — the name rules see both the way the compiler does
 - the Python inspections are told what eel means: a body's last value is its value, a discarded
   value / unused binding / rebinding is not a warning, `{"key": x} = data` is a pattern

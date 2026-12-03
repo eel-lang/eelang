@@ -141,8 +141,12 @@ pycharm-plugin/
   a PSI element.
 - **Top-level statements are direct children of `PyFile`** — there is no `PyStatementList` at file level.
 - **`PyTargetExpression` is not a `PyReferenceExpression`** (both are `PyQualifiedExpression`, with
-  `isQualified`); `x = 1` has a `PyTargetExpression` target, the target of `a |= b` and names inside
-  `[h, *t] = xs` are plain `PyReferenceExpression`s. Test both through `PyQualifiedExpression`.
+  `isQualified`): `x = 1`, the names inside `[h, *t] = xs` and `(a, b) = c` are `PyTargetExpression`s;
+  the target of `a |= b` is a `PyReferenceExpression`. Test both through `PyQualifiedExpression`.
+- **A dictionary target's values are `PyReferenceExpression`s** (unlike list/tuple targets) and a
+  dict target has no PSI target: `PyAssignmentStatement.getTargets()` is empty for `{"k": v} = d`.
+  `EelScope.isBoundHere` climbs through `PyDictLiteralExpression` to the `=` position, and the scope
+  walker collects dict *values* as bindings (keys and atoms are not bindings).
 - Star arguments are `PyStarArgument` (both `*xs` and `**xs`); `PyDoubleStarExpression` is what is
   left of `{**d}`.
 - **A dictionary as an assignment target has no PSI target**: `PyAssignmentStatement.getTargets()` is
@@ -158,8 +162,9 @@ pycharm-plugin/
   guard from `visitPyCaseClause`, over `if <expr>` (`IF_KEYWORD` leaf → guard end).
 - **`PyPatternAnnotatorVisitor` reads eel wrongly**: a capitalized bare name is a *capture* to
   Python, so it claims "Pattern makes remaining case clauses unreachable" / "does not bind names".
-  `EelHighlightInfoFilter` drops those three messages when the pattern in question holds a
-  capitalized capture.
+  `EelHighlightInfoFilter` drops "does not bind" and "unreachable alternative" outright (eel states
+  the or-pattern rule itself) and drops "unreachable case clause" whenever the pattern is
+  irrefutable (`PyPattern.isIrrefutable`) — a wildcard, a capture, or an atom.
 - The message for a dict-as-target is `PyPsiBundle.message("ANN.cant.assign.to.literal")`
   (`messages/PyPsiBundle.properties` inside `intellij.python.psi.impl.jar`).
 
@@ -170,8 +175,8 @@ pycharm-plugin/
   a `PyFileImpl` whose language is **`JupyterPython`** (the one the Python plugin works on), and
   a `MarkdownFile`. There are **no per-cell PsiFiles**.
 - **The document's text is the cell text** (`#%%\ndef f():\n    Ok\n`), not the JSON. The
-  kernelspec only exists in the file's bytes (`contentsToByteArray`), which is what `EelContext`
-  reads — cached by `VirtualFile.modificationStamp`.
+  kernelspec only exists in the file's bytes, which `EelContext` reads by **stream** (a `JsonReader`
+  over the file's input stream, skipping the cells) and caches by `VirtualFile.modificationStamp`.
 - `language` of the Python view is `JupyterPython`, a dialect, so `file.language == PythonLanguage`
   is false → the `else` branch of `isEel()` decides, and a `.eel`-only test is not enough.
 - **The cells are separated by outer-language elements** (`#%%` lines, `JupyterTokenType.OUTER`, an
@@ -211,11 +216,15 @@ compiler's), and each is covered by a test:
   (`receive`, `Timeout`, `eel_rt`, `__eel_match__`) as a function name; an **arity nobody defines**
   for a module function or a closure ("function f/1 is not defined (have: f/2)"); a bare name that
   is a module function with several arities, an imported function or a builtin, used as a value;
-  and **a rebinding of a name a closure already read** ("name 'y' is captured by a closure and
-  cannot be rebound");
-- **scoping** is Python's own (`EelScope.kt`): parameters and assigned names are locals, closures
-  see the outer scopes, a nested `def` is a closure of a known arity; the module's own `def`s and
-  its import table are read from the file, so no SDK is needed.
+  **the fixed arity of a builtin** (`print/1`, `zip/2`, `len/1`, `send/2`, `self/0`, `spawn/1`,
+  `enumerate/1..2`, `range/1..3`, with the compiler's messages); a bare `receive` (an undefined
+  name — only `receive()` is the selective receive); and **a rebinding of a name a closure already
+  read** ("name 'y' is captured by a closure and cannot be rebound");
+- **scoping** is the compiler's over the PSI (`EelScope.kt` mirrors `analysis.assigned`/
+  `analysis.fun_arities`): parameters, assignment targets (a dict target's *values* included;
+  atoms bind nothing), nested-`def` names, and `case` captures are locals; a comprehension target
+  is local to the comprehension only; closures see the outer scopes; the module's own `def`s and
+  its import table are read once per file and cached (`CachedValuesManager`).
 
 `await` is left to Python's annotator ("'await' outside async function") — an eel rule of our own
 only duplicated it.

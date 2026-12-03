@@ -1,11 +1,13 @@
 package eel.ide
 
-import com.google.gson.JsonParser
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiFile
 import com.jetbrains.python.PythonLanguage
 import java.io.IOException
+import java.io.InputStreamReader
 
 /**
  * Whether the Python plugin is looking at eel source.
@@ -47,7 +49,7 @@ private fun VirtualFile.runsEelKernel(): Boolean {
     val cached = getUserData(KERNEL_KEY)
     if (cached != null && cached.stamp == modificationStamp) return cached.name == EEL_KERNEL
     val name = try {
-        readKernelName(String(contentsToByteArray(), Charsets.UTF_8))
+        inputStream.use { stream -> readKernelName(JsonReader(InputStreamReader(stream, Charsets.UTF_8))) }
     } catch (e: IOException) {
         null
     }
@@ -55,10 +57,51 @@ private fun VirtualFile.runsEelKernel(): Boolean {
     return name == EEL_KERNEL
 }
 
-/** `metadata.kernelspec.name` of a notebook, `null` when it is not a notebook JSON at all. */
-private fun readKernelName(text: String): String? = try {
-    val metadata = JsonParser.parseString(text).asJsonObject.get("metadata")?.asJsonObject
-    metadata?.get("kernelspec")?.asJsonObject?.get("name")?.asString
-} catch (e: RuntimeException) {
-    null
+/**
+ * `metadata.kernelspec.name` of a notebook, read by stream: the cells — the part that is large —
+ * are skipped without being materialized. `null` when the file is not a notebook object.
+ */
+private fun readKernelName(reader: JsonReader): String? {
+    reader.setStrictness(com.google.gson.Strictness.LENIENT)
+    if (reader.peek() != JsonToken.BEGIN_OBJECT) return null
+    reader.beginObject()
+    while (reader.hasNext()) {
+        if (reader.nextName() == "metadata") return readKernelspecName(reader)
+        reader.skipValue()
+    }
+    reader.endObject()
+    return null
+}
+
+private fun readKernelspecName(reader: JsonReader): String? {
+    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+        reader.skipValue()
+        return null
+    }
+    reader.beginObject()
+    while (reader.hasNext()) {
+        if (reader.nextName() == "kernelspec") return readNameField(reader)
+        reader.skipValue()
+    }
+    reader.endObject()
+    return null
+}
+
+private fun readNameField(reader: JsonReader): String? {
+    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+        reader.skipValue()
+        return null
+    }
+    reader.beginObject()
+    while (reader.hasNext()) {
+        if (reader.nextName() == "name") {
+            return if (reader.peek() == JsonToken.STRING) reader.nextString() else {
+                reader.skipValue()
+                null
+            }
+        }
+        reader.skipValue()
+    }
+    reader.endObject()
+    return null
 }
