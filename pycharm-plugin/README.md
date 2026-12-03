@@ -1,0 +1,94 @@
+# Eel for PyCharm
+
+Language support for [eel](https://github.com/eel-lang/eelang) — Python syntax with Erlang
+semantics on the BEAM — in PyCharm and in IntelliJ IDEA with the Python plugin.
+
+Eel is a dialect of Python, so the plugin does not parse anything itself: the Python plugin's
+parser, highlighter, completion, navigation and formatter work on eel unchanged. What the plugin
+adds is what eel reads differently, and what eel does not have:
+
+- `.eel` files are a language of their own (`Eel`), so a Python project can hold eel modules
+  side by side with `.py` files;
+- in a Jupyter notebook run by the eel kernel (`metadata.kernelspec.name == "eel"`, which
+  `python -m eel install-kernel` writes) the cells are eel too — a notebook of another kernel is
+  plain Python;
+- errors for the syntax eel forbids: `for`/`while`, `class`, `del`, `try`, `with`, `global`,
+  `nonlocal`, `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generator and
+  assignment expressions, keyword and star arguments, `is`, `is not`, `~` and the bitwise
+  operators, comparison chains, `import *` and relative imports, annotation without a value;
+- pattern rules: `match` needs two branches, `case Timeout(ms):` only as the last clause of
+  `match receive():`, no as-pattern, no `**rest`, one star at the end, a star only for a
+  lowercase name;
+- atoms: a capitalized name is an atom literal, so it is highlighted as a predefined constant
+  and takes no arguments, and a function, parameter or decorator name is lowercase;
+- the Python inspections are told what eel means: the last value of a body is the body's value,
+  and a discarded value, an unused binding or a rebinding is not a warning (the compiler compiles
+  with `nowarn_unused_vars`), while `{"key": x} = data` is a pattern rather than an assignment to
+  a dictionary literal.
+
+Not implemented yet: exact diagnostics from the eel compiler itself (`ExternalAnnotator`),
+resolution of `from a.b import f` into `src/a/b.eel`, completion of `receive`/`send`/`self`/
+`spawn`, arity-aware completion of eel functions.
+
+## Build
+
+The plugin is built against the PyCharm installed on the machine — no IDE is downloaded. Two
+things must be set up once:
+
+1. **Where PyCharm is.** The build reads the `pycharmHome` Gradle property, or the
+   `PYCHARM_HOME` environment variable. Put it in the machine-wide
+   `~/.gradle/gradle.properties` (Windows: `C:\Users\<you>\.gradle\gradle.properties`):
+
+   ```properties
+   pycharmHome=C:/Users/<you>/<where>/PyCharm
+   ```
+
+2. **A JDK for Gradle.** PyCharm ships a JBR without `javap`/`jar`, and the Gradle IntelliJ
+   Platform plugin needs a real JDK. IDEA's *Download JDK* leaves one in `~/.jdks` — any
+   JDK 17+ works:
+
+   ```bash
+   export JAVA_HOME='C:\Users\<you>\.jdks\jbr-25.0.5.1'   # or a Temurin JDK
+   ```
+
+Behind a TLS-inspecting antivirus or a proxy, the same file takes
+`systemProp.javax.net.ssl.trustStoreType=WINDOWS-ROOT` and
+`systemProp.http(s).proxyHost` / `proxyPort`.
+
+Then, from this directory:
+
+```bash
+export JAVA_HOME='...'
+./gradlew test --console=plain        # the test suite (~20 s warm)
+./gradlew compileKotlin               # just compile
+./gradlew runIde                      # a sandbox PyCharm with the plugin
+./gradlew buildPlugin                 # build/distributions/eel-ide-<version>.zip
+```
+
+`runIde` opens a sandbox IDE in which this repository can be opened: `examples.ipynb` (an eel
+notebook) and `tests/differential_programs/*.eel` are the files to look at. To use the plugin in
+the real PyCharm: **Settings → Plugins → ⚙ → Install Plugin from Disk…** and pick the zip from
+`build/distributions`.
+
+Test reports are in `build/reports/tests/test/index.html`; the raw results, including the diff of
+expected vs. actual highlighting for a failing test, are in `build/test-results/test/TEST-*.xml`.
+
+## How it works
+
+| File | What it does |
+|---|---|
+| `EelLanguage.kt` | `Eel` is a `Language` whose base is Python |
+| `EelFileType.kt`, `EelFile.kt`, `EelParserDefinition.kt` | `.eel` gets its own file type, PSI file and parser definition; the parser is Python's |
+| `EelContext.kt` | `isEel()`: a `.eel` file, or the Python view of a notebook whose kernel is eel |
+| `EelAnnotator.kt` | eel's own errors and atom highlighting, reported for Python files and notebook cells |
+| `EelInspectionExtension.kt` | what the Python inspections must not report in eel |
+| `EelHighlightInfoFilter.kt` | the errors Python's annotators report that eel does not have |
+| `EelNames.kt` | atoms, `Timeout`, `receive`, the builtins, the type patterns |
+
+Everything is registered for the Python language and asks `isEel()` first, so one code path
+serves `.eel` files and notebook cells. The one thing that must be registered in the Python
+plugin's own namespace is the inspection extension: `<extensions defaultExtensionNs="Pythonid">`.
+
+The parser cannot be told about eel's only non-Python syntax — a dictionary as an assignment
+target (`{"key": x} = data`) is not valid Python. It parses anyway, as a dictionary literal, and
+the plugin reads it as a pattern; only the one Python error about it is dropped.
