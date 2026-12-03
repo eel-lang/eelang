@@ -155,6 +155,19 @@ def test_alternatives_binding_different_names_are_an_error():
             "        case _:\n            0\n", "src/m.eel", "m")
 
 
+def test_a_star_in_a_match_pattern_comes_last():
+    """As in `h, *t = xs`: the emitter builds a cons chain, so a star anywhere else would
+    silently match a list of fixed length (found while writing the IDE plugin)."""
+    with pytest.raises(EelError, match="only one star, and at the end of the pattern"):
+        compile_source(
+            "def f(v):\n    match v:\n        case [*a, b]:\n            a\n"
+            "        case _:\n            0\n", "src/m.eel", "m")
+    with pytest.raises(EelError, match="only one star, and at the end of the pattern"):
+        compile_source(
+            "def f(v):\n    match v:\n        case [*a, *b]:\n            a\n"
+            "        case _:\n            0\n", "src/m.eel", "m")
+
+
 @needs_erl
 def test_a_name_bound_by_an_or_pattern_is_joined_after_the_match():
     """The bound name exists on every alternative — so it is definite, and read after."""

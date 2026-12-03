@@ -601,6 +601,9 @@ def _match_pattern(node: ast.AST, toks: dict) -> object:
     if isinstance(node, ast.MatchSequence):
         bracket = toks.get((node.lineno, node.col_offset), "(")  # `1, 2` is a tuple
         items = tuple(_match_pattern(p, toks) for p in node.patterns)
+        stars = [i for i, it in enumerate(items) if isinstance(it, ir.PStar)]
+        if stars and (len(stars) != 1 or stars[0] != len(items) - 1):
+            raise EelError(f"{node.lineno}: only one star, and at the end of the pattern")
         if bracket == "[":
             return ir.PList(items=items, line=node.lineno)
         return ir.PTuple(items=items, line=node.lineno)
