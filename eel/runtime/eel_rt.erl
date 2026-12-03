@@ -12,7 +12,7 @@
 -export([
     truthy/1, add/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
-    and_/2, or_/2, not_/1,
+    not_/1,
     iter/1, range/3, zip/2, enumerate/2, join/2,
     at/2, length/1, contains/2,
     print/1, str/1, str_tuple/1, str_map/1
@@ -37,7 +37,8 @@ add(A, B) when is_binary(A), is_binary(B) -> <<A/binary, B/binary>>;
 add(A, B) when is_list(A), is_list(B) -> A ++ B;
 add(A, B) -> erlang:error({bad_argument, add, [A, B]}).
 
-%% ordering: numbers compare with numbers, strings with strings, anything else crashes
+%% ordering, as in Python: numbers with numbers, strings with strings, lists and tuples
+%% element by element (a missing element is smaller: [1] < [1, 2]); anything else crashes
 lt(A, B) -> cmp_(A, B) =:= lt.
 le(A, B) -> cmp_(A, B) =/= gt.
 gt(A, B) -> cmp_(A, B) =:= gt.
@@ -47,7 +48,15 @@ cmp_(A, B) when is_number(A), is_number(B) ->
     if A < B -> lt; A > B -> gt; true -> eq end;
 cmp_(A, B) when is_binary(A), is_binary(B) ->
     if A < B -> lt; A > B -> gt; true -> eq end;
+cmp_(A, B) when is_list(A), is_list(B) -> cmp_seq(A, B);
+cmp_(A, B) when is_tuple(A), is_tuple(B) -> cmp_seq(tuple_to_list(A), tuple_to_list(B));
 cmp_(A, B) -> erlang:error({bad_compare, A, B}).
+
+cmp_seq([], []) -> eq;
+cmp_seq([], _) -> lt;
+cmp_seq(_, []) -> gt;
+cmp_seq([X | Xs], [Y | Ys]) ->
+    case cmp_(X, Y) of eq -> cmp_seq(Xs, Ys); Other -> Other end.
 
 mod(A, B) when is_integer(A), is_integer(B) ->
     case B of
@@ -87,15 +96,16 @@ int_pow(_A, 0, Acc) -> Acc;
 int_pow(A, B, Acc) when B rem 2 =:= 1 -> int_pow(A * A, B div 2, Acc * A);
 int_pow(A, B, Acc) -> int_pow(A * A, B div 2, Acc).
 
-%% `and`/`or` return an operand (Python), `not` returns a boolean
-and_(A, B) -> case truthy(A) of true -> B; false -> A end.
-or_(A, B) -> case truthy(A) of true -> A; false -> B end.
+%% `and`/`or` are lowered into a `case` by the compiler (they must not evaluate both
+%% sides); only `not` is a call, and it returns a boolean
 not_(A) -> not truthy(A).
 
 %% --- iteration and comprehensions ---
 
+%% a dict iterates by keys, a list by elements, a string by its characters
 iter(M) when is_map(M) -> maps:keys(M);
 iter(L) when is_list(L) -> L;
+iter(B) when is_binary(B) -> [<<C/utf8>> || C <- unicode:characters_to_list(B)];
 iter(V) -> erlang:error({bad_generator, V}).
 
 range(Start, Stop, Step) when is_integer(Start), is_integer(Stop), is_integer(Step) ->

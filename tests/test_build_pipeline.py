@@ -8,11 +8,14 @@ import subprocess
 
 from eel.compiler import COMPILER
 
-from platform_support import build
+from platform_support import build, needs_erl
 
 ERL = shutil.which("erl")
 
 SRC = 'def hello():\n    "hi"\n\ndef twice(xs):\n    [x * 2 for x in xs]\n'
+
+
+pytestmark = needs_erl
 
 
 def _project(tmp_path: pathlib.Path) -> pathlib.Path:

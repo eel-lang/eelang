@@ -5,39 +5,53 @@
 %% Two modes:
 %%   escript eel_compile.escript
 %%       stdin loop: a request per line, a reply per line (an escript inside a Python process)
-%%   escript eel_compile.escript --daemon <SocketPath> <PidFile>
-%%       daemon: listens on a unix socket and runs until {stop} arrives
+%%   escript eel_compile.escript --daemon <SocketPath> <PidFile> <Build>
+%%       daemon: listens on a unix socket until {stop} arrives — or until no client has been
+%%       served for the idle period (30 minutes; EEL_DAEMON_IDLE_MS overrides it), when
+%%       it removes its socket and pid file — only while they are still its own — and
+%%       exits. <Build> is the fingerprint of the compiler the daemon was started for —
+%%       `ping` reports it back, so a client of another build restarts the daemon instead
+%%       of reusing stale code.
+%%
+%% The daemon is detached from the command that started it: every `eel` command is a fresh
+%% Python process, and they all reuse this one Erlang VM. Nothing watches a parent — the
+%% idle exit is what keeps a forgotten daemon from staying forever.
 %%
 %% Requests (Erlang terms, one per line):
 %%   {compile, EtfPath, ErlFlag}.  → OK | ERR <base64 of the text>
 %%   {runtime, SrcPath, EbinDir}.  → OK | ERR <base64 of the text>  (eel_rt.erl → eel_rt.beam)
-%%   {ping}.                       → OK <base64 "version=… compiled=…">
+%%   {ping}.                       → OK <base64 "version=… compiled=… build=…">
 %%   {stop}.                       → OK, remove the socket and exit (daemon mode only)
 %% The forms are an ETF blob `[{Base, Forms, SourcePath}, …]` (see eel/etf.py).
 
 -define(PROTOCOL, "2").
 
+-define(IDLE_MS, 30 * 60 * 1000).
+
 main([]) ->
     loop(0);
-main(["--daemon", SocketPath, PidFile]) ->
-    daemon(SocketPath, PidFile);
+main(["--daemon", SocketPath, PidFile, Build]) ->
+    daemon(SocketPath, PidFile, Build);
 main(Args) ->
-    io:format(standard_error, "usage: eel_compile.escript [--daemon SOCKET PIDFILE]~n", []),
+    io:format(standard_error, "usage: eel_compile.escript [--daemon SOCKET PIDFILE BUILD]~n", []),
     io:format(standard_error, "unexpected arguments: ~p~n", [Args]),
     halt(2).
 
 %% --- stdin mode ---
 
 loop(Compiled) ->
+    loop_step(Compiled, fun loop/1).
+
+loop_step(Compiled, Next) ->
     case io:get_line("") of
         eof ->
             halt(0);
         Line ->
-            case handle(Line, Compiled) of
-                {reply, Text, Next} ->
+            case handle(Line, "stdin", Compiled) of
+                {reply, Text, N} ->
                     io:put_chars(Text),
-                    loop(Next);
-                {reply_and_stop, Text, _Next} ->
+                    Next(N);
+                {reply_and_stop, Text, _N} ->
                     io:put_chars(Text),
                     halt(0)
             end
@@ -45,7 +59,17 @@ loop(Compiled) ->
 
 %% --- daemon mode ---
 
-daemon(SocketPath, PidFile) ->
+%% No client for this long: the daemon removes its files and exits.
+%% (no `catch ...`: OTP 29 warns about it, and a warning on stdout is a broken protocol)
+idle_ms() ->
+    try list_to_integer(os:getenv("EEL_DAEMON_IDLE_MS", "")) of
+        Ms when Ms >= 0 -> Ms;
+        _ -> ?IDLE_MS
+    catch
+        _:_ -> ?IDLE_MS
+    end.
+
+daemon(SocketPath, PidFile, Build) ->
     Options = [
         {ifaddr, {local, SocketPath}},
         binary,
@@ -58,45 +82,59 @@ daemon(SocketPath, PidFile) ->
         {ok, Listen} ->
             filelib:ensure_dir(PidFile),
             ok = file:write_file(PidFile, os:getpid()),
-            %% the parent (the build server) holds our stdin as a pipe: closed means it died
-            _Watchdog = spawn(fun watch_parent/0),
-            accept(Listen, SocketPath, PidFile, 0);
+            accept(Listen, SocketPath, PidFile, Build, 0, now_ms());
         {error, Reason} ->
             io:format(standard_error, "cannot listen on ~ts: ~p~n", [SocketPath, Reason]),
             file:delete(PidFile),
             halt(2)
     end.
 
-%% the daemon lives only with its parent: EOF on stdin means the parent is gone
-watch_parent() ->
-    case io:get_line("") of
-        eof -> halt(0);
-        _ -> watch_parent()
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+%% The idle clock starts when the last client was *served*: a request may take long (a big
+%% build), and that time is work, not idleness.
+accept(Listen, SocketPath, PidFile, Build, Compiled, Served) ->
+    Limit = idle_ms(),
+    Idle = now_ms() - Served,
+    if Idle >= Limit ->
+            io:format(standard_error, "idle for ~p ms, exiting~n", [Idle]),
+            leave(Listen, SocketPath, PidFile);
+       true ->
+            case gen_tcp:accept(Listen, Limit - Idle) of
+                {ok, Socket} ->
+                    case serve(Socket, Build, Compiled) of
+                        {stop, _} ->
+                            leave(Listen, SocketPath, PidFile);
+                        Next ->
+                            accept(Listen, SocketPath, PidFile, Build, Next, now_ms())
+                    end;
+                {error, _} ->
+                    accept(Listen, SocketPath, PidFile, Build, Compiled, Served)
+            end
     end.
 
-accept(Listen, SocketPath, PidFile, Compiled) ->
-    case gen_tcp:accept(Listen) of
-        {ok, Socket} ->
-            case serve(Socket, Compiled) of
-                {stop, _} ->
-                    gen_tcp:close(Listen),
-                    file:delete(SocketPath),
-                    file:delete(PidFile),
-                    halt(0);
-                Next ->
-                    accept(Listen, SocketPath, PidFile, Next)
-            end;
-        {error, _} ->
-            accept(Listen, SocketPath, PidFile, Compiled)
-    end.
+%% The socket and the pid file go only when they are still ours: a daemon that was busy
+%% while a client gave up on it may find another one in its place.
+leave(Listen, SocketPath, PidFile) ->
+    gen_tcp:close(Listen),
+    Me = list_to_binary(os:getpid()),
+    case file:read_file(PidFile) of
+        {ok, Me} ->
+            file:delete(SocketPath),
+            file:delete(PidFile);
+        _ ->
+            ok
+    end,
+    halt(0).
 
-serve(Socket, Compiled) ->
+serve(Socket, Build, Compiled) ->
     case gen_tcp:recv(Socket, 0, 60000) of
         {ok, Line} ->
-            case handle(Line, Compiled) of
+            case handle(Line, Build, Compiled) of
                 {reply, Text, Next} ->
                     gen_tcp:send(Socket, Text),
-                    serve(Socket, Next);
+                    serve(Socket, Build, Next);
                 {reply_and_stop, Text, Next} ->
                     gen_tcp:send(Socket, Text),
                     gen_tcp:close(Socket),
@@ -109,7 +147,7 @@ serve(Socket, Compiled) ->
 
 %% --- requests ---
 
-handle(Line, Compiled) ->
+handle(Line, Build, Compiled) ->
     case parse_request(Line) of
         {compile, Path, ErlFlag} ->
             case compile_jobs(Path, ErlFlag) of
@@ -122,7 +160,8 @@ handle(Line, Compiled) ->
                 {error, Text} -> {reply, error_line(Text), Compiled}
             end;
         ping ->
-            {reply, ok_line(io_lib:format("version=~ts compiled=~p", [?PROTOCOL, Compiled])), Compiled};
+            {reply, ok_line(io_lib:format("version=~ts compiled=~p build=~ts",
+                                          [?PROTOCOL, Compiled, Build])), Compiled};
         stop ->
             {reply_and_stop, "OK\n", Compiled};
         error ->
@@ -223,21 +262,20 @@ format_errors(Source, _) ->
     [io_lib:format("~ts: compilation failed~n", [Source])].
 
 format_problem(Source, {Location, Module, Description}) ->
-    io_lib:format("~ts:~p: ~ts~n", [Source, line_of(Location), describe(Module, Description)]).
+    io_lib:format("~ts:~p: the generated Erlang was rejected — this is a compiler bug (~ts)~n",
+                  [Source, line_of(Location), describe(Module, Description)]).
 
 line_of({Line, _Column}) -> Line;
 line_of(Line) when is_integer(Line) -> Line;
 line_of(_) -> 1.
 
 describe(erl_lint, {undefined_function, {Name, Arity}}) ->
-    io_lib:format("function ~ts/~p is not defined", [Name, Arity]);
-describe(erl_lint, {undefined_function, {Name, Arity}, Defined}) ->
-    io_lib:format("function ~ts/~p is not defined (defined: ~p)", [Name, Arity, Defined]);
-describe(erl_lint, {unused_var, Name}) ->
-    io_lib:format("variable ~ts is unused", [Name]);
-describe(erl_lint, {redefine_type, _}) ->
-    "duplicate type definition";
+    io_lib:format("undefined function ~ts/~p", [Name, Arity]);
+describe(erl_lint, {unsafe_var, Name, Where}) ->
+    io_lib:format("unsafe variable ~ts in ~p", [Name, Where]);
+describe(erl_lint, {unbound_var, Name}) ->
+    io_lib:format("unbound variable ~ts", [Name]);
 describe(compile, {crash, Module, Kind, _Stack}) ->
-    io_lib:format("internal Erlang compiler error (~p:~p) — check the generated forms", [Module, Kind]);
+    io_lib:format("internal Erlang compiler error (~p:~p)", [Module, Kind]);
 describe(Module, Description) ->
     io_lib:format("~p: ~p", [Module, Description]).

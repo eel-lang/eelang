@@ -1,3 +1,3 @@
-"""Eel — a Gleam-like language for the BEAM with Python syntax."""
+"""Eel — a language with Python syntax and Erlang semantics for the BEAM."""
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"

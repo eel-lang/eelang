@@ -14,7 +14,7 @@ from eel.compiler import build
 from eel.errors import EelError
 from eel.term import Atom
 
-from platform_support import BUILD_FLAGS, cli_build
+from platform_support import BUILD_FLAGS, cli_build, needs_escript
 
 ERL = shutil.which("erl")
 
@@ -38,6 +38,7 @@ def _mtime(root: pathlib.Path, name: str) -> float:
     return (root / "build" / "dev" / "erlang" / root.name / "ebin" / f"{name}.beam").stat().st_mtime_ns
 
 
+@needs_escript
 def test_manifest_records_imports_and_exports():
     root = _project({
         "a": "def f(x):\n    x\n\ndef g(x, y):\n    x\n",
@@ -50,6 +51,7 @@ def test_manifest_records_imports_and_exports():
     assert manifest["b"]["imports"] == ["a"]
 
 
+@needs_escript
 def test_changed_module_rebuilds_dependents():
     root = _project({
         "a": "def f(x):\n    x\n",
@@ -68,6 +70,7 @@ def test_changed_module_rebuilds_dependents():
     assert after["c"] == before["c"]     # c depends on nothing
 
 
+@needs_escript
 def test_transitive_rebuild():
     root = _project({
         "a": "def f(x):\n    x\n",
@@ -91,6 +94,7 @@ def test_cross_module_call_is_checked():
         build(root, daemon=False)
 
 
+@needs_escript
 def test_call_of_a_missing_function_is_checked():
     root = _project({
         "a": "def f(x):\n    x\n",
@@ -102,6 +106,7 @@ def test_call_of_a_missing_function_is_checked():
         build(root, daemon=False)
 
 
+@needs_escript
 def test_arity_overloading_is_recorded():
     root = _project({
         "a": "def f(x):\n    x\n\ndef f(x, y):\n    x\n",
@@ -111,6 +116,7 @@ def test_arity_overloading_is_recorded():
     assert _manifest(root)["a"]["exports"] == {"f": [1, 2]}
 
 
+@needs_escript
 def test_erlang_module_import_is_not_a_project_dep():
     root = _project({"a": "from lists import reverse\ndef f(x):\n    reverse(x)\n"})
     build(root, daemon=False)
@@ -141,6 +147,7 @@ def test_module_alias_call_is_checked():
         build(root, daemon=False)
 
 
+@needs_escript
 def test_module_alias_call_with_right_arity_passes():
     root = _project({
         "a": "def f(x):\n    x\n",

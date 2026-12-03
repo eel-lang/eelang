@@ -13,7 +13,7 @@ from eel.compiler import compile_source
 from eel.errors import EelError
 from eel.term import Atom
 
-from platform_support import cli_build
+from platform_support import cli_build, needs_erl
 
 ERL = shutil.which("erl")
 
@@ -75,6 +75,7 @@ def test_nested_def_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_nested_def_shadows_builtin():
     src = "def m(v):\n    def print(x):\n        x + 1\n    print(v)\n"
     names = [f[2] for f in compile_source(src, "src/m.eel", "m") if f[0] == Atom("function")]
@@ -83,6 +84,7 @@ def test_nested_def_shadows_builtin():
     assert _run(ebin, 'io:format("~p", [n:m(1)])') == "2"
 
 
+@needs_erl
 def test_module_semantics():
     ebin = _build(
         "def dec(f):\n"
@@ -159,6 +161,7 @@ def test_captured_name_cannot_be_rebound():
         )
 
 
+@needs_erl
 def test_nested_decorator_inside_function():
     ebin = _build(
         "def outer():\n"
@@ -172,6 +175,7 @@ def test_nested_decorator_inside_function():
     assert _run(ebin, 'io:format("~p", [n:outer()])') == "3"
 
 
+@needs_erl
 def test_shell_mode_nested_def():
     from eel.session import Session, compile_cell
     from eel.repl import ErlangRepl

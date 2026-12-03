@@ -8,6 +8,8 @@ import subprocess
 
 import pytest
 
+from platform_support import needs_erl
+
 from eel import etf
 from eel.compiler import compile_source
 from eel.term import Atom, term_to_erlang
@@ -29,6 +31,7 @@ def _decode(tmp_path: pathlib.Path, term) -> str:
     return out.stdout.strip()
 
 
+@needs_erl
 def test_round_trip_types(tmp_path):
     term = [
         (
@@ -50,12 +53,14 @@ def test_round_trip_types(tmp_path):
     assert out.stdout.strip() == "{true,true,true,true,true,true,true}"
 
 
+@needs_erl
 def test_strings_are_charlists_not_binaries(tmp_path):
     """In the forms `str` is a charlist: `{string, L, "chars"}`, otherwise compile:forms breaks."""
     assert _decode(tmp_path, "ab") == "[97,98]"
     assert _decode(tmp_path, "") == "[]"
 
 
+@needs_erl
 def test_big_integers(tmp_path):
     assert _decode(tmp_path, 10**30) == "1000000000000000000000000000000"
     assert _decode(tmp_path, -(10**30)) == "-1000000000000000000000000000000"
@@ -66,6 +71,7 @@ def test_unsupported_type_is_loud():
         etf.encode([object()])
 
 
+@needs_erl
 def test_forms_from_etf_equal_text_forms(tmp_path):
     """The oracle: `binary_to_term(ETF)` =:= `file:consult(the textual forms)`."""
     source = (

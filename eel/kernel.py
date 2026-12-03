@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import io
 
+from . import __version__
 from .errors import EelError
 
 
@@ -34,7 +35,7 @@ class Runner:
 
     def run(self, code: str) -> tuple[str, str, str]:
         if not code.strip():
-            # an empty cell is not a repeat of the previous one (REVIEW §6)
+            # an empty cell is not a repeat of the previous one
             return "ok", "", ""
         try:
             forms, only_definitions = self.session.compile(code)
@@ -57,6 +58,8 @@ class Runner:
         # message carries a plain newline
         printed = out.getvalue().replace("\r\n", "\n")
         if status == "error":
+            # the cell's process died: the REPL kept its old bindings, and so does the session
+            self.session.failed()
             return "error", printed, f"eel runtime error: {value}"
         if only_definitions or value == "nil":
             return "ok", printed, ""
@@ -72,7 +75,7 @@ def _kernel_class():
 
     class EelKernel(Kernel):
         implementation = "eel"
-        implementation_version = "0.1.0"
+        implementation_version = __version__
         # The front-end chooses highlighting, completion and the LSP by this name.
         language_info = {
             "name": "python",

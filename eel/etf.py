@@ -64,29 +64,70 @@ def _integer(out: bytearray, value: int) -> None:
         out += bytes([SMALL_BIG_EXT, len(raw), sign]) + raw
 
 
+#: Nesting deeper than this is written over an explicit stack: recursion costs a few
+#: Python frames per level, and a long `elif` chain is a `case` nested in a `case`.
+_DEEP = 100
+
+
 def _encode(out: bytearray, term) -> None:
-    if isinstance(term, Atom):
+    """The term, written to ``out``."""
+    _nest(out, term, _DEEP)
+
+
+def _nest(out: bytearray, term, depth: int) -> None:
+    """A term: by recursion while there is room (the fast road), over an explicit stack
+    once it is out — a deep form must not exhaust the Python stack."""
+    if depth == 0:
+        _deep(out, term)
+    elif isinstance(term, Atom):
         _atom(out, str(term))
     elif isinstance(term, int):
         _integer(out, term)
     elif isinstance(term, float):
         out += bytes([NEW_FLOAT_EXT]) + struct.pack(">d", term)
     elif isinstance(term, str):
-        out += bytes([LIST_EXT]) + struct.pack(">I", len(term))
-        for char in term:
-            _integer(out, ord(char))
-        out += bytes([NIL_EXT])
+        _chars(out, term)
     elif isinstance(term, list):
         out += bytes([LIST_EXT]) + struct.pack(">I", len(term))
         for item in term:
-            _encode(out, item)
+            _nest(out, item, depth - 1)
         out += bytes([NIL_EXT])
     elif isinstance(term, tuple):
-        if len(term) < 256:
-            out += bytes([SMALL_TUPLE_EXT, len(term)])
-        else:
-            out += bytes([LARGE_TUPLE_EXT]) + struct.pack(">I", len(term))
+        _tuple_head(out, term)
         for item in term:
-            _encode(out, item)
+            _nest(out, item, depth - 1)
     else:
         raise TypeError(f"cannot encode {type(term).__name__} as an Erlang term")
+
+
+def _deep(out: bytearray, term) -> None:
+    """A term of any depth. Containers are unfolded onto ``work``; the `nil` that closes
+    a list is queued behind its items as raw bytes (no term is ever a ``bytes``)."""
+    work = [term]
+    while work:
+        term = work.pop()
+        if isinstance(term, bytes):
+            out += term
+        elif isinstance(term, list):
+            out += bytes([LIST_EXT]) + struct.pack(">I", len(term))
+            work.append(bytes([NIL_EXT]))
+            work.extend(reversed(term))
+        elif isinstance(term, tuple):
+            _tuple_head(out, term)
+            work.extend(reversed(term))
+        else:
+            _nest(out, term, 1)         # a leaf: whatever writes it recurses no further
+
+
+def _chars(out: bytearray, text: str) -> None:
+    out += bytes([LIST_EXT]) + struct.pack(">I", len(text))
+    for char in text:
+        _integer(out, ord(char))
+    out += bytes([NIL_EXT])
+
+
+def _tuple_head(out: bytearray, term: tuple) -> None:
+    if len(term) < 256:
+        out += bytes([SMALL_TUPLE_EXT, len(term)])
+    else:
+        out += bytes([LARGE_TUPLE_EXT]) + struct.pack(">I", len(term))

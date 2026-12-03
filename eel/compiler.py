@@ -12,8 +12,8 @@ import socket
 import subprocess
 import time
 
-from . import checks, etf, frontend, gen
-from .errors import EelError
+from . import checks, emit, etf, frontend, toolchain
+from .errors import CompilerBug, EelError, nesting_limit
 from .term import Atom, term_to_erlang
 
 ESCRIPT = pathlib.Path(__file__).parent / "eel_compile.escript"
@@ -30,7 +30,9 @@ _BUILDER_SOURCES = (
     "compiler.py",
     "frontend.py",
     "ir.py",
-    "gen.py",
+    "visit.py",
+    "analysis.py",
+    "emit.py",
     "forms.py",
     "checks.py",
     "etf.py",
@@ -47,20 +49,22 @@ _CACHE = pathlib.Path(
 
 def parse_source(source: str, path: str, name: str):
     """A source → IR; every error carries the `.eel` path."""
-    try:
-        module = frontend.parse_module(source, path, name)
-        checks.check(module)
-        return module
-    except EelError as e:
-        msg = str(e)
-        if not msg.startswith(f"{path}:"):
-            raise EelError(f"{path}:{msg}") from e
-        raise
+    with nesting_limit(path):
+        try:
+            module = frontend.parse_module(source, path, name)
+            checks.check(module)
+            return module
+        except EelError as e:
+            msg = str(e)
+            if not msg.startswith(f"{path}:"):
+                raise EelError(f"{path}:{msg}") from e
+            raise
 
 
 def compile_source(source: str, path: str, name: str) -> list:
     """A source → Erlang forms (Python values)."""
-    return gen.module_forms(parse_source(source, path, name))
+    with nesting_limit(path):
+        return emit.module_forms(parse_source(source, path, name))
 
 
 def module_name(relative_path: pathlib.PurePath) -> str:
@@ -113,25 +117,67 @@ def daemon_log() -> pathlib.Path:
     return _CACHE / f"compiler-{_install_key()}.log"
 
 
+def _daemon_pid() -> str | None:
+    """The pid the pid file names — None when there is no pid file."""
+    try:
+        return daemon_pid_file().read_text().strip()
+    except OSError:
+        return None
+
+
 class DaemonUnavailable(RuntimeError):
     """The daemon is unreachable — we may silently fall back to an in-process escript."""
+
+
+def _escript() -> str:
+    """The escript executable — the one lookup both compilers share."""
+    found = toolchain.find_escript()
+    if found is None:
+        raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
+    return found
+
+
+def _payload(reply: str) -> str:
+    """The text behind an ``OK …`` / ``ERR …`` reply: base64 of UTF-8."""
+    return base64.b64decode(reply.split(" ", 1)[1]).decode("utf-8").strip()
+
+
+def _error(text: str) -> EelError:
+    """The escript's text as an error: the generated Erlang being rejected is never
+    the user's fault."""
+    if "this is a compiler bug" in text:
+        return CompilerBug(text)
+    return EelError(text)
 
 
 class CompilerDaemon:
     """A background escript on a unix socket: it lives until asked to stop.
 
     The first `build` starts it, later commands (from other processes too)
-    reuse the Erlang VM already running.
+    reuse the Erlang VM already running. The daemon is detached — it outlives
+    the command that started it — and exits by itself after an idle period.
+
+    It serves one request at a time, so a reply can take long: a big build
+    compiles for more than a few seconds, and a second client waits for the
+    first one's job. The client waits for the reply (:attr:`timeout`) instead
+    of giving up — an impatient timeout made it compile everything again
+    in-process, beside the daemon still doing the same work.
     """
 
+    #: How long to wait for a reply. A daemon that died is known at once (the
+    #: socket closes); this only bounds the wait for one that is busy or hung.
+    timeout = 600.0
+
     def __init__(self) -> None:
-        self.timeout = 5.0
         self._proc: subprocess.Popen | None = None
 
     # --- transport ---
 
     def _connect(self) -> socket.socket:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except (AttributeError, OSError) as exc:  # a platform without unix sockets
+            raise DaemonUnavailable(str(exc)) from exc
         sock.settimeout(self.timeout)
         try:
             sock.connect(str(daemon_socket()))
@@ -161,14 +207,21 @@ class CompilerDaemon:
             sock.close()
         return b"".join(chunks).decode("utf-8").rstrip("\n")
 
-    @staticmethod
-    def _payload(reply: str) -> str:
-        return base64.b64decode(reply.split(" ", 1)[1]).decode("utf-8").strip()
-
     # --- control ---
 
+    @staticmethod
+    def available() -> bool:
+        """Whether this platform has unix sockets — the daemon's transport."""
+        return hasattr(socket, "AF_UNIX")
+
+    @classmethod
+    def fingerprint(cls) -> str:
+        """The escript's own source: a daemon of another build is restarted, never reused."""
+        return hashlib.sha1(ESCRIPT.read_bytes()).hexdigest()[:12]
+
     def ping(self) -> dict | None:
-        """``{"version": "2", "compiled": "5"}``, or None when the daemon does not answer."""
+        """``{"version": "2", "compiled": "5", "build": "…"}``, or None when the daemon
+        does not answer."""
         try:
             reply = self._request((Atom("ping"),))
         except DaemonUnavailable:
@@ -176,7 +229,7 @@ class CompilerDaemon:
         if not reply.startswith("OK"):
             return None
         info = {}
-        for chunk in self._payload(reply).split():
+        for chunk in _payload(reply).split():
             key, _, value = chunk.partition("=")
             info[key] = value
         return info
@@ -190,10 +243,12 @@ class CompilerDaemon:
             except FileNotFoundError:
                 pass
         with open(daemon_log(), "ab") as log:
-            # stdin is a pipe: when the parent dies it closes, and the escript exits by itself
+            # detached: no stdin pipe to tie the daemon to this process — it serves the
+            # next commands too, and exits by itself when none comes for a while
             self._proc = subprocess.Popen(
-                ["escript", str(ESCRIPT), "--daemon", str(daemon_socket()), str(daemon_pid_file())],
-                stdin=subprocess.PIPE,
+                [_escript(), str(ESCRIPT), "--daemon", str(daemon_socket()),
+                 str(daemon_pid_file()), self.fingerprint()],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 start_new_session=True,
@@ -213,13 +268,16 @@ class CompilerDaemon:
         """A live daemon of the right version — or start a new one."""
         info = self.ping()
         if info is not None and info.get("version") == str(PROTOCOL):
-            return info
-        if info is not None:  # a foreign protocol version — restart it
+            if info.get("build") == self.fingerprint():
+                return info
+        if info is not None:  # another protocol version or another escript — restart it
             self.stop()
         return self.start()
 
     def stop(self) -> bool:
-        """Ask the daemon to exit; remove the socket and the pid file."""
+        """Ask the daemon to exit. It removes its own socket and pid file; they are
+        removed here only when it did not — and no other daemon has taken its place."""
+        owner = _daemon_pid()
         stopped = False
         try:
             stopped = self._request((Atom("stop"),)) == "OK"
@@ -227,32 +285,31 @@ class CompilerDaemon:
             pass
         if self._proc is not None:
             try:
-                self._proc.stdin.close()      # close the pipe: the escript sees the parent is gone
-            except OSError:
-                pass
-            try:
-                self._proc.wait(timeout=5)
+                self._proc.wait(timeout=5)  # a daemon this process started: reap it
             except subprocess.TimeoutExpired:
                 self._proc.kill()
             self._proc = None
-        for path in (daemon_socket(), daemon_pid_file()):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        if _daemon_pid() == owner:  # nobody else's: the daemon left it behind, or never existed
+            for path in (daemon_socket(), daemon_pid_file()):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
         return stopped
 
-    def runtime(self, source: str, ebin: str) -> None:
-        """Compile the runtime module through the daemon."""
+    def runtime(self, source: str, ebin: str, *, autostart: bool = False) -> None:
+        """Compile the runtime module through the daemon (``autostart`` as in :meth:`compile`)."""
         if self.ping() is None:
-            raise DaemonUnavailable("compiler daemon is not running")
+            if not autostart:
+                raise DaemonUnavailable("compiler daemon is not running")
+            self.ensure()
         self._request((Atom("runtime"), source, ebin))
 
     def compile(self, forms_path: pathlib.Path, erl: bool, *, autostart: bool = False) -> None:
         """Compile a blob through the daemon.
 
-        ``autostart=False`` — the daemon is not started: it lives only as a child of the build
-        server (the lifetimes are tied); without it the caller builds in-process.
+        ``autostart`` — start the daemon when none is running (a build does); without it a
+        missing daemon is `DaemonUnavailable`, and the caller builds in-process.
         """
         if self.ping() is None:
             if not autostart:
@@ -264,7 +321,7 @@ class CompilerDaemon:
         if reply == "OK":
             return
         if reply.startswith("ERR "):
-            raise EelError(self._payload(reply))
+            raise _error(_payload(reply))
         raise DaemonUnavailable(f"unexpected compiler reply: {reply!r}")
 
 
@@ -278,7 +335,7 @@ class CompilerProcess:
     def _ensure(self) -> subprocess.Popen:
         if self._proc is None or self._proc.poll() is not None:
             self._proc = subprocess.Popen(
-                ["escript", str(ESCRIPT)],
+                [_escript(), str(ESCRIPT)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -314,7 +371,7 @@ class CompilerProcess:
         if reply == "OK":
             return
         if reply.startswith("ERR "):
-            raise EelError(CompilerDaemon._payload(reply))
+            raise _error(_payload(reply))
         raise EelError(f"unexpected compiler reply: {reply!r}")
 
     def close(self) -> None:
@@ -378,7 +435,9 @@ def _check_cross_module_calls(parsed: dict, entries: dict) -> None:
     for name, module in parsed.items():
         source_path = entries[name]["source"]
         for f in module.functions:
-            for record in gen.calls_of(f):
+            with nesting_limit(source_path):
+                records = emit.calls_of(f)
+            for record in records:
                 if record[0] == "call":
                     _, call, arity, line = record
                     for entry in module.imports.values():
@@ -412,7 +471,7 @@ def _compile_runtime(source: str, ebin: str, daemon: bool) -> None:
     """Compile `eel_rt.erl` into the project's ebin (the runtime is plain Erlang source)."""
     if daemon:
         try:
-            DAEMON.runtime(source, ebin)
+            DAEMON.runtime(source, ebin, autostart=True)  # the first build starts the daemon
             return
         except DaemonUnavailable:
             pass
@@ -484,7 +543,8 @@ def build(
     for name in modules:
         if name in changed:
             _, source_path, _ = sources[name]
-            forms = gen.module_forms(parsed[name])
+            with nesting_limit(str(source_path)):
+                forms = emit.module_forms(parsed[name])
             jobs.append((name, forms, str(source_path)))
             if dump_forms:
                 (artefacts / f"{name}.abstr").write_text(
@@ -508,9 +568,9 @@ def build(
         )
         if daemon:
             try:
-                DAEMON.compile(forms_path, erl)   # only if the server has already started it
+                DAEMON.compile(forms_path, erl, autostart=True)  # started on demand
             except DaemonUnavailable:
-                COMPILER.compile(forms_path, erl)  # no server — build inside the process
+                COMPILER.compile(forms_path, erl)  # no unix sockets — build inside the process
         else:
             COMPILER.compile(forms_path, erl)
 

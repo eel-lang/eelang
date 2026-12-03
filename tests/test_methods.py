@@ -13,7 +13,7 @@ from eel.compiler import compile_source
 from eel.errors import EelError
 from eel.term import Atom
 
-from platform_support import cli_build
+from platform_support import cli_build, needs_erl
 
 ERL = shutil.which("erl")
 
@@ -107,6 +107,7 @@ def test_unknown_method_is_compile_error():
         compile_source("def m(s):\n    s.lower(1)\n", "src/m.eel", "m")
 
 
+@needs_erl
 def test_methods_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     src = tmp / "src"
@@ -182,6 +183,7 @@ def test_items_in_comprehension_still_works():
     assert body[3][0][0] == Atom("m_generate")
 
 
+@needs_erl
 def test_join_rejects_non_strings():
     ebin = _build_join()
     out = subprocess.run(

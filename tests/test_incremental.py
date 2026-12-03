@@ -9,7 +9,10 @@ import pytest
 
 from eel import compiler
 
-from platform_support import build, cli_build
+from platform_support import build, cli_build, needs_escript
+
+
+pytestmark = needs_escript
 
 
 def _project(tmp_path: pathlib.Path, modules: dict[str, str]) -> pathlib.Path:

@@ -10,6 +10,8 @@ import tempfile
 
 import pytest
 
+from platform_support import needs_erl
+
 from eel.compiler import compile_source
 from eel.errors import EelError
 from eel.term import Atom
@@ -108,6 +110,7 @@ def test_errors():
             compile_source(source, "src/m.eel", "m")
 
 
+@needs_erl
 def test_semantics_in_erl():
     tmp = pathlib.Path(tempfile.mkdtemp())
     (tmp / "src").mkdir()

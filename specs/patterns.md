@@ -34,9 +34,9 @@ and checks) and the generator (forms).
 |---|---|
 | `name` (lowercase) | `{var, 'Name'}` — a new binding; on rebinding — `X@N` |
 | `_` | `{var, '_'}` |
-| `Ok`, `MyError` (capitalized) | `{atom, ok}`, `{atom, my_error}` — a literal, **not** a binding |
+| `Ok`, `MyError`, `MY_CONST` (capitalized) | `{atom, ok}`, `{atom, my_error}`, `{atom, my_const}` — a literal, **not** a binding |
 | `True`/`False`/`None` | `{atom, true}`/`{atom, false}`/`{atom, nil}` |
-| literal | `{integer, …}`, `{float, …}`, `{bin, …}` — strict (`=:=`): `case 1` does not match `1.0` |
+| literal | `{integer, …}`, `{float, …}`, `{bin, …}` — strict (`=:=`): `case 1` does not match `1.0`; a signed number is one literal: `case -1:` is `{integer, -1}` |
 | `(a, b)` | `{tuple, [A, B]}` |
 | `[h, *t]` | `{cons, H, T}`; `[a, b]` → `{cons, A, {cons, B, nil}}` |
 | `{"k": v}` | `{map, [{map_field_exact, <<"k">>, V}]}` — binary key |
@@ -57,14 +57,21 @@ and only exists inside `match receive():`; the name `Timeout` is reserved everyw
 - **Capitalized names never bind**: `Ok = f()` checks that `f()` returned the atom `ok` and
   binds nothing. The frontend reads CPython's capture `MatchAs` for `case Ok:` as a literal.
 - **The value** of an assignment is the RHS (Erlang's match evaluates to it).
-- **Or-patterns** bind names only if every alternative binds the same names.
+- **Or-patterns**: the alternatives must bind the same names — otherwise a compile error
+  (`or-pattern alternatives must bind the same names`). Each alternative is its own clause
+  with the same body and the same guard; a type pattern may be an alternative
+  (`case list() | tuple():`) and brings its own check into its clause.
 - **Literals are strict**: numbers of different types are different values.
 - **`*`** — one, at the end, lists only.
 - **Multi-subject**: `match x, y:` lowers to the pair `{X, Y}` (each subject computed once);
   `case 1, list():` → `{1, L} when is_list(L)`. `match (x, y):` behaves identically (the AST
   does not distinguish, and the semantics coincide).
-- **Bindings inside a branch do not leak**: after a mid-body branch only the live names
-  survive (the join, architecture.md §Generator).
+- **What survives a branch**: a name read after a branch must come out of every path — bound
+  before the branch or in every branch (a name bound by the pattern counts for its own
+  `case`); otherwise a compile error, `'x' is assigned only in some branches and may be
+  unbound after`. A name bound only in some branches and never read afterwards simply stays
+  in them (the join, architecture.md §Generator).
+- **The timeout**: `case Timeout(ms):` takes any expression, evaluated before the wait.
 
 ## The dictionary-target rewrite
 
