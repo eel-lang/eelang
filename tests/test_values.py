@@ -314,8 +314,8 @@ def test_cli_error_exit_code():
     (src / "bad.eel").write_text("def f():\n    for x in [1]:\n        x\n")
     r = cli_build(tmp, check=False)
     assert r.returncode == 1
-    # the source path relative to the project, in the platform's own spelling
-    assert r.stderr.startswith(f"eel: {pathlib.Path('src') / 'bad.eel'}:2:")
+    # the source path relative to the project, written as eel writes it everywhere: `src/bad.eel`
+    assert r.stderr.startswith("eel: src/bad.eel:2:")
     assert "Traceback" not in r.stderr
 
 

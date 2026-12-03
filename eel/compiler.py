@@ -510,7 +510,9 @@ def build(
     sources = {}
     for path in sorted(src.glob("**/*.eel")):
         rel = path.relative_to(src)
-        sources[module_name(rel)] = (path, path.relative_to(root), path.read_text())
+        # a module's path is written the same way on every platform: `src/a/b.eel`, as the
+        # stack traces and the error messages show it
+        sources[module_name(rel)] = (path, path.relative_to(root).as_posix(), path.read_text())
 
     modules = sorted(sources)
     current = {}
