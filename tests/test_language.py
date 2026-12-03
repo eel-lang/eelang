@@ -121,9 +121,9 @@ def test_type_pattern_alone():
     assert body[3][0][3][0][0][2][3][2] == Atom("is_integer")
 
 
-def test_single_branch_match_is_an_error():
-    with pytest.raises(EelError, match="use `Pattern = expr`"):
-        compile_source("def m(x):\n    match x:\n        case 1:\n            'one'\n", "src/m.eel", "m")
+def test_single_branch_match_is_valid():
+    forms = compile_source("def m(x):\n    match x:\n        case 1:\n            'one'\n", "src/m.eel", "m")
+    assert forms  # compiles to a one-clause Erlang case
 
 
 def test_capitalized_def_name_is_an_error():

@@ -206,7 +206,7 @@ compiler's), and each is covered by a test:
   `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generators, assignment expressions,
   keyword and star arguments, `is`/`is not`, `~`, the bitwise operators, comparison chains,
   `import *`, relative imports, annotations without a value, `async def`;
-- **patterns**: two branches for `match`, `case Timeout(ms):` only as the last clause of
+- **patterns**: one or more branches for `match`, `case Timeout(ms):` only as the last clause of
   `match receive():` and without a guard, no as-pattern or `**rest`, one trailing star in a
   sequence pattern, a star only for a lowercase name, new in this round: **or-patterns must bind
   the same names** (a capitalized name is an atom and binds nothing);

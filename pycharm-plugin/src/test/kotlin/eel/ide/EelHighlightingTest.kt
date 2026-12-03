@@ -551,10 +551,10 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
-    fun test_match_needs_two_branches() = checkEel(
+    fun test_a_single_branch_match_is_valid() = checkEel(
         """
         def f(x):
-            <error descr="match needs two or more branches — for a single pattern use `Pattern = expr`">match</error> x:
+            match x:
                 case 1:
                     2
         """,

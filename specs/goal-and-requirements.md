@@ -53,7 +53,7 @@ The first useful release is an eel → BEAM compiler for the language below.
   nothing), alternatives `p1 | p2`. The alternatives must bind the same names — each is
   its own clause with the same body — and a type pattern may be one of them. A single
   pattern is an assignment: `Pattern = expr`; a mismatch crashes the process (`badmatch`).
-  `match..case` requires two or more branches; `match x, y:` matches a pair of values
+  `match..case` takes one or more branches; `match x, y:` matches a pair of values
   against comma-separated case patterns (`case 1, list():`). No pattern matched —
   `case_clause`, the process dies ("let it crash").
 - **if/match are statements.** Last in a body they return the value of the executed branch;

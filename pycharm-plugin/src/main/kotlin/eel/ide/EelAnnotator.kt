@@ -575,11 +575,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     // ---- match ---------------------------------------------------------------------------------
 
     override fun visitPyMatchStatement(node: PyMatchStatement) {
-        // `match receive():` is a selective receive; for anything else one branch is an assignment
-        if (!node.subject.isReceive() && node.caseClauses.count { !it.pattern.isTimeout() } < 2) {
-            errorAtKeyword(node, PyTokenTypes.MATCH_KEYWORD,
-                "match needs two or more branches — for a single pattern use `Pattern = expr`")
-        }
+        // a single `case` is a valid match, like `Pattern = expr` — both forms are allowed
     }
 
     /**

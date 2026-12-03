@@ -601,11 +601,6 @@ def _match(node: ast.Match, toks: dict) -> ir.Match:
         )
     if after is None and not cases:
         raise EelError(f"{node.lineno}: match without case clauses")
-    if cases and len(cases) < 2 and not is_receive:
-        raise EelError(
-            f"{node.lineno}: match needs two or more branches — "
-            "for a single pattern use `Pattern = expr`"
-        )
     return ir.Match(subject=subject, cases=tuple(cases), after=after, line=node.lineno)
 
 

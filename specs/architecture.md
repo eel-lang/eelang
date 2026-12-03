@@ -54,8 +54,8 @@ A pattern binds names and checks the value: names (lowercase), `_`, literals, at
   pattern as a target is not valid Python, so the source is rewritten before parsing:
   `{"key": [x, y, z]} = data` → `__eel_match__({"key": [x, y, z]}, data)` (the marker name is
   reserved; line positions are preserved). A mismatch crashes the process with `badmatch`.
-- **`match..case` needs two or more branches**; a single branch is a compile error pointing at
-  `=`. `case` patterns: the same forms plus `|` alternatives and a guard (`case p if g:`).
+- **`match..case` takes one or more branches**. `case` patterns: the same forms plus `|`
+  alternatives and a guard (`case p if g:`).
   Python's parser reads dictionary patterns (`MatchMapping`) and sequence patterns natively —
   no rewrite inside `match`.
 - **`match x, y:`** matches a pair of values: the subjects become the tuple `{X, Y}` (each

@@ -9,7 +9,7 @@
   `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generators, assignment expressions,
   keyword and star arguments, `is`/`is not`, `~`, bitwise operators, comparison chains,
   `import *`, relative imports, annotations without a value
-- pattern rules: two branches for `match`, `case Timeout(ms):` as the last clause of
+- pattern rules: one or more branches for `match`, `case Timeout(ms):` as the last clause of
   `match receive():` only, no as-pattern or `**rest`, one trailing star, a star only for a
   lowercase name
 - atoms: capitalized names highlighted as predefined constants, and rejected as function,

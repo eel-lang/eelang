@@ -18,7 +18,7 @@ adds is what eel reads differently, and what eel does not have:
   `nonlocal`, `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generator and
   assignment expressions, keyword and star arguments, `is`, `is not`, `~` and the bitwise
   operators, comparison chains, `import *` and relative imports, annotation without a value;
-- pattern rules: `match` needs two branches, `case Timeout(ms):` only as the last clause of
+- pattern rules: `match` takes one or more branches, `case Timeout(ms):` only as the last clause of
   `match receive():`, no as-pattern, no `**rest`, one star at the end, a star only for a
   lowercase name;
 - atoms: a capitalized name is an atom literal, so it is highlighted as a predefined constant

@@ -15,13 +15,13 @@ and checks) and the generator (forms).
 
 ## Where patterns are allowed
 
-- **Assignment** `Pattern = expr` — the form for a single pattern: names, `_`, literals,
+- **Assignment** `Pattern = expr` — a form for a single pattern: names, `_`, literals,
   atoms, tuples, lists, dictionaries. Type patterns do not fit here (they bind nothing) and
   are `match`/`case` only. Valid Python parses as is; a dictionary
   target does not (Python: "cannot assign to dict literal"), so it is rewritten before
   parsing — see below.
-- **`match`/`case`** — two or more branches; the same pattern forms plus `|` alternatives and
-  a guard (`case p if g:`). A single branch is a compile error pointing at `=`.
+- **`match`/`case`** — one or more branches; the same pattern forms plus `|` alternatives and
+  a guard (`case p if g:`). A single branch is allowed — a one-clause case.
 - **`match x, y:`** — the subjects are a pair; comma-separated `case` patterns match it
   element-wise.
 - **Function parameters and comprehension targets** — irrefutable patterns (a name; a
