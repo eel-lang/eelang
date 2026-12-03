@@ -1,20 +1,28 @@
 package eel.ide
 
+import com.intellij.lang.ASTNode
 import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.Annotator
 import com.intellij.lang.annotation.HighlightSeverity
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
+import com.intellij.psi.impl.source.tree.TreeUtil
+import com.intellij.psi.templateLanguages.OuterLanguageElement
+import com.intellij.psi.tree.IElementType
 import com.intellij.psi.util.PsiTreeUtil
+import com.jetbrains.python.PyTokenTypes
 import com.jetbrains.python.highlighting.PyHighlighter
 import com.jetbrains.python.psi.PyAnnotation
 import com.jetbrains.python.psi.PyAsPattern
-import com.jetbrains.python.psi.PyBinaryExpression
+import com.jetbrains.python.psi.PyAssertStatement
 import com.jetbrains.python.psi.PyAssignmentExpression
 import com.jetbrains.python.psi.PyAssignmentStatement
 import com.jetbrains.python.psi.PyAugAssignmentStatement
+import com.jetbrains.python.psi.PyBinaryExpression
 import com.jetbrains.python.psi.PyBoolLiteralExpression
 import com.jetbrains.python.psi.PyCallExpression
+import com.jetbrains.python.psi.PyCapturePattern
 import com.jetbrains.python.psi.PyCaseClause
 import com.jetbrains.python.psi.PyClass
 import com.jetbrains.python.psi.PyClassPattern
@@ -40,26 +48,29 @@ import com.jetbrains.python.psi.PyKeywordPattern
 import com.jetbrains.python.psi.PyLambdaExpression
 import com.jetbrains.python.psi.PyListCompExpression
 import com.jetbrains.python.psi.PyListLiteralExpression
+import com.jetbrains.python.psi.PyLiteralPattern
 import com.jetbrains.python.psi.PyMatchStatement
 import com.jetbrains.python.psi.PyNoneLiteralExpression
 import com.jetbrains.python.psi.PyNonlocalStatement
 import com.jetbrains.python.psi.PyNumericLiteralExpression
 import com.jetbrains.python.psi.PyParameterList
 import com.jetbrains.python.psi.PyParenthesizedExpression
-import com.jetbrains.python.psi.PyPatternArgumentList
 import com.jetbrains.python.psi.PyPattern
+import com.jetbrains.python.psi.PyPatternArgumentList
 import com.jetbrains.python.psi.PyPrefixExpression
+import com.jetbrains.python.psi.PyQualifiedExpression
 import com.jetbrains.python.psi.PyRaiseStatement
 import com.jetbrains.python.psi.PyReferenceExpression
+import com.jetbrains.python.psi.PyReturnStatement
 import com.jetbrains.python.psi.PySequencePattern
 import com.jetbrains.python.psi.PySetCompExpression
-import com.jetbrains.python.psi.PyReturnStatement
 import com.jetbrains.python.psi.PySetLiteralExpression
 import com.jetbrains.python.psi.PySingleStarPattern
+import com.jetbrains.python.psi.PySliceItem
+import com.jetbrains.python.psi.PyStarArgument
 import com.jetbrains.python.psi.PyStarExpression
 import com.jetbrains.python.psi.PyStatement
 import com.jetbrains.python.psi.PyStatementList
-import com.jetbrains.python.psi.PySliceItem
 import com.jetbrains.python.psi.PyStatementPart
 import com.jetbrains.python.psi.PyStringLiteralExpression
 import com.jetbrains.python.psi.PySubscriptionExpression
@@ -70,12 +81,11 @@ import com.jetbrains.python.psi.PyValuePattern
 import com.jetbrains.python.psi.PyWhileStatement
 import com.jetbrains.python.psi.PyWithStatement
 import com.jetbrains.python.psi.PyYieldExpression
-import com.jetbrains.python.psi.PyAssertStatement
 
 /**
  * The eel rules that need no project: the syntax eel does not have, the shape of a pattern,
  * and the atoms. Everything else is the Python plugin's own checking — it is not told about eel,
- * except for the two annotators that read eel wrongly (see [EelVisitorFilter]).
+ * except for the one annotator error [EelHighlightInfoFilter] drops.
  *
  * Registered for Python, so it reaches `.eel` files and notebook cells alike; [isEel] decides.
  */
@@ -85,24 +95,39 @@ class EelAnnotator : Annotator {
         if (file == null || !file.isEel()) return
 
         val visitor = Visitor(holder)
-        if (file.isEelModule() && element is PyStatement && element.isModuleLevelStatement()) {
+        if (file.isEelModule() && element is PyStatement && element.parent is PyFile) {
             visitor.checkModuleStatement(element)
         }
         element.accept(visitor)
     }
 }
 
-private fun PyStatement.isModuleLevelStatement(): Boolean =
-    parent is PyStatementList && parent.parent is PyFile
-
 private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor() {
     private fun error(element: PsiElement, message: String) {
         holder.newAnnotation(HighlightSeverity.ERROR, message).range(element).create()
     }
 
-    /** The first token of a statement — its keyword — rather than the whole statement. */
-    private fun errorAtKeyword(statement: PsiElement, message: String) =
-        error(statement.firstChild ?: statement, message)
+    /**
+     * An error on a keyword. A keyword is a token, not a PSI element: the range comes from the
+     * first leaf of that token type, which is the statement's own keyword — a nested one of the
+     * same type comes later in the text.
+     */
+    private fun errorAtKeyword(statement: PsiElement, type: IElementType, message: String) =
+        errorAt(statement.node.findLeaf(type), statement, message)
+
+    /** An error on the first token of a statement — for the ones that do not start with a keyword. */
+    private fun errorAtFirstToken(statement: PsiElement, message: String) =
+        errorAt(TreeUtil.findFirstLeaf(statement.node), statement, message)
+
+    private fun errorAt(leaf: ASTNode?, fallback: PsiElement, message: String) {
+        if (leaf == null) {
+            error(fallback, message)
+            return
+        }
+        holder.newAnnotation(HighlightSeverity.ERROR, message)
+            .range(TextRange.from(leaf.startOffset, leaf.textLength))
+            .create()
+    }
 
     // ---- atoms ---------------------------------------------------------------------------------
 
@@ -120,12 +145,22 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
                 }
                 EelNames.MATCH_MARKER -> error(node, "'__eel_match__' is reserved by the compiler")
             }
-        } else if (node.parent !is PyCallExpression && node.parent !is PyDecorator &&
-                   node.parent !is PyReferenceExpression && node.parent !is PyAssignmentStatement &&
-                   node.containingAnnotation() == null
-        ) {
+        } else if (!node.isAllowedQualifiedUse()) {
             error(node, "attribute access is not supported in eel — call a method instead")
         }
+    }
+
+    /**
+     * `module.function` reads as a call, a decorator, an import or an annotation. Anything else —
+     * reading an attribute off a value — eel does not have: there are calls to methods of stdlib
+     * values, and nothing else.
+     */
+    private fun PyReferenceExpression.isAllowedQualifiedUse(): Boolean {
+        val parent = parent
+        return parent is PyCallExpression || parent is PyDecorator || parent is PyReferenceExpression ||
+            parent is PyAssignmentStatement || parent is PyAugAssignmentStatement ||
+            PsiTreeUtil.getParentOfType(this, PyImportStatementBase::class.java) != null ||
+            containingAnnotation() != null
     }
 
     override fun visitPyTargetExpression(node: PyTargetExpression) {
@@ -139,46 +174,49 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     // ---- statements eel does not have ----------------------------------------------------------
 
     override fun visitPyForStatement(node: PyForStatement) =
-        errorAtKeyword(node, "loop for is forbidden — eel has no mutation")
+        errorAtKeyword(node, PyTokenTypes.FOR_KEYWORD, "loop for is forbidden — eel has no mutation")
 
     override fun visitPyWhileStatement(node: PyWhileStatement) =
-        errorAtKeyword(node, "loop while is forbidden — eel has no mutation")
+        errorAtKeyword(node, PyTokenTypes.WHILE_KEYWORD, "loop while is forbidden — eel has no mutation")
 
     override fun visitPyClass(node: PyClass) =
-        errorAtKeyword(node, "classes are not supported — eel has no types")
+        errorAtKeyword(node, PyTokenTypes.CLASS_KEYWORD, "classes are not supported — eel has no types")
 
-    override fun visitPyDelStatement(node: PyDelStatement) = errorAtKeyword(node, "del is forbidden")
+    override fun visitPyDelStatement(node: PyDelStatement) =
+        errorAtKeyword(node, PyTokenTypes.DEL_KEYWORD, "del is forbidden")
 
     override fun visitPyTryExceptStatement(node: PyTryExceptStatement) =
-        errorAtKeyword(node, "exceptions are not supported in eel")
+        errorAtKeyword(node, PyTokenTypes.TRY_KEYWORD, "exceptions are not supported in eel")
 
     override fun visitPyWithStatement(node: PyWithStatement) =
-        errorAtKeyword(node, "'with' is not supported in eel")
+        errorAtKeyword(node, PyTokenTypes.WITH_KEYWORD, "'with' is not supported in eel")
 
     override fun visitPyGlobalStatement(node: PyGlobalStatement) =
-        errorAtKeyword(node, "'global' is not supported in eel — eel has no mutation")
+        errorAtKeyword(node, PyTokenTypes.GLOBAL_KEYWORD, "'global' is not supported in eel — eel has no mutation")
 
     override fun visitPyNonlocalStatement(node: PyNonlocalStatement) =
-        errorAtKeyword(node, "'nonlocal' is not supported in eel — eel has no mutation")
+        errorAtKeyword(node, PyTokenTypes.NONLOCAL_KEYWORD, "'nonlocal' is not supported in eel — eel has no mutation")
 
     override fun visitPyAssertStatement(node: PyAssertStatement) =
-        errorAtKeyword(node, "assert is not supported in eel")
+        errorAtKeyword(node, PyTokenTypes.ASSERT_KEYWORD, "assert is not supported in eel")
 
     override fun visitPyRaiseStatement(node: PyRaiseStatement) =
-        errorAtKeyword(node, "raise is not supported in eel — eel has no exceptions")
+        errorAtKeyword(node, PyTokenTypes.RAISE_KEYWORD, "raise is not supported in eel — eel has no exceptions")
 
     override fun visitPyYieldExpression(node: PyYieldExpression) =
-        errorAtKeyword(node, "yield is not supported in eel")
+        errorAtKeyword(node, PyTokenTypes.YIELD_KEYWORD, "yield is not supported in eel")
 
     override fun visitPyReturnStatement(node: PyReturnStatement) {
         // the value of a body is its last expression; `return` only spells that out
-        if (!node.isInTailPosition()) errorAtKeyword(node, "return is allowed only in tail position")
+        if (!node.isInTailPosition()) {
+            errorAtKeyword(node, PyTokenTypes.RETURN_KEYWORD, "return is allowed only in tail position")
+        }
     }
 
     fun checkModuleStatement(statement: PyStatement) {
         when (statement) {
             is PyFunction, is PyImportStatementBase, is PyClass -> return
-            else -> errorAtKeyword(statement, "only def/from…import/import are allowed at the top level")
+            else -> errorAtFirstToken(statement, "only def/from…import/import are allowed at the top level")
         }
     }
 
@@ -205,7 +243,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     override fun visitPyAugAssignmentStatement(node: PyAugAssignmentStatement) {
         val operation = node.operation
         if (operation?.text == "|=") {
-            if (node.target !is PyTargetExpression) error(node.target, "|= is only allowed on a name")
+            if (!node.target.isPlainName()) error(node.target, "|= is only allowed on a name")
         } else {
             error(operation ?: node, "mutating assignment ${operation?.text ?: ""} is not supported")
         }
@@ -226,8 +264,8 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     private fun checkPattern(target: PyExpression?, starNeedsLowercase: Boolean) {
         when (target) {
             is PyParenthesizedExpression -> checkPattern(target.containedExpression, starNeedsLowercase)
-            // PyTargetExpression is a PyReferenceExpression too
-            is PyReferenceExpression -> if (target.isQualified) {
+            // PyTargetExpression is not a PyReferenceExpression, but both are PyQualifiedExpression
+            is PyQualifiedExpression -> if (target.isQualified) {
                 error(target, "unsupported assignment target (index/attribute)")
             }
             is PyTupleExpression -> checkItems(target.elements, starNeedsLowercase)
@@ -250,9 +288,9 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
         for (item in items) {
             if (item is PyStarExpression) {
                 val operand = item.expression
-                if (operand !is PyTargetExpression && operand !is PyReferenceExpression) {
+                if (!operand.isPlainName()) {
                     error(item, "star is only allowed for a lowercase name")
-                } else if (starNeedsLowercase && EelNames.isAtom(operand.name)) {
+                } else if (starNeedsLowercase && EelNames.isAtom(operand?.name)) {
                     error(item, "star is only allowed for a lowercase name")
                 }
             } else {
@@ -282,7 +320,8 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     }
 
     override fun visitPyPrefixExpression(node: PyPrefixExpression) {
-        if (node.psiOperator?.text == "~") error(node, "operator ~ is not supported in eel")
+        val operator = node.psiOperator
+        if (operator?.text == "~") error(operator, "operator ~ is not supported in eel")
     }
 
     override fun visitPyCallExpression(node: PyCallExpression) {
@@ -295,14 +334,13 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
             error(node, "capitalized names are atoms — they take no arguments")
         }
         for (argument in node.arguments) {
-            when (argument) {
-                is PyKeywordArgument -> error(
+            when {
+                argument is PyKeywordArgument -> error(
                     argument,
-                    if (callee is PyReferenceExpression && callee.isQualified) "named method arguments are not supported"
+                    if (callee is PyQualifiedExpression && callee.isQualified) "named method arguments are not supported"
                     else "named arguments are not supported",
                 )
-                is PyStarExpression, is PyDoubleStarExpression ->
-                    error(argument, "star arguments are not supported in eel")
+                argument is PyStarArgument -> error(argument, "star arguments are not supported in eel")
                 else -> Unit
             }
         }
@@ -333,8 +371,10 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     override fun visitPyEllipsisLiteralExpression(node: PyEllipsisLiteralExpression) =
         error(node, "ellipsis is not supported in eel")
 
-    override fun visitPyDoubleStarExpression(node: PyDoubleStarExpression) =
-        error(node, "star arguments are not supported in eel")
+    override fun visitPyDoubleStarExpression(node: PyDoubleStarExpression) {
+        // `g(**xs)` spells its stars as a star argument; what is left is `{**d}`
+        if (node.parent !is PyStarArgument) error(node, "dict unpacking is not supported")
+    }
 
     // ---- imports, functions, decorators --------------------------------------------------------
 
@@ -350,7 +390,7 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
         } else if (EelNames.isAtom(name)) {
             error(node.nameIdentifier ?: node, "capitalized names are atoms — a function name is lowercase")
         }
-        if (node.isAsync) errorAtKeyword(node, "async functions are not supported in eel")
+        if (node.isAsync) errorAtKeyword(node, PyTokenTypes.ASYNC_KEYWORD, "async functions are not supported in eel")
         checkParameters(node.parameterList)
         node.decoratorList?.decorators?.forEach { checkDecorator(it) }
     }
@@ -397,7 +437,25 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
     override fun visitPyMatchStatement(node: PyMatchStatement) {
         // `match receive():` is a selective receive; for anything else one branch is an assignment
         if (!node.subject.isReceive() && node.caseClauses.count { !it.pattern.isTimeout() } < 2) {
-            errorAtKeyword(node, "match needs two or more branches — for a single pattern use `Pattern = expr`")
+            errorAtKeyword(node, PyTokenTypes.MATCH_KEYWORD,
+                "match needs two or more branches — for a single pattern use `Pattern = expr`")
+        }
+    }
+
+    /**
+     * `case Timeout(ms):` — the guard belongs to the clause, not to the pattern, and an
+     * annotation's range must lie inside the element being annotated: it is reported here.
+     */
+    override fun visitPyCaseClause(node: PyCaseClause) {
+        if (!node.pattern.isTimeout()) return
+        val guard = node.guardCondition ?: return
+        val keyword = node.node.findLeaf(PyTokenTypes.IF_KEYWORD)
+        if (keyword == null) {
+            error(guard, "the Timeout clause takes no guard")
+        } else {
+            holder.newAnnotation(HighlightSeverity.ERROR, "the Timeout clause takes no guard")
+                .range(TextRange(keyword.startOffset, guard.textRange.endOffset))
+                .create()
         }
     }
 
@@ -428,11 +486,10 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
             return
         }
         if (match.caseClauses.lastOrNull() !== clause) error(name, "the Timeout clause must be the last one")
-        clause.guardCondition?.let { error(it, "the Timeout clause takes no guard") }
         val positional = pattern.argumentList.patterns
         if (positional.size != 1 || pattern.argumentList.keywordPatterns().isNotEmpty()) {
             error(name, "Timeout takes exactly one positional argument (milliseconds)")
-        } else if (positional[0] !is PyValuePattern) {
+        } else if (!positional[0].isTimeoutMilliseconds()) {
             error(positional[0], "Timeout expects a value in milliseconds")
         }
     }
@@ -452,6 +509,26 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
 }
 
 // ---- helpers ------------------------------------------------------------------------------------
+
+/** The first leaf of [type] in the subtree, in document order: a keyword is a token, not an element. */
+private fun ASTNode.findLeaf(type: IElementType): ASTNode? {
+    var child = firstChildNode
+    while (child != null) {
+        if (child.elementType == type) return child
+        child.findLeaf(type)?.let { return it }
+        child = child.treeNext
+    }
+    return null
+}
+
+/** A bare lowercase name: neither an attribute, nor a subscript, nor an atom. */
+private fun PyExpression?.isPlainName(): Boolean =
+    this is PyQualifiedExpression && !isQualified && !EelNames.isAtom(referencedName)
+
+/** `Timeout(100)`, or `Timeout(ms)` — a name is read as a value, not captured. */
+private fun PyPattern.isTimeoutMilliseconds(): Boolean =
+    this is PyLiteralPattern || this is PyValuePattern ||
+        (this is PyCapturePattern && getTarget().name?.let { it == it.lowercase() } == true)
 
 internal fun PyReferenceExpression.isClassNameOfPattern(): Boolean =
     PsiTreeUtil.getParentOfType(this, PyClassPattern::class.java)?.classNameReference === this
@@ -474,13 +551,32 @@ private fun PyPattern?.isTimeout(): Boolean =
  * tail position — a function's, or a branch of a trailing `if`/`match`. A notebook cell is a body too.
  */
 private fun PyStatement.isInTailPosition(): Boolean {
-    val list = parent as? PyStatementList ?: return false
+    val owner = parent
+    // top-level statements are direct children of the file — only a notebook cell is a body there
+    if (owner is PyFile) return owner.isEel() && !owner.isEelModule() && isLastOfCell()
+    val list = owner as? PyStatementList ?: return false
     if (list.statements.lastOrNull() !== this) return false
-    return when (val owner = list.parent) {
+    return when (val part = list.parent) {
         is PyFunction -> true
-        is PyFile -> owner.isEel() && !owner.isEelModule()
-        is PyStatementPart -> (owner as? PyStatement)?.isInTailPosition() == true
-        is PyCaseClause -> (owner.parent as? PyMatchStatement)?.isInTailPosition() == true
+        // a case clause is a statement part too, so it comes first
+        is PyCaseClause -> (part.parent as? PyMatchStatement)?.isInTailPosition() == true
+        is PyStatementPart -> (part.parent as? PyStatement)?.isInTailPosition() == true
         else -> false
     }
+}
+
+/**
+ * A notebook is one file of cells, the cells separated by outer-language elements (`#%%`): the
+ * last statement before one of them is the last statement of its cell.
+ */
+private fun PyStatement.isLastOfCell(): Boolean {
+    var sibling: PsiElement? = nextSibling
+    while (sibling != null) {
+        when {
+            sibling is PyStatement -> return false
+            sibling is OuterLanguageElement -> return true
+            else -> sibling = sibling.nextSibling
+        }
+    }
+    return true
 }

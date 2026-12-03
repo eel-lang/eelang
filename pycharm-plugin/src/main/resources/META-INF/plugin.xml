@@ -27,7 +27,11 @@
         <!-- the rest is registered for Python, so it reaches .eel files and notebook cells alike;
              each extension asks isEel() before it does anything -->
         <annotator language="Python" implementationClass="eel.ide.EelAnnotator"/>
-        <python.inspectionExtension implementationClass="eel.ide.EelInspectionExtension"/>
-        <python.visitorFilter language="Eel" implementationClass="eel.ide.EelVisitorFilter"/>
+        <daemon.highlightInfoFilter implementation="eel.ide.EelHighlightInfoFilter"/>
+    </extensions>
+
+    <!-- the Python extension points live in the Pythonid namespace, not in com.intellij -->
+    <extensions defaultExtensionNs="Pythonid">
+        <inspectionExtension implementation="eel.ide.EelInspectionExtension"/>
     </extensions>
 </idea-plugin>

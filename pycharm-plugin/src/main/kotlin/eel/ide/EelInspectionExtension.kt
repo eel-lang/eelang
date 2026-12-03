@@ -8,10 +8,7 @@ import com.jetbrains.python.psi.PyElement
 import com.jetbrains.python.psi.PyExpressionStatement
 import com.jetbrains.python.psi.PyImportStatementBase
 import com.jetbrains.python.psi.PyQualifiedExpression
-import com.jetbrains.python.psi.PyStatement
 import com.jetbrains.python.psi.PyReferenceExpression
-import com.jetbrains.python.psi.PyStatementList
-import com.jetbrains.python.psi.PyTargetExpression
 import com.jetbrains.python.psi.types.TypeEvalContext
 
 /**
@@ -19,7 +16,8 @@ import com.jetbrains.python.psi.types.TypeEvalContext
  *
  * Python resolves, and eel names a few things nothing in the file defines: the atoms, the runtime
  * functions, and the imports (they name Erlang modules, `from lists import reverse`, or eel ones).
- * Python also treats the last expression of a body as a discarded value — in eel it is the value.
+ * Python also lints what eel does not: a discarded value, an unused binding, a rebinding — the
+ * compiler compiles with `nowarn_unused_vars` and says nothing about either.
  */
 class EelInspectionExtension : PyInspectionExtension() {
     override fun ignoreUnresolvedReference(element: PyElement, reference: PsiReference, context: TypeEvalContext): Boolean {
@@ -34,24 +32,21 @@ class EelInspectionExtension : PyInspectionExtension() {
         return PsiTreeUtil.getParentOfType(element, PyImportStatementBase::class.java) != null
     }
 
-    /** The last expression of a body is its value, not a statement without effect. */
+    /**
+     * A discarded value is not a mistake in eel: the last expression of a body is its value, and
+     * a statement before it computes a value the language lets go.
+     */
     override fun ignoreNoEffectStatement(statement: PyExpressionStatement): Boolean =
-        statement.containingFile.isEel() && statement.isTrailingValue()
+        statement.containingFile.isEel()
 
-    /** `def f(): x = 5` returns 5: a trailing assignment is the value of the body. */
-    override fun ignoreUnused(element: PsiElement, context: TypeEvalContext): Boolean {
-        val statement = PsiTreeUtil.getParentOfType(element, PyStatement::class.java, false) ?: return false
-        if (!statement.containingFile.isEel()) return false
-        // `case Ok:` is a literal atom in eel, not a captured variable that went unused
-        if (EelNames.isAtom((element as? PyTargetExpression)?.name)) return true
-        return statement.isTrailingValue()
-    }
+    /**
+     * A binding that is not read afterwards is not a mistake in eel: the compiler compiles with
+     * `nowarn_unused_vars`, a trailing assignment is the body's value, and `Ok = f()` is a value
+     * check rather than a binding at all.
+     */
+    override fun ignoreUnused(element: PsiElement, context: TypeEvalContext): Boolean =
+        element.containingFile?.isEel() == true
 
     /** `x = x + 1` is a rebinding: shadowing a name is how the language works. */
     override fun ignoreShadowed(element: PsiElement): Boolean = element.containingFile?.isEel() == true
-}
-
-private fun PyStatement.isTrailingValue(): Boolean {
-    val list = parent as? PyStatementList ?: return false
-    return list.statements.lastOrNull() === this
 }

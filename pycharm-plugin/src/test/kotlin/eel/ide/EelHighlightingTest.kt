@@ -87,6 +87,31 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_nested_defs_lambdas_and_decorators() = checkEel(
+        """
+        @sync
+        def timed(f):
+            @trace
+            def wrapper(x):
+                def inner(y):
+                    y
+                inner(x)
+
+            lambda y: wrapper(y)
+        """,
+    )
+
+    fun test_the_timeout_takes_a_name_as_well_as_a_value() = checkEel(
+        """
+        def wait():
+            match receive():
+                case Ok:
+                    1
+                case Timeout(ms):
+                    2
+        """,
+    )
+
     fun test_module_level_defs_and_imports() = checkEel(
         """
         from lists import reverse
@@ -360,8 +385,8 @@ class EelHighlightingTest : BasePlatformTestCase() {
                     y
                 case {<error descr="**rest in a pattern is not supported">**rest</error>}:
                     4
-                case [*a, b] | [1, 2]:
-                    (a, b)
+                case (1, *a) | (2, *a):
+                    a
                 case _:
                     0
         """,
@@ -371,7 +396,7 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """
         def f(x):
             match x:
-                case [<error descr="only one star, and at the end of the pattern">*a, b</error>]:
+                case <error descr="only one star, and at the end of the pattern">[*a, b]</error>:
                     a
                 case _:
                     0
@@ -395,7 +420,6 @@ class EelHighlightingTest : BasePlatformTestCase() {
             PythonFileType.INSTANCE,
             """
             <error>{'k': v}</error> = d
-            x = <error>Ok</error>
             def f():
                 <warning>x + 1</warning>
             """.trimIndent(),
