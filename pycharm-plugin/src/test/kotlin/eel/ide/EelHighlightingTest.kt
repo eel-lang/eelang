@@ -560,6 +560,16 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_an_atom_key_in_a_literal_and_a_single_branch_match() = checkEel(
+        """
+        def f():
+            d = {Info: 42}
+            match d:
+                case {Info: x}:
+                    x
+        """,
+    )
+
     fun test_timeout_belongs_to_receive() = checkEel(
         """
         def f(x):
