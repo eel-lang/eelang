@@ -56,6 +56,8 @@ _COMPARE = {"Lt": "lt", "LtE": "le", "Gt": "gt", "GtE": "ge"}
 _COMPARISONS = set(_COMPARE) | {"Eq", "NotEq"}
 _RUNTIME = {"FloorDiv": "floordiv", "Mod": "mod", "Pow": "pow"}
 _GUARD_BINOPS = {"Add", "Sub", "Mult", "Div", "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE"}
+#: How an operator is written in eel — for the errors that talk about it.
+_OP_SOURCE = {**_OP_SYMBOL, "Mod": "%", "FloorDiv": "//", "Pow": "**"}
 _LITERALS = (ir.Int, ir.Float, ir.String, ir.AtomLit, ir.Bool, ir.Nil)
 
 _TYPE_GUARDS = {
@@ -1002,8 +1004,8 @@ def check_guard(expr) -> None:
     if isinstance(expr, ir.BinOp):
         if expr.op not in _GUARD_BINOPS:
             raise EelError(
-                f"{expr.line}: `{expr.op.lower()}` is not allowed in a guard — "
-                "move the computation into the branch body"
+                f"{expr.line}: `{_OP_SOURCE.get(expr.op, expr.op.lower())}` is not allowed "
+                "in a guard — move the computation into the branch body"
             )
         check_guard(expr.left)
         check_guard(expr.right)

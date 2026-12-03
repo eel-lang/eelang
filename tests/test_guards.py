@@ -12,6 +12,8 @@ a list, values of different types crash. That difference is a documented deviati
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from eel.compiler import compile_source
@@ -311,9 +313,9 @@ def test_what_a_guard_may_not_do():
     for guard, message in [
         ("f(x)", "a guard cannot compute"),
         ("len(x)", "a guard cannot compute"),
-        ("x % 2 == 0", "`mod` is not allowed in a guard"),
-        ("x // 2 == 0", "`floordiv` is not allowed in a guard"),
-        ("x ** 2 > 0", "`pow` is not allowed in a guard"),
+        ("x % 2 == 0", "`%` is not allowed in a guard"),
+        ("x // 2 == 0", "`//` is not allowed in a guard"),
+        ("x ** 2 > 0", "`**` is not allowed in a guard"),
         ("1 in x", "a guard cannot compute"),
         ("x[0] > 0", "a guard cannot compute"),
         ("x if x else 0", "a guard cannot compute"),
@@ -322,7 +324,7 @@ def test_what_a_guard_may_not_do():
         ("not f(x)", "a guard cannot compute"),
     ]:
         source = f"def f(x):\n    match x:\n        case y if {guard}:\n            1\n        case _:\n            0\n"
-        with pytest.raises(EelError, match=message):
+        with pytest.raises(EelError, match=re.escape(message)):
             compile_source(source, "src/m.eel", "m"), guard
 
 

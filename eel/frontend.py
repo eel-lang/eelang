@@ -346,7 +346,7 @@ def _function_name(node: ast.FunctionDef) -> str:
             f"{node.lineno}: capitalized names are atoms — a function name is lowercase"
         )
     if node.name == "receive":
-        raise EelError(f"{node.lineno}: 'receive' is reserved by the compiler")
+        raise EelError(f"{node.lineno}: name {node.name!r} is reserved by the compiler")
     return node.name
 
 
