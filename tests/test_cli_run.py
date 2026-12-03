@@ -24,8 +24,10 @@ def _project(files: dict) -> pathlib.Path:
 
 
 def _cli(*args, stdin: str | None = None, check: bool = True):
+    # only `build` and `run` compile, so only they take the platform's build flags
+    flags = BUILD_FLAGS if args and args[0] in ("build", "run") else []
     return subprocess.run(
-        [sys.executable, "-m", "eel", *args, *BUILD_FLAGS],
+        [sys.executable, "-m", "eel", *args, *flags],
         cwd=ROOT, capture_output=True, text=True, input=stdin, check=check,
     )
 
@@ -90,6 +92,7 @@ def test_a_directory_without_src_is_an_error(tmp_path):
 
 
 @pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill cannot send SIGINT to a console process on Windows")
 def test_shell_sigint_interrupts_the_cell_and_survives():
     import os
     import signal
