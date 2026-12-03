@@ -50,6 +50,12 @@ def main(argv: list[str] | None = None) -> int:
 
     k = sub.add_parser("install-kernel", help="register the eel kernelspec for Jupyter")
     k.add_argument("action", nargs="?", choices=["install"], default="install")
+    k.add_argument(
+        "--prefix",
+        default=None,
+        help="install into this environment (<prefix>/share/jupyter/kernels) instead of "
+             "the user's Jupyter data directory",
+    )
 
     d = sub.add_parser("daemon", help="the compiler daemon (start|stop|status)")
     d.add_argument("action", choices=["start", "stop", "status"])
@@ -62,20 +68,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "shell":
         return _shell(args)
     if args.command == "install-kernel":
-        return _install_kernel()
+        return _install_kernel(args.prefix)
     if args.command == "daemon":
         return _daemon(args.action)
     return 1
 
 
-def _install_kernel() -> int:
+def _install_kernel(prefix: str | None = None) -> int:
     """Write the kernelspec so `jupyter notebook` offers the Eel kernel."""
     try:
         from .kernel import install_kernelspec
     except ImportError as exc:  # ipykernel/jupyter_core are optional
         print(f"eel: {exc} — pip install ipykernel", file=sys.stderr)
         return 1
-    print(f"kernelspec: {install_kernelspec()}")
+    print(f"kernelspec: {install_kernelspec(prefix)}")
     return 0
 
 

@@ -11,7 +11,9 @@ adds is what eel reads differently, and what eel does not have:
   side by side with `.py` files;
 - in a Jupyter notebook run by the eel kernel (`metadata.kernelspec.name == "eel"`, which
   `python -m eel install-kernel` writes) the cells are eel too — a notebook of another kernel is
-  plain Python;
+  plain Python. PyCharm lists the kernels of the `jupyter lab` server it starts in the project
+  interpreter, so if "Eel" does not appear, install it into that environment:
+  `python -m eel install-kernel --prefix <venv>`;
 - errors for the syntax eel forbids: `for`/`while`, `class`, `del`, `try`, `with`, `global`,
   `nonlocal`, `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generator and
   assignment expressions, keyword and star arguments, `is`, `is not`, `~` and the bitwise

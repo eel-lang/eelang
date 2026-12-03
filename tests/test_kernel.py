@@ -176,6 +176,26 @@ def test_interrupt_with_no_cell_running_is_harmless(runner):
     assert runner.run("1 + 1")[2] == "2"
 
 
+def test_install_kernel_into_an_environment_puts_it_where_that_environment_reads(tmp_path):
+    """`--prefix ENV` writes `<env>/share/jupyter/kernels/eel` — the location a Jupyter server
+    started in that environment always reads, which is how a kernel reaches PyCharm."""
+    pytest.importorskip("jupyter_client")
+    import json
+
+    from jupyter_client.kernelspec import KernelSpecManager
+
+    from eel.kernel import install_kernelspec
+
+    directory = install_kernelspec(prefix=tmp_path)
+    assert directory == tmp_path / "share" / "jupyter" / "kernels" / "eel"
+    spec = json.loads((directory / "kernel.json").read_text(encoding="utf-8"))
+    assert spec["display_name"] == "Eel"
+    assert spec["language"] == "python"          # the cells stay Python text
+    assert spec["argv"][1:] == ["-m", "eel.kernel", "-f", "{connection_file}"]
+    manager = KernelSpecManager(kernel_dirs=[str(tmp_path / "share" / "jupyter" / "kernels")])
+    assert "eel" in manager.find_kernel_specs()
+
+
 @needs_erl
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT cannot be delivered to a console child on Windows")
 def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):

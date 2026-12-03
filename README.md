@@ -61,6 +61,13 @@ A module is the path of its file under `src/`: `src/a/b/c.eel` → module `a@b@c
 the names a cell assigns are visible afterwards, and a cell that crashes leaves the session as
 it was.
 
+The kernelspec goes into the user's Jupyter data directory (`jupyter --paths`); every Jupyter on
+the machine sees it there. `eel install-kernel --prefix ENV` writes it into that environment
+instead (`ENV/share/jupyter/kernels/eel`), which is the location a Jupyter server started in that
+environment always reads — that is what an IDE's own server looks at, PyCharm's managed Jupyter
+server included. The kernel runs on the interpreter that `install-kernel` ran on, with `PYTHONPATH`
+set to this checkout, so that environment needs `ipykernel` (and `eelang[notebook]`).
+
 ## Language
 
 Python syntax, Erlang semantics:

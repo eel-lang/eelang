@@ -145,8 +145,14 @@ if __name__ == "__main__":
     main()
 
 
-def install_kernelspec() -> pathlib.Path:
-    """Write the kernelspec into the user's Jupyter data directory and return its path.
+def install_kernelspec(prefix=None) -> pathlib.Path:
+    """Write the kernelspec and return its path.
+
+    Without `prefix` it goes into the user's Jupyter data directory, where every Jupyter on
+    the machine sees it. With `prefix` (an environment, or the `sys.prefix` of one) it goes
+    into ``<prefix>/share/jupyter/kernels/eel`` — the per-environment location, which is
+    what a Jupyter server started in that environment always reads (PyCharm's managed
+    server is one: it lists the kernels of the `jupyter lab` it starts itself).
 
     The kernel runs on this interpreter, with the package on `PYTHONPATH` (eel may be
     used from a checkout) and Erlang's bin directory on `PATH` — Erlang is often
@@ -171,7 +177,10 @@ def install_kernelspec() -> pathlib.Path:
             [str(directory_erl), os.environ.get("PATH", "")]
         )
 
-    directory = pathlib.Path(jupyter_data_dir()) / "kernels" / "eel"
+    if prefix is not None:
+        directory = pathlib.Path(prefix) / "share" / "jupyter" / "kernels" / "eel"
+    else:
+        directory = pathlib.Path(jupyter_data_dir()) / "kernels" / "eel"
     directory.mkdir(parents=True, exist_ok=True)
     spec = {
         "argv": [sys.executable, "-m", "eel.kernel", "-f", "{connection_file}"],
