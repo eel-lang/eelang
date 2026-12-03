@@ -7,6 +7,7 @@ thin enough to be read (it only turns the runner's result into Jupyter messages)
 from __future__ import annotations
 
 import shutil
+import sys
 
 import pytest
 
@@ -176,6 +177,7 @@ def test_interrupt_with_no_cell_running_is_harmless(runner):
 
 
 @needs_erl
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT cannot be delivered to a console child on Windows")
 def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
     """A real SIGINT to the kernel process kills the running cell, not the kernel."""
     pytest.importorskip("jupyter_client")
