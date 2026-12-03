@@ -62,7 +62,8 @@ The `classdump.py` helper this file used to mention is obsolete.
 ```bash
 cd pycharm-plugin
 export JAVA_HOME='C:\Users\abetkin\.jdks\jbr-25.0.5.1'
-./gradlew test --console=plain                        # 44 tests, warm ~16 s
+./gradlew test --console=plain                        # 54 tests, warm ~18 s
+./gradlew verifyPluginStructure --console=plain        # plugin.xml and the archive (offline)
 ./gradlew compileKotlin --console=plain
 ./gradlew buildPlugin --console=plain                 # build/distributions/eel-ide-0.0.1.zip
 ```
@@ -73,7 +74,9 @@ export JAVA_HOME='C:\Users\abetkin\.jdks\jbr-25.0.5.1'
 - `./gradlew runIde` starts a sandbox PyCharm with the plugin — **not run**: it needs a GUI session.
 - Gradle's build cache serves a test task as `FROM-CACHE` without running it: after deleting a
   file a test writes, run with `--rerun-tasks`.
-- `./gradlew verifyPlugin` is **not configured** in `build.gradle.kts` (it needs an IDE download).
+- `./gradlew verifyPlugin` needs the verifier CLI from the JetBrains repositories; it runs against
+  the locally installed PyCharm (`pluginVerification.ides.local`), but the download fails while the
+  local proxy is down. `verifyPluginStructure` and `verifyPluginProjectConfiguration` need nothing.
 
 ## 4. What is on disk
 
@@ -92,16 +95,18 @@ pycharm-plugin/
 │   ├── EelNames.kt            # atoms, Timeout, receive, builtins, type patterns
 │   ├── EelAnnotator.kt        # eel's own errors + atom highlighting
 │   ├── EelInspectionExtension.kt   # what the Python inspections must not report in eel
-│   └── EelHighlightInfoFilter.kt   # the Python errors eel does not have
+│   ├── EelHighlightInfoFilter.kt   # the Python errors eel does not have
+│   └── EelScope.kt            # what a scope binds: locals, closures and their arities, imports
 └── src/test/kotlin/eel/ide/
+    ├── AnnotatorMessages.kt   # runs EelAnnotator over a file the way the platform does
     ├── EelFileTypeTest.kt     # 4 tests
-    ├── EelHighlightingTest.kt # 33 tests: valid eel stays clean, forbidden eel is an error
-    └── EelNotebookTest.kt     # 6 tests: a notebook is eel only with the eel kernel
+    ├── EelHighlightingTest.kt # 42 tests: valid eel stays clean, forbidden eel is an error
+    ├── EelNotebookTest.kt     # 7 tests: a notebook is eel only with the eel kernel
+    └── EelCorpusTest.kt       # the annotator says nothing about the valid-eel corpus
 ```
 
-**Current status:** main and test sources compile without warnings; **44 tests, all pass**;
-`buildPlugin` produces the zip. Nothing is committed yet on the working branch
-(`eel-plugin-annotator`, cut from `origin/master` at `58eac24` and merged with it).
+**Current status:** main and test sources compile without warnings; **54 tests, all pass**;
+`buildPlugin` produces the zip.
 
 ## 5. How the plugin reaches the platform's extension points (verified)
 
@@ -187,40 +192,81 @@ pycharm-plugin/
   *Jupyter* file, not the Python view: notebook highlighting-level tests through the fixture do not
   work this way.
 
-## 8. Known gaps / next steps
+## 8. What the plugin checks now, and what is left
 
-1. **`./gradlew runIde`** — never run (needs a GUI). Open this repo in the sandbox and look at
-   `examples.ipynb` and `tests/differential_programs/*.eel`. Then install `build/distributions/eel-ide-0.0.1.zip`
-   into the real PyCharm (*Install Plugin from Disk*).
-2. **Guards are not checked**: eel allows in a guard only what Erlang allows (comparisons, `and`,
-   `or`, `not`, arithmetic), so calls, `in`, indexing, `%`, `//`, `**` are compile errors. The plugin
-   says nothing about them yet.
-3. **`case [*a, b]:`** — the plugin flags a star that is not last in a match pattern, and the
-   compiler now does too: `_match_pattern` checks it like `_target` does (it used to accept the
-   pattern and silently miscompile it through `emit.list_pattern`). Test:
-   `tests/test_or_patterns.py::test_a_star_in_a_match_pattern_comes_last`.
-4. **Or-patterns**: the "alternatives must bind the same names" rule is left to Python's annotator;
-   it is right for lowercase names and is filtered when a capitalized name (an atom) is involved.
-   Eel's own message would be `or-pattern alternatives must bind the same names` (from `emit.py`).
-5. Unchecked eel rules that have no annotator yet: duplicate definitions per (name, arity)
-   (`eel/checks.py`), capture-by-value and rebinding a captured name, a name read after a branch
-   that is not bound on every path, a module function value with several arities, `pass` semantics,
-   `await`/`async for`.
-6. Stage 2 (not started): an `ExternalAnnotator` that runs the real compiler for exact diagnostics
-   (needs a `python -m eel check` style command in `eel/`), a `PyImportResolver` for
-   `from a.b import f` → `src/a/b.eel`, completion of `receive`/`send`/`self`/`spawn`, arity
-   overloads.
-7. `verifyPlugin` is not configured; the template's GitHub workflows only run from a repo root, so
-   they do nothing here.
-8. **The eel suite on Windows**: with `C:\Program Files\Erlang OTP\bin` on `PATH`,
-   `python -m pytest` gives **493 passed, 3 failed, 17 skipped**; the three are platform gaps that
-   predate this work — `-file("src\\m.eel")` comes out with a backslash (`test_snapshots.py::test_the_module_header`),
-   `os.kill` cannot send SIGINT to a console child (`test_kernel.py::test_kernel_sigint_interrupts_a_blocked_cell`),
-   and a deep-nesting test hits the recursion limit. Two test-harness slips on Windows were fixed
-   on the way: `--no-daemon` was passed to `eel shell` (which takes no such flag) and the SIGINT
-   test is now skipped there.
+The annotator states eel's own rules; each one is a rule the compiler has (the messages are the
+compiler's), and each is covered by a test:
 
-## 9. Open questions for the owner
+- **syntax eel does not have**: loops, `class`, `del`, `try`, `with`, `global`, `nonlocal`,
+  `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generators, assignment expressions,
+  keyword and star arguments, `is`/`is not`, `~`, the bitwise operators, comparison chains,
+  `import *`, relative imports, annotations without a value, `async def`;
+- **patterns**: two branches for `match`, `case Timeout(ms):` only as the last clause of
+  `match receive():` and without a guard, no as-pattern or `**rest`, one trailing star in a
+  sequence pattern, a star only for a lowercase name, new in this round: **or-patterns must bind
+  the same names** (a capitalized name is an atom and binds nothing);
+- **guards** (`emit.check_guard`): calls, subscripts, lambdas, comprehensions, `a if c else b`,
+  `in`/`not in` → "a guard cannot compute"; `%`, `//`, `**` → "`<op>` is not allowed in a guard";
+- **names** (`emit.py`): a duplicate `def` of the same *(name, arity)* in a module; a reserved name
+  (`receive`, `Timeout`, `eel_rt`, `__eel_match__`) as a function name; an **arity nobody defines**
+  for a module function or a closure ("function f/1 is not defined (have: f/2)"); a bare name that
+  is a module function with several arities, an imported function or a builtin, used as a value;
+  and **a rebinding of a name a closure already read** ("name 'y' is captured by a closure and
+  cannot be rebound");
+- **scoping** is Python's own (`EelScope.kt`): parameters and assigned names are locals, closures
+  see the outer scopes, a nested `def` is a closure of a known arity; the module's own `def`s and
+  its import table are read from the file, so no SDK is needed.
+
+`await` is left to Python's annotator ("'await' outside async function") — an eel rule of our own
+only duplicated it.
+
+**`EelCorpusTest` is the guard against over-firing**: it runs the annotator over every program in
+`tests/differential_programs/*.eel` (the corpus the eel suite compiles and runs) and asserts
+silence. A rule that is stricter than the compiler shows up there first — add a program there
+rather than testing the rule alone.
+
+Still not checked (deliberately, they need dataflow the PSI does not give for free):
+
+- **a name read after a branch must be bound on every path** (`emit`'s "is assigned only in some
+  branches and may be unbound after") — a join over branches; the compiler's `analysis.py` has it,
+  the IDE does not;
+- **a nested `def` overloaded by arity**: the closure-arity check uses "(name) bound only by nested
+  defs", which is `analysis.fun_arities`; a name that is also assigned is treated as an unknown
+  value, so no false arity errors, but a genuinely overloaded closure goes unflagged;
+- a call of a *local value* with a foreign arity: unknowable without the value's type.
+
+## 9. Next steps
+
+1. **`./gradlew runIde`** — still never run (needs a GUI). Open this repo in the sandbox and look at
+   `examples.ipynb` and `tests/differential_programs/*.eel`. Then install
+   `build/distributions/eel-ide-0.0.1.zip` into the real PyCharm (*Install Plugin from Disk*).
+2. **`./gradlew verifyPlugin`** — configured (`pluginVerification.ides.local(pycharmHome)` and the
+   `pluginVerifier()` dependency), and `verifyPluginStructure` plus `verifyPluginProjectConfiguration`
+   pass; the full run needs to download the verifier CLI, which fails while the local proxy
+   (`127.0.0.1:9119`) is down.
+3. **Stage 2**: an `ExternalAnnotator` that runs the real compiler for the diagnostics the PSI
+   cannot reach (needs a `python -m eel check FILE` command in `eel/`), a `PyImportResolver` for
+   `from a.b import f` → `src/a/b.eel`, completion of `receive`/`send`/`self`/`spawn` and of arity
+   overloads. With an arity-aware import resolver the arity and value checks would also work across
+   modules, which is where most real eel code lives.
+4. The template's GitHub workflows only run from a repo root, so they do nothing here.
+
+## 10. The eel side (changed in this round)
+
+- `_match_pattern` rejects a star that is not last (it used to be silently miscompiled by
+  `emit.list_pattern`) — `tests/test_or_patterns.py::test_a_star_in_a_match_pattern_comes_last`;
+- guard errors name the operator as it is written: `` `%` ``, `` `//` ``, `` `**` `` instead of the
+  internal `mod`/`floordiv`/`pow` (`tests/test_guards.py`);
+- the reserved-name error is `name 'x' is reserved by the compiler` everywhere (a `def receive`
+  used to say `'receive' is reserved…`);
+- a module's path is written `src/a/b.eel` on every platform (`as_posix()`), so `-file(...)` and
+  error messages do not depend on the OS (`tests/test_values.py::test_cli_error_exit_code` follows);
+- **the suite is green on Windows**: with `C:\Program Files\Erlang OTPin` on `PATH`,
+  `python -m pytest` gives **495 passed, 18 skipped**. The two SIGINT tests are skipped on Windows
+  (`os.kill` cannot deliver SIGINT to a console child) and the CLI helper no longer passes
+  `--no-daemon` to `eel shell`.
+
+## 11. Open questions for the owner
 
 - Keep the plugin in this repo, or move `pycharm-plugin/` to its own repository?
 - Is the plugin id `eel.ide` fine? (It is the Gradle `group` as well.)

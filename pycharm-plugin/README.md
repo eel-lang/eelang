@@ -26,9 +26,18 @@ adds is what eel reads differently, and what eel does not have:
   with `nowarn_unused_vars`), while `{"key": x} = data` is a pattern rather than an assignment to
   a dictionary literal.
 
-Not implemented yet: exact diagnostics from the eel compiler itself (`ExternalAnnotator`),
-resolution of `from a.b import f` into `src/a/b.eel`, completion of `receive`/`send`/`self`/
-`spawn`, arity-aware completion of eel functions.
+- the name rules of the compiler: a duplicate `def` of the same name and arity, a reserved name, a
+  call of an arity nobody defines, a module function with several arities / an imported function /
+  a builtin used as a value, a rebinding of a name a closure has already read.
+
+Not implemented yet: a name read after a branch that is not bound on every path (a dataflow join),
+exact diagnostics from the eel compiler itself (`ExternalAnnotator`), resolution of
+`from a.b import f` into `src/a/b.eel` (which would also make the arity checks work across
+modules), completion of `receive`/`send`/`self`/`spawn` and of arity overloads.
+
+`EelCorpusTest` runs the annotator over `tests/differential_programs/*.eel` — programs the eel
+suite compiles and runs — and asserts it says nothing: a rule stricter than the compiler fails
+there first.
 
 ## Build
 
@@ -63,6 +72,9 @@ export JAVA_HOME='...'
 ./gradlew compileKotlin               # just compile
 ./gradlew runIde                      # a sandbox PyCharm with the plugin
 ./gradlew buildPlugin                 # build/distributions/eel-ide-<version>.zip
+./gradlew verifyPluginStructure       # plugin.xml and the archive, offline
+./gradlew verifyPlugin                # binary compatibility against the local PyCharm
+                                      # (downloads the verifier CLI the first time)
 ```
 
 `runIde` opens a sandbox IDE in which this repository can be opened: `examples.ipynb` (an eel

@@ -15,5 +15,12 @@
 - atoms: capitalized names highlighted as predefined constants, and rejected as function,
   parameter or decorator names
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays Python
+- guards: a call, `in`, indexing, a comprehension, `a if c else b`, `%`, `//` and `**` are errors
+  in a guard — it has to stay an Erlang guard
+- or-patterns (`case p1 | p2:`) must bind the same names; a capitalized name is an atom
+- names: a duplicate `def` of the same name and arity, a reserved name (`receive`, `Timeout`,
+  `eel_rt`, `__eel_match__`), a call of a function arity nobody defines, a module function with
+  several arities / an imported function / a builtin used as a value, and a rebinding of a name a
+  closure has already read
 - the Python inspections are told what eel means: a body's last value is its value, a discarded
   value / unused binding / rebinding is not a warning, `{"key": x} = data` is a pattern
