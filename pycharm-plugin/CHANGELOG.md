@@ -17,4 +17,3 @@
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays Python
 - the Python inspections are told what eel means: a body's last value is its value, a discarded
   value / unused binding / rebinding is not a warning, `{"key": x} = data` is a pattern
-- Initial scaffold created from [IntelliJ Platform Plugin Template](https://github.com/JetBrains/intellij-platform-plugin-template)
