@@ -45,10 +45,31 @@ class Runner:
             return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
         if not forms:
             return "ok", "", ""
+        return self._eval(lambda: self.repl.eval_forms(forms), only_definitions)
+
+    def run_debug(self, code: str, cell, bridge) -> tuple[str, str, str]:
+        """The debug path: compile the cell (its module loads), apply the breakpoint the
+        debugger recorded for it, then run it — the node is running again by this point."""
+        n, source_path, full_source_path = cell
+        try:
+            forms, only_definitions = self.session.compile(code)
+        except EelError as exc:
+            return "error", "", f"eel: {exc}"
+        except SyntaxError as exc:
+            return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
+        if not forms:
+            return "ok", "", ""
+        # absolute path: edb reports the source path as-is (a relative {source, ...}
+        # would be joined with the REPL's process cwd, not the cells dir).
+        self.repl.compile_cell(forms, n, full_source_path)
+        bridge.apply_breakpoints(full_source_path)
+        return self._eval(lambda: self.repl.run_cell(n), only_definitions)
+
+    def _eval(self, evaluate, only_definitions: bool) -> tuple[str, str, str]:
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                status, value = self.repl.eval_forms(forms)
+                status, value = evaluate()
         except KeyboardInterrupt:
             # the signal itself never reaches the REPL (the kernel's default handler
             # raises here instead): kill the running cell and drain its reply
@@ -89,6 +110,11 @@ def _kernel_class():
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.runner = Runner()
+            from .debug import EelDebugBridge
+
+            self.debug_bridge = EelDebugBridge(
+                self, self.runner, self.runner.repl.node_name, self.runner.repl.cookie
+            )
             # The app's SIGINT handler raises KeyboardInterrupt in the main thread — the
             # blocked shell thread would never see it. Route the interrupt into the REPL
             # instead: the running cell's process dies, its reply reports the interrupt,
@@ -101,9 +127,25 @@ def _kernel_class():
         def _sigint(self, _signum, _frame):
             self.runner.repl.interrupt()
 
+        @staticmethod
+        def _is_silent_debug_cell(code: str) -> bool:
+            """The quiet cells PyCharm sends around a debug session — they must answer
+            `ok` without reaching eel (eel would fail on them and cancel the debug)."""
+            s = code.strip()
+            if s == "pass":
+                return True
+            return "debugpy" in s and ("debug_this_thread" in s or s.startswith("import debugpy"))
+
         def do_execute(self, code, silent, store_history=True,
                        user_expressions=None, allow_stdin=False):
-            status, printed, value = self.runner.run(code)
+            if self._is_silent_debug_cell(code):
+                return {"status": "ok", "execution_count": self.execution_count,
+                        "payload": [], "user_expressions": {}}
+            cell = self.debug_bridge.cell_for(code)
+            if cell is not None:
+                status, printed, value = self.runner.run_debug(code, cell, self.debug_bridge)
+            else:
+                status, printed, value = self.runner.run(code)
             if printed and not silent:
                 self.send_response(self.iopub_socket, "stream",
                                    {"name": "stdout", "text": printed})
@@ -127,8 +169,23 @@ def _kernel_class():
             return {"status": "ok", "execution_count": self.execution_count,
                     "payload": [], "user_expressions": {}}
 
+        async def do_debug_request(self, msg):
+            """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.
+
+            The shell and control channels run on separate threads (ipykernel), and the
+            bridge's transport is thread-safe, so both `do_execute` and this handler can
+            talk to edb.
+            """
+            try:
+                return self.debug_bridge.process_request(msg)
+            except Exception as exc:  # noqa: BLE001 — a broken debugger must not kill the kernel
+                self.log.error("debug request failed: %s", exc)
+                return {"type": "response", "request_seq": msg.get("seq"), "success": False,
+                        "command": msg.get("command"), "message": str(exc)}
+
         def do_shutdown(self, restart):
             self.runner.close()
+            self.debug_bridge.terminate()
             return {"status": "ok", "restart": restart}
 
     return EelKernel
@@ -186,6 +243,9 @@ def install_kernelspec(prefix=None) -> pathlib.Path:
         "argv": [sys.executable, "-m", "eel.kernel", "-f", "{connection_file}"],
         "display_name": "Eel",
         "language": "python",
+        # PyCharm's remote debugger adapter requires `metadata.debugger` before it will
+        # allow Debug Cell against an external Jupyter server (JupyterRemoteDebuggerAdapter).
+        "metadata": {"debugger": True},
         "env": env,
     }
     text = json.dumps(spec, indent=1) + chr(10)

@@ -1,18 +1,33 @@
 #!/usr/bin/env escript
-%%! -noshell
+%%! +D -noshell
 %% A persistent eel REPL: it reads a list of abstract forms (as an Erlang term),
-%% evaluates erl_eval:exprs with live bindings and answers `OK Value` / `ERR Reason`.
+%% compiles each cell into its own module in memory and answers `OK Value` / `ERR Reason`.
 %% A `{'$pp', Form}` request returns `PP <base64>` — erl_pp of the form (to print the equivalent).
 %% The runtime is the `eel_rt` module (see eel/runtime/eel_rt.erl): the same code the
 %% module build uses.
 %%
-%% Every cell evaluates in its own process: an interrupt (`{'$interrupt'}`) kills the
+%% Every cell runs in its own process: an interrupt (`{'$interrupt'}`) kills the
 %% cell's process and the bindings stay at the pre-cell state, so a blocked
 %% `receive()` no longer dead-locks the session. The cell's print output travels as
 %% an `OUT <base64>` line before its reply; an interrupted cell replies `INT`.
+%%
+%% The node starts with `+D` (see the `%%!` line) and a distributed name/cookie, which
+%% the Python side sets through `ERL_FLAGS` (`-name … -setcookie …`): the `edb` debugger
+%% (DAP over `erl_debugger`) can attach to the node and debug cells. Each cell compiles
+%% to a module `eel_cell_<N>` with `debug_info`, `beam_debug_info`, `beam_debug_stack`
+%% and `{source, Path}`, loaded with `code:load_binary` and run in its own process — so
+%% breakpoints, stack frames and variables work line by line.
+%%
+%% Requests (Erlang terms, one per line):
+%%   {cell, N, Path, Forms}.        → compile module `eel_cell_N` and run it. OK/ERR/INT.
+%%   {compile_cell, N, Path, Forms}.→ compile and load module `eel_cell_N`, do not run.
+%%                                    `OK eel_cell_N` / `ERR …` (for the debugger, which
+%%                                    needs the module loaded before `setBreakpoints`).
+%%   {run_cell, N}.                 → run the previously compiled module `eel_cell_N`.
+%%   {'$pp', Form}.                 → PP <base64> (erl_pp of the form).
+%%   '$interrupt'.                  → kill the running cell (INT).
 
 main([RuntimeSource]) ->
-    %% the runtime module travels as source: compile it and put it on the code path
     {ok, _App} = application:ensure_all_started(compiler),
     case compile:file(RuntimeSource, [return, {outdir, filename:dirname(RuntimeSource)}]) of
         {ok, eel_rt} -> ok;
@@ -22,82 +37,141 @@ main([RuntimeSource]) ->
     true = code:add_patha(filename:dirname(RuntimeSource)),
     Session = self(),
     Reader = spawn(fun() -> reader(Session) end),
-    session(Session, erl_eval:new_bindings(), Reader, none).
+    session(Session, erl_eval:new_bindings(), Reader, none, #{}).
 
-%% The reader keeps stdin out of the session loop: the session stays free to react
-%% to an interrupt while a cell runs.
 reader(Session) ->
     case io:get_line("") of
         eof -> Session ! {reader, eof};
         Line -> Session ! {reader, Line}, reader(Session)
     end.
 
-session(Self, Bindings, Reader, Worker) ->
+session(Self, Bindings, Reader, Worker, CellModules) ->
     receive
         {reader, eof} ->
             halt(0);
         {reader, Line} when Worker =/= none ->
-            %% a cell is running: only an interrupt is acted upon, the rest waits
             case parse_term(string:trim(Line)) of
                 {ok, '$interrupt'} ->
                     exit(Worker, kill),
                     io:put_chars("INT
 "),
-                    session(Self, Bindings, Reader, none);
+                    session(Self, Bindings, Reader, none, CellModules);
                 _ ->
-                    session(Self, Bindings, Reader, Worker)
+                    session(Self, Bindings, Reader, Worker, CellModules)
             end;
         {reader, Line} ->
             case parse_term(string:trim(Line)) of
                 {ok, {'$pp', Form}} ->
                     Source = unicode:characters_to_binary(erl_pp:expr(Form)),
                     io:put_chars("PP " ++ binary_to_list(base64:encode(Source)) ++ "\n"),
-                    session(Self, Bindings, Reader, none);
+                    session(Self, Bindings, Reader, none, CellModules);
                 {ok, '$interrupt'} ->
                     io:put_chars("INT no cell running\n"),
-                    session(Self, Bindings, Reader, none);
-                {ok, Forms} when is_list(Forms) ->
-                    Cell = spawn(fun() -> eval_cell(Forms, Bindings, Self) end),
-                    session(Self, Bindings, Reader, Cell);
+                    session(Self, Bindings, Reader, none, CellModules);
+                {ok, {cell, CellNo, SourcePath, Forms}} when is_list(Forms), is_integer(CellNo) ->
+                    Cell = spawn(fun() -> eval_cell(CellNo, SourcePath, Forms, Bindings, Self) end),
+                    session(Self, Bindings, Reader, Cell, CellModules);
+                {ok, {compile_cell, CellNo, SourcePath, Forms}} when is_list(Forms), is_integer(CellNo) ->
+                    case compile_cell(CellNo, SourcePath, Forms) of
+                        {ok, Mod, Args} ->
+                            io:put_chars("OK " ++ atom_to_list(Mod) ++ "\n"),
+                            session(Self, Bindings, Reader, none, CellModules#{CellNo => {Mod, Args}});
+                        {error, Reason} ->
+                            io:put_chars("ERR " ++ io_lib:format("~p", [Reason]) ++ "\n"),
+                            session(Self, Bindings, Reader, none, CellModules)
+                    end;
+                {ok, {run_cell, CellNo}} when is_integer(CellNo) ->
+                    case maps:find(CellNo, CellModules) of
+                        {ok, {Mod, Args}} ->
+                            Cell = spawn(fun() -> run_loaded(Mod, Args, Bindings, Self) end),
+                            session(Self, Bindings, Reader, Cell, CellModules);
+                        error ->
+                            io:put_chars("ERR " ++ io_lib:format("~p", [{no_such_cell, CellNo}]) ++ "\n"),
+                            session(Self, Bindings, Reader, none, CellModules)
+                    end;
                 {ok, Other} ->
                     io:put_chars("ERR " ++ io_lib:format("~p", [{bad_request, Other}]) ++ "\n"),
-                    session(Self, Bindings, Reader, none);
+                    session(Self, Bindings, Reader, none, CellModules);
                 {error, Reason} ->
                     io:put_chars("ERR " ++ io_lib:format("~p", [Reason]) ++ "\n"),
-                    session(Self, Bindings, Reader, none)
+                    session(Self, Bindings, Reader, none, CellModules)
             end;
         {done, _CellPid, {ok, Value, NewBindings}, Out} ->
             flush_out(Out),
             io:put_chars("OK " ++ io_lib:format("~p", [Value]) ++ "\n"),
-            session(Self, NewBindings, Reader, none);
+            session(Self, NewBindings, Reader, none, CellModules);
         {done, _CellPid, {error, Other}, Out} ->
             flush_out(Out),
             io:put_chars("ERR " ++ io_lib:format("~p", [Other]) ++ "\n"),
-            session(Self, Bindings, Reader, none);
+            session(Self, Bindings, Reader, none, CellModules);
         {done, _CellPid, {crash, Class, Reason}, Out} ->
             flush_out(Out),
             io:put_chars("ERR " ++ io_lib:format("~p", [{Class, Reason}]) ++ "\n"),
-            session(Self, Bindings, Reader, none)
+            session(Self, Bindings, Reader, none, CellModules)
     end.
 
-%% One cell in its own process: bindings come in, the result and the new bindings go
-%% back. print output accumulates in this process's dictionary (eel_rt:print reads it).
-%% A cell compiled by eel.session is a fun applied to the visible names; its value
-%% {eel_cell, Value, Pairs} carries every name the cell leaves to the next cells.
-eval_cell(Forms, Bindings, Session) ->
+%% One cell: compile it into a module and run it (the non-debug path).
+eval_cell(CellNo, SourcePath, Forms, Bindings, Session) ->
+    case compile_cell(CellNo, SourcePath, Forms) of
+        {ok, Mod, Args} ->
+            run_loaded(Mod, Args, Bindings, Session);
+        {error, Reason} ->
+            Session ! {done, self(), {error, Reason}, undefined}
+    end.
+
+%% The cell is `{call, L, {fun, L, {clauses, [Clause]}}, Args}`: the anonymous function
+%% the session compiled. The clause becomes the module's `run/Arity`; the arguments are
+%% evaluated against the current bindings and passed to it.
+compile_cell(CellNo, SourcePath, Forms) ->
+    try
+        [{call, _L, {'fun', _FL, {clauses, [Clause]}}, Args}] = Forms,
+        {clause, CL, Params, _Guard, _Body} = Clause,
+        Mod = list_to_atom("eel_cell_" ++ integer_to_list(CellNo)),
+        Arity = length(Params),
+        ModuleForms = [
+            {attribute, 1, module, Mod},
+            {attribute, 1, compile, [no_auto_import, nowarn_ignored, nowarn_unused_vars,
+                                     nowarn_unused_function, nowarn_nomatch, inline]},
+            {attribute, 1, export, [{run, Arity}]},
+            {function, CL, run, Arity, [Clause]}
+        ],
+        Options = [return, debug_info, beam_debug_info, beam_debug_stack, {source, SourcePath}],
+        case compile:forms(ModuleForms, Options) of
+            {ok, Mod, Binary} ->
+                {module, Mod} = code:load_binary(Mod, SourcePath, Binary),
+                {ok, Mod, Args};
+            {ok, Mod, Binary, _Warnings} ->
+                {module, Mod} = code:load_binary(Mod, SourcePath, Binary),
+                {ok, Mod, Args};
+            {error, Errors, _Warnings} ->
+                {error, {cell_compile, Errors}}
+        end
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end.
+
+%% Run an already-loaded cell module in this process (the cell's own process).
+run_loaded(Mod, Args, Bindings, Session) ->
     put(eel_out, []),
     Result =
-        try erl_eval:exprs(Forms, Bindings) of
-            {value, {eel_cell, Value, Pairs}, Bs} when is_list(Pairs) ->
-                NewBindings = lists:foldl(fun({N, V}, Acc) -> erl_eval:add_binding(N, V, Acc) end,
-                                          Bs, Pairs),
-                {ok, Value, NewBindings};
-            {value, Value, NewBindings} -> {ok, Value, NewBindings};
-            Other -> {error, Other}
+        try
+            ArgValues = [arg_value(Arg, Bindings) || Arg <- Args],
+            case apply(Mod, run, ArgValues) of
+                {eel_cell, Value, Pairs} when is_list(Pairs) ->
+                    NewBindings = lists:foldl(fun({N, V}, Acc) -> erl_eval:add_binding(N, V, Acc) end,
+                                              Bindings, Pairs),
+                    {ok, Value, NewBindings};
+                Value ->
+                    {ok, Value, Bindings}
+            end
         catch
             Class:Reason -> {crash, Class, Reason}
         end,
     Session ! {done, self(), Result, get(eel_out)}.
+
+arg_value(Arg, Bindings) ->
+    {value, Value, _} = erl_eval:expr(Arg, Bindings),
+    Value.
 
 %% What a cell printed comes before the reply line, in its own frame (payload in base64).
 flush_out(Out) ->

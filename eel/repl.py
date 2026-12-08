@@ -19,10 +19,15 @@ RUNTIME = pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl"
 
 
 class ErlangRepl:
-    def __init__(self):
+    """The REPL node: it starts with `+D` and a distributed name (for the `edb` debugger)
+    and runs every cell as a module in memory (see `repl.escript`)."""
+
+    def __init__(self, node_name: str | None = None, cookie: str = "eel"):
         escript = find_escript()
         if escript is None:
             raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
+        self.node_name = node_name or f"eel-{os.getpid()}@127.0.0.1"
+        self.cookie = cookie
         # the runtime is compiled by the escript itself (one source, module and REPL alike)
         runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
         runtime_src = runtime_dir / RUNTIME.name
@@ -30,6 +35,11 @@ class ErlangRepl:
         # for a newline in the source would silently change on Windows
         shutil.copyfile(RUNTIME, runtime_src)
         self._runtime_dir = runtime_dir
+        env = dict(os.environ)
+        flags = f"-name {self.node_name} -setcookie {self.cookie}"
+        if os.environ.get("ERL_FLAGS"):
+            flags = f"{flags} {os.environ['ERL_FLAGS']}"
+        env["ERL_FLAGS"] = flags
         self.proc = subprocess.Popen(
             [escript, str(ESCRIPT), str(runtime_src)],
             stdin=subprocess.PIPE,
@@ -37,7 +47,9 @@ class ErlangRepl:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=env,
         )
+        self._cell = 0
 
     def _send(self, term) -> str:
         self.proc.stdin.write(term_to_erlang(term) + ".\n")
@@ -56,20 +68,39 @@ class ErlangRepl:
                 continue  # a stale interrupt reply — nothing was running
             return line.rstrip("\n")
 
-    def eval_forms(self, forms: list) -> tuple[str, str]:
-        """Send a list of forms and return ("ok" | "error", the value or error text).
-
-        What `print` printed is written to stdout before the value is returned.
-        """
-        line = self._send(forms)
+    @staticmethod
+    def _parse_reply(line: str) -> tuple[str, str]:
         if line.startswith("INT"):
-            # an interrupt killed this very cell — the session is alive
             return "error", "interrupted"
         if line.startswith("OK "):
             return "ok", line[3:]
         if line.startswith("ERR "):
             return "error", line[4:]
         raise RuntimeError(f"unexpected repl reply: {line!r}")
+
+    def reserve_cell(self) -> int:
+        """The module number of the next cell (no REPL round trip)."""
+        self._cell += 1
+        return self._cell
+
+    def eval_forms(self, forms: list) -> tuple[str, str]:
+        """Compile a cell into module `eel_cell_<N>` and run it (the non-debug path).
+        Returns ("ok" | "error", the value or error text); `print` output goes to stdout."""
+        n = self.reserve_cell()
+        line = self._send((Atom("cell"), n, f"eel_cell_{n}.eel", forms))
+        return self._parse_reply(line)
+
+    def compile_cell(self, forms: list, n: int, source_path: str) -> None:
+        """Compile a cell into module `eel_cell_<n>` and load it, without running it (so
+        the debugger can set breakpoints before the cell runs)."""
+        line = self._send((Atom("compile_cell"), n, source_path, forms))
+        if not line.startswith("OK "):
+            raise EelError(f"cell compile failed: {line!r}")
+
+    def run_cell(self, n: int) -> tuple[str, str]:
+        """Run the previously compiled module `eel_cell_<n>`."""
+        line = self._send((Atom("run_cell"), n))
+        return self._parse_reply(line)
 
     def interrupt(self, drain: bool = False) -> None:
         """Kill the running cell (its process dies, the bindings stay at the pre-cell

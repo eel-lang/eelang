@@ -87,7 +87,7 @@ class Session:
 
         start = dict(scope.vars)  # the names and versions the cell starts from
         free = analysis.reads(stmts, frozenset(assigned))
-        params = [var(line, start[n]) for n in start if n in free]
+        params = [var(line, start[n]) for n in start if n in free or n in assigned]  # old versions of assigned names too: a trailing branch's untouched path hands them on
         escape = tuple([n for n in start if n in assigned]
                        + sorted(set(assigned) - set(start)))
         forms = gen.emit_block(scope, stmts, emit.Kont(True, escape), line)
