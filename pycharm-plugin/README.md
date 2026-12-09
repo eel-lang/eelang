@@ -36,9 +36,8 @@ adds is what eel reads differently, and what eel does not have:
   a builtin used as a value, a rebinding of a name a closure has already read.
 
 Not implemented yet: a name read after a branch that is not bound on every path (a dataflow join),
-exact diagnostics from the eel compiler itself (`ExternalAnnotator`), resolution of
-`from a.b import f` into `src/a/b.eel` (which would also make the arity checks work across
-modules), and arity-aware completion of overloaded functions.
+exact diagnostics from the eel compiler itself (`ExternalAnnotator`), and arity-aware completion
+of overloaded functions.
 
 `EelCorpusTest` runs the annotator over `tests/differential_programs/*.eel` — programs the eel
 suite compiles and runs — and asserts it says nothing: a rule stricter than the compiler fails
@@ -101,6 +100,9 @@ expected vs. actual highlighting for a failing test, are in `build/test-results/
 | `EelInspectionExtension.kt` | what the Python inspections must not report in eel |
 | `EelHighlightInfoFilter.kt` | the errors Python's annotators report that eel does not have |
 | `EelNames.kt` | atoms, `Timeout`, `receive`, the builtins, the type patterns |
+| `EelScope.kt` | what a scope binds: locals, closures and their arities, imports and their arities |
+| `EelImportResolver.kt` | `from a.b import f` → `src/a/b.eel`, so navigation and the arity checks reach across modules |
+| `EelCompletionContributor.kt` | completion offers eel's own names only, and stops the Python contributors |
 
 Everything is registered for the Python language and asks `isEel()` first, so one code path
 serves `.eel` files and notebook cells. The one thing that must be registered in the Python

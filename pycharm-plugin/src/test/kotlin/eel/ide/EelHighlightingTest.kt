@@ -695,6 +695,152 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    // ---- more syntax eel forbids, ported from the Python plugin's highlighting fixtures ---------
+
+    // python/testData/highlighting/breakInFinallyBlock.py, exceptClauseMissingParentheses.py
+    fun test_try_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="exceptions are not supported in eel">try</error>:
+                x
+            finally:
+                x
+        """,
+    )
+
+    // python/testData/highlighting/asyncWithInNonAsyncFunction.py
+    fun test_with_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="'with' is not supported in eel">with</error> x:
+                x
+        """,
+    )
+
+    fun test_global_is_forbidden() = checkEel(
+        """
+        def f():
+            <error descr="'global' is not supported in eel — eel has no mutation">global</error> x
+        """,
+    )
+
+    fun test_nonlocal_is_forbidden() = checkEel(
+        """
+        def outer():
+            x = 1
+            def inner():
+                <error descr="'nonlocal' is not supported in eel — eel has no mutation">nonlocal</error> x
+                x
+        """,
+    )
+
+    fun test_assert_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="assert is not supported in eel">assert</error> x
+        """,
+    )
+
+    // python/testData/highlighting/emptyRaise.py
+    fun test_raise_is_forbidden() = checkEel(
+        """
+        def f():
+            <error descr="raise is not supported in eel — eel has no exceptions">raise</error> ValueError
+        """,
+    )
+
+    // python/testData/highlighting/yieldInLambda.py, yieldOutsideOfFunction.py
+    fun test_yield_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="yield is not supported in eel">yield</error> x
+        """,
+    )
+
+    // python/testData/highlighting/async.py
+    fun test_async_def_is_forbidden() = checkEel(
+        """
+        <error descr="async functions are not supported in eel">async</error> def f(x):
+            x
+        """,
+    )
+
+    // python/testData/highlighting/invalidAssignmentExpressions.py
+    fun test_assignment_expressions_are_forbidden() = checkEel(
+        """
+        def f(x):
+            print(<error descr="assignment expressions are not supported in eel">y := x</error>)
+            y
+        """,
+    )
+
+    fun test_ellipsis_is_forbidden() = checkEel(
+        """
+        def f():
+            x = <error descr="ellipsis is not supported in eel">...</error>
+            x
+        """,
+    )
+
+    fun test_dict_unpacking_is_forbidden() = checkEel(
+        """
+        def f(d):
+            x = {<error descr="dict unpacking is not supported">**d</error>}
+            x
+        """,
+    )
+
+    // python/testData/highlighting/bitwiseOrUnionInOlderVersionsError.py
+    fun test_the_other_bitwise_operators() = checkEel(
+        """
+        def f(a, b):
+            a <error descr="operator | is not supported in eel">|</error> b
+            a <error descr="operator ^ is not supported in eel">^</error> b
+            a <error descr="operator << is not supported in eel"><<</error> b
+            a <error descr="operator >> is not supported in eel">>></error> b
+        """,
+    )
+
+    fun test_annotation_without_a_value_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="annotation without a value is not supported">y: int</error>
+            y
+        """,
+    )
+
+    // python/testData/highlighting/illegalVariableAnnotationTarget.py
+    fun test_annotation_on_a_non_name_is_forbidden() = checkEel(
+        """
+        def f(x):
+            <error descr="annotation is only allowed on a name">x[0]: int = 1</error>
+            x
+        """,
+    )
+
+    fun test_a_capitalized_decorator_is_forbidden() = checkEel(
+        """
+        <error descr="capitalized names are atoms — not decorators">@Ok</error>
+        def f():
+            1
+        """,
+    )
+
+    fun test_named_decorator_arguments_are_forbidden() = checkEel(
+        """
+        <error descr="named decorator arguments are not supported">@trace(<error descr="named arguments are not supported">level=1</error>)</error>
+        def f():
+            1
+        """,
+    )
+
+    fun test_the_match_marker_is_reserved() = checkEel(
+        """
+        def f(__eel_match__):
+            <error descr="'__eel_match__' is reserved by the compiler">__eel_match__</error>
+        """,
+    )
+
     // ---- plain Python is left alone -------------------------------------------------------------
 
     fun test_python_file_keeps_python_rules() {

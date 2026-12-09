@@ -62,7 +62,7 @@ The `classdump.py` helper this file used to mention is obsolete.
 ```bash
 cd pycharm-plugin
 export JAVA_HOME='C:\Users\abetkin\.jdks\jbr-25.0.5.1'
-./gradlew test --console=plain                        # 54 tests, warm ~18 s
+./gradlew test --console=plain                        # 97 tests, warm ~18 s
 ./gradlew verifyPluginStructure --console=plain        # plugin.xml and the archive (offline)
 ./gradlew compileKotlin --console=plain
 ./gradlew buildPlugin --console=plain                 # build/distributions/eel-ide-0.0.1.zip

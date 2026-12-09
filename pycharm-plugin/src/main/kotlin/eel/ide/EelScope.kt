@@ -171,6 +171,7 @@ private fun PyComprehensionElement.comprehensionTargets(): Set<String> {
 
 private val MODULE_FUNCTIONS_KEY = Key.create<CachedValue<Map<String, Set<Int>>>>("eel.moduleFunctions")
 private val IMPORTED_NAMES_KEY = Key.create<CachedValue<Set<String>>>("eel.importedNames")
+private val IMPORTED_ARITIES_KEY = Key.create<CachedValue<Map<String, Set<Int>>>>("eel.importedArities")
 
 /** What a module defines: its top-level `def`s → their arities (`fib/1` and `fib/3` are two). */
 internal fun PyFile.moduleFunctions(): Map<String, Set<Int>> =
@@ -201,6 +202,27 @@ internal fun PyFile.importedNames(): Set<String> =
             names += (element.asName ?: element.name) ?: continue
         }
         CachedValueProvider.Result.create(names, PsiModificationTracker.MODIFICATION_COUNT)
+    }
+
+/** The arities of the functions a module imports, resolved into their `src/` files via the import
+ *  resolver (`from lib.math import double` → `double` in `src/lib/math.eel` → its arity). A name
+ *  that does not resolve (no `src/` file, or not a function) is left out, so no false arity error.
+ */
+@Suppress("DEPRECATION")
+internal fun PyFile.importedArities(): Map<String, Set<Int>> =
+    CachedValuesManager.getCachedValue(this, IMPORTED_ARITIES_KEY) {
+        val arities = mutableMapOf<String, MutableSet<Int>>()
+        for (statement in fromImports) {
+            for (element in statement.importElements) {
+                val alias = element.asName ?: element.name ?: continue
+                val target = element.resolve() as? PyFunction ?: continue
+                arities.getOrPut(alias) { mutableSetOf() } += target.arity()
+            }
+        }
+        CachedValueProvider.Result.create(
+            arities.mapValues { (_, v) -> v.toSet() },
+            PsiModificationTracker.MODIFICATION_COUNT,
+        )
     }
 
 /** What a `def` takes: eel has no defaults and no varargs, so the named parameters are the arity. */

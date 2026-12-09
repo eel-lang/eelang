@@ -34,5 +34,6 @@
     <!-- the Python extension points live in the Pythonid namespace, not in com.intellij -->
     <extensions defaultExtensionNs="Pythonid">
         <inspectionExtension implementation="eel.ide.EelInspectionExtension"/>
+        <importResolver implementation="eel.ide.EelImportResolver"/>
     </extensions>
 </idea-plugin>

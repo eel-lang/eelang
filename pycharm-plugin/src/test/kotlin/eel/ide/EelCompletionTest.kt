@@ -43,4 +43,63 @@ class EelCompletionTest : BasePlatformTestCase() {
         val names = complete("def f(xs):\n    pri<caret>", "d.py")
         assertTrue(names.isNotEmpty())
     }
+
+    /** The whole Python namespace — builtins, exceptions, typing and stdlib — never leaks into eel. */
+    fun test_no_python_builtin_or_exception_leaks() {
+        val pythonOnly = listOf(
+            // builtins (except the ones eel provides of its own: print, zip, enumerate, range, len)
+            "abs", "all", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
+            "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
+            "divmod", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+            "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+            "issubclass", "iter", "list", "locals", "map", "max", "memoryview", "min", "next",
+            "object", "oct", "open", "ord", "pow", "property", "repr", "reversed", "round",
+            "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple",
+            "type", "vars",
+            // exceptions
+            "Exception", "BaseException", "ArithmeticError", "AssertionError", "AttributeError",
+            "BufferError", "EOFError", "ImportError", "ModuleNotFoundError", "LookupError",
+            "IndexError", "KeyError", "MemoryError", "NameError", "OSError", "OverflowError",
+            "RecursionError", "ReferenceError", "RuntimeError", "StopIteration", "SyntaxError",
+            "TypeError", "ValueError", "ZeroDivisionError", "FileNotFoundError", "KeyboardInterrupt",
+            "SystemExit", "Warning", "UserWarning", "DeprecationWarning",
+            // typing and stdlib names the Python plugin would offer
+            "Protocol", "Any", "TypeVar", "Generic", "Callable", "Iterable", "Sequence", "Mapping",
+            "Optional", "Union", "NamedTuple", "dataclass", "os", "sys", "json", "re", "math",
+            "random", "datetime", "typing", "collections", "pathlib",
+        )
+        val names = complete("def f(xs):\n    <caret>", "leak.eel")
+        val leaked = pythonOnly.filter { it in names }
+        assertTrue("Python names leaked into eel completion: $leaked", leaked.isEmpty())
+    }
+
+    fun test_all_eel_builtins_complete() {
+        val names = complete("def f(xs):\n    <caret>", "builtins.eel")
+        for (builtin in listOf("print", "zip", "enumerate", "range", "len", "send", "self", "spawn")) {
+            assertTrue("eel builtin '$builtin' did not complete", builtin in names)
+        }
+    }
+
+    fun test_receive_and_timeout_complete() {
+        val names = complete("def f():\n    <caret>", "receive.eel")
+        assertTrue("receive" in names)
+        assertTrue("Timeout" in names)
+    }
+
+    fun test_a_module_function_and_an_import_complete() {
+        val names = complete(
+            """
+            from lists import reverse
+
+            def fib(n):
+                n
+
+            def use(xs):
+                <caret>
+            """,
+            "module.eel",
+        )
+        assertTrue("fib" in names)
+        assertTrue("reverse" in names)
+    }
 }

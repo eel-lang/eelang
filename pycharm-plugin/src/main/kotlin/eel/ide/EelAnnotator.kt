@@ -80,6 +80,7 @@ import com.jetbrains.python.psi.PySubscriptionExpression
 import com.jetbrains.python.psi.PyTargetExpression
 import com.jetbrains.python.psi.PyTryExceptStatement
 import com.jetbrains.python.psi.PyTupleExpression
+import com.jetbrains.python.psi.PyTypeDeclarationStatement
 import com.jetbrains.python.psi.PyValuePattern
 import com.jetbrains.python.psi.PyWhileStatement
 import com.jetbrains.python.psi.PyWithStatement
@@ -208,11 +209,19 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
             }
             return
         }
-        // a module function has known arities; an import has none; a builtin has its own
-        val moduleArities = (node.containingFile as? PyFile)?.moduleFunctions()?.get(name)
+        // a module function and an imported function have known arities; a builtin has its own
+        val file = node.containingFile as? PyFile
+        val moduleArities = file?.moduleFunctions()?.get(name)
         if (moduleArities != null) {
             if (arity !in moduleArities) {
                 error(callee, "function $name/$arity is not defined (have: ${listing(name, moduleArities)})")
+            }
+            return
+        }
+        val importedArities = file?.importedArities()?.get(name)
+        if (importedArities != null) {
+            if (arity !in importedArities) {
+                error(callee, "function $name/$arity is not defined (have: ${listing(name, importedArities)})")
             }
             return
         }
@@ -328,6 +337,14 @@ private class Visitor(private val holder: AnnotationHolder) : PyElementVisitor()
             target.boundNames().forEach { (name, element) -> checkCapturedRebinding(node, name, element) }
         }
     }
+
+    /**
+     * `x: int` is a type declaration, not an assignment: a bare annotation has no value, and eel
+     * has no types, so it is forbidden. (`visitPyAssignmentStatement` never sees it — the Python
+     * PSI represents an annotation *with* a value as an assignment, but a bare one as this node.)
+     */
+    override fun visitPyTypeDeclarationStatement(node: PyTypeDeclarationStatement) =
+        error(node, "annotation without a value is not supported")
 
     /**
      * Capture is by value at the point the closure is written: after `lambda: y` (or a nested `def`
