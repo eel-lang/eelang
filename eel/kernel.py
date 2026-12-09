@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import threading
 
 from . import __version__
 from .errors import EelError
@@ -125,16 +126,20 @@ def _kernel_class():
             signal.signal(signal.SIGINT, self._sigint)
 
         def _sigint(self, _signum, _frame):
-            self.runner.repl.interrupt()
+            # While the debugger holds the node frozen (a stop/pause is active) a stdin
+            # interrupt never reaches the REPL and is applied late, after Resume, killing
+            # the cell (REVIEW-DEBUGGING.md §3.3). Resume the node first, then interrupt.
+            if self.debug_bridge.is_stopped():
+                threading.Thread(target=self.debug_bridge.interrupt_paused, daemon=True).start()
+            else:
+                self.runner.repl.interrupt()
 
         @staticmethod
         def _is_silent_debug_cell(code: str) -> bool:
-            """The quiet cells PyCharm sends around a debug session — they must answer
+            """The two quiet cells PyCharm sends around a debug session — they must answer
             `ok` without reaching eel (eel would fail on them and cancel the debug)."""
-            s = code.strip()
-            if s == "pass":
-                return True
-            return "debugpy" in s and ("debug_this_thread" in s or s.startswith("import debugpy"))
+            s = code.strip().replace("\r\n", "\n")
+            return s in ("pass", "import debugpy\ndebugpy.debug_this_thread()")
 
         def do_execute(self, code, silent, store_history=True,
                        user_expressions=None, allow_stdin=False):
@@ -184,8 +189,10 @@ def _kernel_class():
                         "command": msg.get("command"), "message": str(exc)}
 
         def do_shutdown(self, restart):
-            self.runner.close()
+            # Terminate the debugger first: edb's death resumes the node, so the REPL can
+            # then be closed instead of timing out on a frozen node (REVIEW-DEBUGGING.md §3.2).
             self.debug_bridge.terminate()
+            self.runner.close()
             return {"status": "ok", "restart": restart}
 
     return EelKernel

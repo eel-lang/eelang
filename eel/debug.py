@@ -62,8 +62,17 @@ class EelDebugBridge:
         self._pending: dict[int, dict] = {}
         self._code_to_cell: dict[str, tuple[int, str, str]] = {}  # code -> (n, rel, full)
         self._pending_breakpoints: dict[str, list] = {}  # source path -> breakpoints
+        self._bp_ids: dict[str, dict[int, int]] = {}  # source path -> {line: breakpoint id}
+        self._next_bp_id = 0
         self._stopped_thread = None
         self._closed = False
+        # Flow A state (see REVIEW-DEBUGGING.md §2): attach gates configurationDone, and
+        # a second configurationDone must not be forwarded to edb (it would reject it).
+        self._attached = False
+        self._config_done = False
+        self._pending_config = False
+        # True while the debuggee node is frozen by edb (a stop/pause is active).
+        self._debugger_paused = False
 
     # --- lifecycle ---
 
@@ -84,16 +93,48 @@ class EelDebugBridge:
         self.reader_thread.start()
 
     def terminate(self) -> None:
-        """Synchronous best-effort cleanup (the kernel shutdown path)."""
+        """Synchronous best-effort cleanup (the kernel shutdown path).
+
+        A graceful `disconnect` first: edb's disconnect runs `edb:terminate()`, which
+        resumes the debuggee node. Killing edb without it leaves the node's processes
+        suspended, so the REPL would time out on close (REVIEW-DEBUGGING.md §3.2).
+        """
         self._closed = True
-        if self.proc is not None:
+        if self.proc is not None and self._attached:
+            self._attached = False
             try:
-                self.proc.terminate()
+                self._request("disconnect", {}, timeout=5.0)
             except Exception:
                 pass
-            self.proc = None
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
         with self._cond:
             self._cond.notify_all()
+        # The deferred-breakpoint cache must not outlive the session (REVIEW-DEBUGGING.md
+        # §3.5): a plain Run after disconnect must not take the debug path or spawn edb.
+        self._code_to_cell.clear()
+        self._pending_breakpoints.clear()
+        self._bp_ids.clear()
+        self._stopped_thread = None
+        self._attached = False
+        self._config_done = False
+        self._pending_config = False
+        self._debugger_paused = False
         shutil.rmtree(self.cells_dir, ignore_errors=True)
 
     # --- transport (edb ⇄ DAP JSON over stdio, Content-Length framing) ---
@@ -130,8 +171,11 @@ class EelDebugBridge:
 
     def _handle_event(self, msg) -> None:
         if msg.get("event") == "stopped":
-            self._stopped_thread = (msg.get("body") or {}).get("threadId")
             body = dict(msg.get("body") or {})
+            self._stopped_thread = body.get("threadId")
+            # A pause freezes the whole node (allThreadsStopped, no threadId): the kernel
+            # must know the debugger is holding the node (REVIEW-DEBUGGING.md §3.3).
+            self._debugger_paused = True
             body.pop("hitBreakpointIds", None)  # PyCharm auto-continues on unmatched ids
             msg = dict(msg, body=body)
         self.kernel._publish_debug_event(msg)
@@ -181,11 +225,19 @@ class EelDebugBridge:
             return self._dump_cell(msg)
         if command == "setBreakpoints":
             return self._set_breakpoints(msg)
+        if command == "setExceptionBreakpoints":
+            # edb has no exception breakpoints (its capabilities list is empty and it
+            # rejects non-empty filters). Answer success here: an error would be fatal to
+            # the platform client's sendConfiguration (REVIEW-DEBUGGING.md §2).
+            return self._reply(msg, success=True, body={"breakpoints": []})
+        if command == "configurationDone":
+            return self._configuration_done(msg)
         if command == "debugInfo":
             return self._debug_info(msg)
         if command == "disconnect":
             self._ensure_started()
             reply = self._request(command, msg.get("arguments") or {})
+            self._attached = False  # edb is disconnecting; terminate() must not re-send it
             self.terminate()
             return self._to_jupyter_reply(msg, reply)
         self._ensure_started()
@@ -195,20 +247,45 @@ class EelDebugBridge:
             caps["supportsConfigurationDoneRequest"] = True
             out = self._to_jupyter_reply(msg, reply)
             out["body"] = dict(reply.get("body") or {}, capabilities=caps)
-            # The remote debugger adapter (JupyterRemoteDebuggerAdapter) sends
-            # `initialize` via sendRequestAndWaitForEvent: it waits for a debug *event*,
-            # and edb only emits one after `attach`. Emit `initialized` here so it unblocks.
-            self.kernel._publish_debug_event(
-                {"type": "event", "event": "initialized", "seq": self._seq, "body": {}}
-            )
+            # No synthetic `initialized` here: flow A (the platform DAP client) configures
+            # on edb's own `initialized` after attach; an early one would make it send
+            # configurationDone twice and the second is rejected by edb (REVIEW §2).
             return out
         if command == "attach":
             args = {"config": {"node": self.node_name, "cookie": self.cookie,
                                "cwd": str(self.cells_dir)}}
-            return self._to_jupyter_reply(msg, self._request(command, args))
+            out = self._to_jupyter_reply(msg, self._request(command, args))
+            self._attached = True
+            if self._pending_config:
+                # configurationDone arrived before attach: forward it now that the node
+                # is attached (edb only accepts it in the `configuring` state).
+                self._pending_config = False
+                if self._request("configurationDone", {}).get("success"):
+                    self._config_done = True
+            return out
         if command == "threads":
             return self._threads(msg)
+        if command in ("continue", "next", "stepIn", "stepOut", "pause"):
+            reply = self._request(command, msg.get("arguments") or {})
+            if command in ("continue", "next", "stepIn", "stepOut"):
+                # the node runs again: clear the paused state
+                self._debugger_paused = False
+                self._stopped_thread = None
+            return self._to_jupyter_reply(msg, reply)
         reply = self._request(command, msg.get("arguments") or {})
+        return self._to_jupyter_reply(msg, reply)
+
+    def _configuration_done(self, msg) -> dict:
+        """edb accepts configurationDone only once, in its `configuring` state (before the
+        node runs). Forward it once; answer success locally for any repeat."""
+        if self._config_done:
+            return self._reply(msg, success=True)
+        if not self._attached:
+            self._pending_config = True
+            return self._reply(msg, success=True)
+        reply = self._request("configurationDone", msg.get("arguments") or {})
+        if reply.get("success"):
+            self._config_done = True
         return self._to_jupyter_reply(msg, reply)
 
     def _dump_cell(self, msg) -> dict:
@@ -229,19 +306,77 @@ class EelDebugBridge:
         if path:
             self._pending_breakpoints[path] = breakpoints
         # Record now; the module is loaded (and the breakpoint applied) when the cell runs.
-        return self._reply(msg, success=True, body={
-            "breakpoints": [{"line": b.get("line"), "verified": True} for b in breakpoints]
-        })
+        # edb silently ignores condition/hitCondition/logMessage and stops unconditionally,
+        # so reject them honestly instead of confirming something that will not happen.
+        # Verified breakpoints get a stable id so `apply_breakpoints` can later correct the
+        # marker with edb's real verdict via a `breakpoint` event (REVIEW-DEBUGGING.md §4.1).
+        verified, ids = [], {}
+        for b in breakpoints:
+            bp = self._verified(b)
+            if bp["verified"]:
+                self._next_bp_id += 1
+                bp["id"] = self._next_bp_id
+                ids[b.get("line")] = bp["id"]
+            verified.append(bp)
+        if path and ids:
+            self._bp_ids[path] = ids
+        return self._reply(msg, success=True, body={"breakpoints": verified})
+
+    @staticmethod
+    def _verified(b) -> dict:
+        if b.get("condition") or b.get("hitCondition") or b.get("logMessage"):
+            return {"line": b.get("line"), "verified": False,
+                    "message": "conditions, hit counts and logpoints are not supported"}
+        return {"line": b.get("line"), "verified": True}
+
+    def is_stopped(self) -> bool:
+        """True while edb holds the debuggee node frozen (a stop or pause is active)."""
+        return self._debugger_paused
+
+    def interrupt_paused(self) -> None:
+        """The kernel interrupt arrived while the node is frozen by edb: resume it first
+        (edb's `continue` resumes every thread), then interrupt the cell. Runs off the
+        signal-handler thread to avoid blocking the kernel's event loop."""
+        try:
+            self._request("continue", {})
+        except Exception:
+            pass
+        self._debugger_paused = False
+        self._stopped_thread = None
+        self.runner.repl.interrupt()
 
     def _threads(self, msg) -> dict:
         reply = self._request("threads", msg.get("arguments") or {})
         out = self._to_jupyter_reply(msg, reply)
-        if reply.get("success") and self._stopped_thread is not None:
-            threads = (reply.get("body") or {}).get("threads") or []
-            stopped = [t for t in threads if t.get("id") == self._stopped_thread]
-            rest = [t for t in threads if t.get("id") != self._stopped_thread]
-            out["body"] = dict(reply.get("body") or {}, threads=stopped + rest)
+        threads = (reply.get("body") or {}).get("threads") or []
+        if reply.get("success"):
+            stopped = self._stopped_thread
+            if stopped is None and self._debugger_paused and threads:
+                # A pause froze every process without a threadId: find the cell's process
+                # and put it first, so the IDE shows the cell's stack, not the REPL's
+                # internals (REVIEW-DEBUGGING.md §3.4).
+                stopped = self._find_cell_thread(threads)
+                if stopped is not None:
+                    self._stopped_thread = stopped
+            if stopped is not None:
+                first = [t for t in threads if t.get("id") == stopped]
+                rest = [t for t in threads if t.get("id") != stopped]
+                out["body"] = dict(reply.get("body") or {}, threads=first + rest)
         return out
+
+    def _find_cell_thread(self, threads) -> int | None:
+        """The thread whose top frame is `eel_cell_<N>:…` — the cell's own process. edb's
+        `threads` only carries pids and the cell has no registered name, so scan the stacks
+        (cheap: the REPL node has a handful of processes, and the cell is found early)."""
+        for t in threads:
+            try:
+                reply = self._request("stackTrace", {"threadId": t.get("id")}, timeout=5.0)
+            except Exception:
+                continue
+            frames = (reply.get("body") or {}).get("stackFrames") or []
+            if any(str(f.get("name", "")).startswith("eel_cell_") for f in frames):
+                return t.get("id")
+        return None
 
     def _debug_info(self, msg) -> dict:
         return self._reply(msg, success=True, body={
@@ -269,9 +404,36 @@ class EelDebugBridge:
         breakpoints = self._pending_breakpoints.pop(full_source_path, None)
         if not breakpoints:
             return
+        # Conditional breakpoints / logpoints were rejected in `_set_breakpoints` (edb
+        # would silently drop the condition and stop unconditionally) — do not apply them.
+        plain = [b for b in breakpoints
+                 if not (b.get("condition") or b.get("hitCondition") or b.get("logMessage"))]
+        if not plain:
+            return
         self._ensure_started()
         name = pathlib.PurePosixPath(full_source_path).name
-        self._request("setBreakpoints", {
+        reply = self._request("setBreakpoints", {
             "source": {"name": name, "path": full_source_path},
-            "breakpoints": breakpoints,
+            "breakpoints": plain,
         })
+        self._report_unverified(reply, full_source_path)
+
+    def _report_unverified(self, reply, full_source_path) -> None:
+        """edb's real verdict is only available now (the module just loaded). For lines edb
+        could not verify, tell the IDE via a `breakpoint` event so the optimistic 'verified'
+        marker turns into 'failed' with edb's message (REVIEW-DEBUGGING.md §4.1)."""
+        ids = self._bp_ids.pop(full_source_path, {})
+        if not ids:
+            return
+        for b in (reply.get("body") or {}).get("breakpoints") or []:
+            if b.get("verified"):
+                continue
+            bp_id = ids.get(b.get("line"))
+            if bp_id is None:
+                continue
+            self.kernel._publish_debug_event({
+                "type": "event", "event": "breakpoint", "seq": self._seq,
+                "body": {"reason": "changed",
+                         "breakpoint": {"id": bp_id, "line": b.get("line"),
+                                        "verified": False, "message": b.get("message")}},
+            })

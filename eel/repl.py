@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import pathlib
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,12 +23,16 @@ class ErlangRepl:
     """The REPL node: it starts with `+D` and a distributed name (for the `edb` debugger)
     and runs every cell as a module in memory (see `repl.escript`)."""
 
-    def __init__(self, node_name: str | None = None, cookie: str = "eel"):
+    def __init__(self, node_name: str | None = None, cookie: str | None = None):
         escript = find_escript()
         if escript is None:
             raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
         self.node_name = node_name or f"eel-{os.getpid()}@127.0.0.1"
-        self.cookie = cookie
+        # A per-kernel random cookie: the debugger attaches over Erlang distribution, and
+        # a fixed, well-known cookie would let any process on the machine run code on the
+        # node via rpc (see REVIEW-DEBUGGING.md, §1). Loopback-only distribution below is
+        # the primary defence; the random cookie is the second line.
+        self.cookie = cookie or secrets.token_hex(16)
         # the runtime is compiled by the escript itself (one source, module and REPL alike)
         runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
         runtime_src = runtime_dir / RUNTIME.name
@@ -36,7 +41,7 @@ class ErlangRepl:
         shutil.copyfile(RUNTIME, runtime_src)
         self._runtime_dir = runtime_dir
         env = dict(os.environ)
-        flags = f"-name {self.node_name} -setcookie {self.cookie}"
+        flags = f"-name {self.node_name} -setcookie {self.cookie} -kernel inet_dist_use_interface {{127,0,0,1}}"
         if os.environ.get("ERL_FLAGS"):
             flags = f"{flags} {os.environ['ERL_FLAGS']}"
         env["ERL_FLAGS"] = flags
