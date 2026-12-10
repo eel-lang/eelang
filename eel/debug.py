@@ -74,11 +74,28 @@ class EelDebugBridge:
         # True while the debuggee node is frozen by edb (a stop/pause is active).
         self._debugger_paused = False
 
+    def _log(self, text: str) -> None:
+        """Append one line to the DAP log — only when `EEL_DAP_LOG` names a file."""
+        path = os.environ.get("EEL_DAP_LOG")
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except Exception:
+            pass
+
     # --- lifecycle ---
 
     def _ensure_started(self) -> None:
         if self.proc is not None:
-            return
+            exited = self.proc.poll() if hasattr(self.proc, "poll") else None
+            if exited is None:
+                return
+            # the previous edb process died (crash, EOF on stdin): drop the stale handle
+            # so the next request starts a fresh one instead of writing to a dead pipe
+            self._log(f"ENSURE stale edb (exit={exited}) -> restart")
+            self.proc = None
         edb = find_edb()
         escript = find_escript()
         if escript is None:
@@ -88,6 +105,11 @@ class EelDebugBridge:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            # A separate session: PyCharm interrupts the kernel (interrupt_request) and
+            # ipykernel sends SIGINT to its whole process group — a shared group would kill
+            # edb mid-session, leaving the bridge with a dead adapter (the Debug Cell then
+            # ran without ever applying its breakpoint).
+            start_new_session=True,
         )
         self.reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self.reader_thread.start()
@@ -181,6 +203,8 @@ class EelDebugBridge:
         self.kernel._publish_debug_event(msg)
 
     def _request(self, command: str, arguments, timeout: float = 30.0) -> dict:
+        exited = self.proc.poll() if self.proc is not None and hasattr(self.proc, "poll") else None
+        self._log(f"TO-EDB {command} exited={exited}")
         with self._cond:
             self._seq += 1
             seq = self._seq
@@ -221,6 +245,7 @@ class EelDebugBridge:
 
     def process_request(self, msg) -> dict:
         command = msg.get("command")
+        self._log(f"REQ {command} {json.dumps(msg.get('arguments') or {}, default=str)[:300]}")
         if command == "dumpCell":
             return self._dump_cell(msg)
         if command == "setBreakpoints":
@@ -235,10 +260,20 @@ class EelDebugBridge:
         if command == "debugInfo":
             return self._debug_info(msg)
         if command == "disconnect":
-            self._ensure_started()
-            reply = self._request(command, msg.get("arguments") or {})
-            self._attached = False  # edb is disconnecting; terminate() must not re-send it
-            self.terminate()
+            try:
+                self._ensure_started()
+                args = dict(msg.get("arguments") or {})
+                # Never let the IDE terminate the debuggee: the node *is* the kernel's REPL,
+                # so `terminateDebuggee: true` would kill the REPL and every later cell.
+                args["terminateDebuggee"] = False
+                reply = self._request(command, args)
+            except Exception as exc:
+                # edb is already gone (broken pipe/timeout): still tear the bridge down so the
+                # next session starts a fresh edb instead of reusing the dead process
+                reply = {"success": False, "message": str(exc)}
+            finally:
+                self._attached = False  # terminate() must not re-send the disconnect
+                self.terminate()
             return self._to_jupyter_reply(msg, reply)
         self._ensure_started()
         if command == "initialize":
@@ -254,9 +289,22 @@ class EelDebugBridge:
         if command == "attach":
             args = {"config": {"node": self.node_name, "cookie": self.cookie,
                                "cwd": str(self.cells_dir)}}
-            out = self._to_jupyter_reply(msg, self._request(command, args))
-            self._attached = True
-            if self._pending_config:
+            # The REPL node may not be up yet when the IDE attaches: edb answers
+            # `success: false` ("Node not found") in that race. Retry until it sees the
+            # node (or a short deadline), and only then consider the session attached.
+            deadline = time.monotonic() + 5.0
+            while True:
+                reply = self._request(command, args)
+                if reply.get("success") or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            out = self._to_jupyter_reply(msg, reply)
+            # surface edb's own error text instead of a silent `message: None`
+            error = (out.get("body") or {}).get("error") or {}
+            if not reply.get("success") and error.get("format"):
+                out["message"] = error["format"]
+            self._attached = bool(reply.get("success"))
+            if self._attached and self._pending_config:
                 # configurationDone arrived before attach: forward it now that the node
                 # is attached (edb only accepts it in the `configuring` state).
                 self._pending_config = False
@@ -297,6 +345,7 @@ class EelDebugBridge:
             full = str(self.cells_dir / rel)
             self._code_to_cell[code] = (n, rel, full)
             cell = (n, rel, full)
+        self._log(f"DUMPCELL path={cell[2]} code={json.dumps(code)[:160]}")
         return self._reply(msg, success=True, body={"sourcePath": cell[2]})
 
     def _set_breakpoints(self, msg) -> dict:
@@ -305,6 +354,7 @@ class EelDebugBridge:
         breakpoints = (msg.get("arguments") or {}).get("breakpoints") or []
         if path:
             self._pending_breakpoints[path] = breakpoints
+        self._log(f"SET-BP path={path} lines={[b.get('line') for b in breakpoints]}")
         # Record now; the module is loaded (and the breakpoint applied) when the cell runs.
         # edb silently ignores condition/hitCondition/logMessage and stops unconditionally,
         # so reject them honestly instead of confirming something that will not happen.
@@ -403,6 +453,7 @@ class EelDebugBridge:
         after the cell compiled and the node is running again)."""
         breakpoints = self._pending_breakpoints.pop(full_source_path, None)
         if not breakpoints:
+            self._log(f"APPLY-BP {full_source_path}: none pending (keys={list(self._pending_breakpoints)})")
             return
         # Conditional breakpoints / logpoints were rejected in `_set_breakpoints` (edb
         # would silently drop the condition and stop unconditionally) — do not apply them.
@@ -411,11 +462,12 @@ class EelDebugBridge:
         if not plain:
             return
         self._ensure_started()
-        name = pathlib.PurePosixPath(full_source_path).name
+        name = pathlib.Path(full_source_path).name
         reply = self._request("setBreakpoints", {
             "source": {"name": name, "path": full_source_path},
             "breakpoints": plain,
         })
+        self._log(f"APPLY-BP {full_source_path}: reply={json.dumps(reply.get('body') or {})[:300]}")
         self._report_unverified(reply, full_source_path)
 
     def _report_unverified(self, reply, full_source_path) -> None:

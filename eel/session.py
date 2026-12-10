@@ -101,7 +101,12 @@ class Session:
         temps = {n: gen.names.fresh("x") for n in escape}
         exports = tuple_(line, [var(line, temps[n]) for n in escape])
         whole = tuple_(line, [var(line, result), exports]) if escape else var(line, result)
-        forms = forms[:-1] + [match_(line, whole, forms[-1])]
+        # The wrapper `match` is marked with the last statement's line, not the first: the
+        # first line is already marked by its own statement, and the debugger's line
+        # markers deduplicate — so marking the wrapper with the first line steals the
+        # marker the last statement needs for its breakpoint.
+        last_line = tree.body[-1].lineno if tree.body else line
+        forms = forms[:-1] + [match_(last_line, whole, forms[-1])]
         pairs = [tuple_(line, [atom(line, after[n]), var(line, temps[n])]) for n in escape]
         forms.append(tuple_(line, [atom(line, "eel_cell"), var(line, result), list_(line, pairs)]))
         self._pending = (escape, {n: start.get(n) for n in escape})

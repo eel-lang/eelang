@@ -345,7 +345,10 @@ class Gen:
             else_scope = scope.fork()
             else_body = self.emit_body(else_scope, s.orelse, kont, line)
             leaves.append(else_scope)
-        return [], case_(line, subject, [
+        # The nested (elif) case is marked with its own branch's line: the outer `if` line
+        # is already marked, so a nested case marked with it would never take a breakpoint.
+        case_line = line if index == 0 else b.line
+        return [], case_(case_line, subject, [
             clause(b.line, [atom(b.line, "true")], [], then_body),
             clause(line, [atom(line, "false")], [], else_body),
         ])

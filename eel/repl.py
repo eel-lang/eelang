@@ -53,6 +53,9 @@ class ErlangRepl:
             text=True,
             encoding="utf-8",
             env=env,
+            # its own session: a group SIGINT (ipykernel's interrupt) must not hit the node
+            # directly — interruption goes through `$interrupt` on stdin, which is deliberate.
+            start_new_session=True,
         )
         self._cell = 0
 

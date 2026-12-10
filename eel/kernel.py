@@ -147,6 +147,10 @@ def _kernel_class():
                 return {"status": "ok", "execution_count": self.execution_count,
                         "payload": [], "user_expressions": {}}
             cell = self.debug_bridge.cell_for(code)
+            self.debug_bridge._log(
+                f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
+                f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
+            )
             if cell is not None:
                 status, printed, value = self.runner.run_debug(code, cell, self.debug_bridge)
             else:

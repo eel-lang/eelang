@@ -66,14 +66,14 @@ def _msg(command: str, arguments=None, seq: int = 1) -> dict:
 def test_dump_cell_reserves_a_stable_unique_source_path(bridge):
     first = bridge.process_request(_msg("dumpCell", {"code": "x = 1\n"}))
     assert first["success"]
-    assert pathlib.PurePosixPath(first["body"]["sourcePath"]).name == "eel_cell_1.eel"
+    assert pathlib.Path(first["body"]["sourcePath"]).name == "eel_cell_1.eel"
 
     again = bridge.process_request(_msg("dumpCell", {"code": "x = 1\n"}))
     assert again["body"]["sourcePath"] == first["body"]["sourcePath"]  # same code -> same path
 
     other = bridge.process_request(_msg("dumpCell", {"code": "y = 2\n"}))
     assert other["body"]["sourcePath"] != first["body"]["sourcePath"]
-    assert pathlib.PurePosixPath(other["body"]["sourcePath"]).name == "eel_cell_2.eel"
+    assert pathlib.Path(other["body"]["sourcePath"]).name == "eel_cell_2.eel"
 
 
 # --- setBreakpoints --------------------------------------------------------
@@ -171,6 +171,39 @@ def test_attach_rewrites_arguments_and_marks_attached(bridge, monkeypatch):
     assert calls[0][1]["config"]["cookie"] == bridge.cookie
 
 
+def test_attach_retries_until_the_node_is_up(bridge, monkeypatch):
+    calls = []
+    replies = [{"success": False, "body": {"error": {"format": "Node not found"}}},
+               {"success": True}]
+    monkeypatch.setattr(bridge, "_request",
+                        lambda cmd, args=None, **kw: calls.append(cmd) or replies[len(calls) - 1])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)  # never hits the deadline
+    bridge.proc = object()
+    reply = bridge.process_request(_msg("attach", {}))
+    assert reply["success"] is True
+    assert bridge._attached is True
+    assert calls == ["attach", "attach"]  # retried once
+
+
+def test_attach_marks_unattached_and_surfaces_the_error_when_the_node_never_comes_up(bridge, monkeypatch):
+    monkeypatch.setattr(bridge, "_request", lambda cmd, args=None, **kw:
+                        {"success": False, "body": {"error": {"format": "Node not found"}}})
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["t"])
+
+    def advance(_s):
+        clock["t"] += 10.0  # jump past the deadline on the first sleep
+
+    monkeypatch.setattr(time, "sleep", advance)
+    bridge.proc = object()
+    reply = bridge.process_request(_msg("attach", {}))
+    assert reply["success"] is False
+    assert bridge._attached is False
+    assert reply["message"] == "Node not found"
+
+
 # --- threads (breakpoint + pause reordering) -------------------------------
 
 
@@ -217,6 +250,21 @@ def test_report_unverified_emits_a_breakpoint_event(bridge):
     assert event["body"]["reason"] == "changed"
     assert event["body"]["breakpoint"] == {
         "id": 2, "line": 4, "verified": False, "message": "Line is not executable"}
+
+
+# --- disconnect -------------------------------------------------------------
+
+
+def test_disconnect_never_terminates_the_debuggee(bridge, monkeypatch):
+    # The debuggee node is the kernel's REPL: `terminateDebuggee: true` from the IDE
+    # would kill it and every later cell, so the bridge must force it to false.
+    calls = []
+    monkeypatch.setattr(bridge, "_request",
+                        lambda cmd, args=None, **kw: calls.append((cmd, args)) or {"success": True})
+    bridge.proc = object()
+    reply = bridge.process_request(_msg("disconnect", {"terminateDebuggee": True, "restart": False}))
+    assert reply["success"] is True
+    assert calls == [("disconnect", {"terminateDebuggee": False, "restart": False})]
 
 
 # --- terminate -------------------------------------------------------------
