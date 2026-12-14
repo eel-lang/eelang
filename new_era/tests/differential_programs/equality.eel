@@ -1,0 +1,14 @@
+def show(v):
+    if v:
+        print("T")
+    else:
+        print("F")
+
+def main():
+    show(1 == 1.0)
+    show(1 == "a")
+    show("a" == "a")
+    show([] == ())
+    show(1 != "a")
+    show(None == None)
+    show(0 == 0.0)

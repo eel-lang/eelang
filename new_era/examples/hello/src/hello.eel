@@ -1,0 +1,10 @@
+def main():
+    print("hello, world")
+
+
+def greeting(name):
+    "hello, " + name
+
+
+def twice(xs):
+    [x * 2 for x in xs]

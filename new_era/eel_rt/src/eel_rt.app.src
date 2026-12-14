@@ -1,0 +1,8 @@
+{application, eel_rt, [
+    {description, "eel language runtime"},
+    {vsn, "0.5.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []}
+]}.

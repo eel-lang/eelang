@@ -1,0 +1,333 @@
+diff --git a/imports-review/eel/frontend.py b/imports-review/eel/frontend.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/frontend.py
+@@ -0,0 +1,42 @@
++# eel/frontend.py — parse_module() + _collect_imports()
++# Строки: 90, 96–97, 109–141
++
++    imports = _collect_imports(tree)          # parse_module()
++    # ...
++        elif isinstance(node, (ast.Import, ast.ImportFrom)):
++            continue  # imports only resolve names
++
++
++def _collect_imports(tree: ast.Module) -> dict:
++    """Imports → {alias: kind}:
++
++    - ``from a.b import f as g`` → ``{g: ('fun', 'a@b', 'f')}`` — a function (all arities);
++    - ``import a.b.c as u`` → ``{u: ('mod', 'a@b@c')}`` — a module, calls ``u.f(...)``.
++
++    ``as`` may be omitted; a from-import alias is then the name, a module alias the last
++    component of the path.
++    """
++    imports = {}
++    for node in tree.body:
++        if isinstance(node, ast.ImportFrom):
++            if node.level != 0:
++                raise EelError(f"{node.lineno}: relative imports are not supported")
++            if not node.module:
++                raise EelError(f"{node.lineno}: import without a module name")
++            for alias in node.names:
++                if alias.name == "*":
++                    raise EelError(f"{node.lineno}: import * is not supported")
++                imports[alias.asname or alias.name] = (
++                    "fun",
++                    node.module.replace(".", "@"),
++                    alias.name,
++                )
++        elif isinstance(node, ast.Import):
++            for alias in node.names:
++                if alias.name.startswith("."):
++                    raise EelError(f"{node.lineno}: relative imports are not supported")
++                imports[alias.asname or alias.name.split(".")[-1]] = (
++                    "mod",
++                    alias.name.replace(".", "@"),
++                )
++    return imports
+diff --git a/imports-review/eel/compiler.py b/imports-review/eel/compiler.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/compiler.py
+@@ -0,0 +1,79 @@
++# eel/compiler.py — путь → модуль, граф зависимостей, проверка экспортов
++# Строки: 70–72, 407–467, 527, 532
++
++def module_name(relative_path: pathlib.PurePath) -> str:
++    """``src/a/b/c.eel`` → ``a@b@c``; ``src/hello.eel`` → ``hello``."""
++    return "@".join(relative_path.with_suffix("").parts)
++
++
++def _project_deps(module, sources: dict) -> set:
++    """The project modules this one imports (Erlang modules are not project modules)."""
++    out = set()
++    for entry in module.imports.values():
++        candidate = entry[1]  # ('fun', module, name) | ('mod', module)
++        if candidate in sources:
++            out.add(candidate)
++    return out
++
++
++def _with_dependents(changed: set, entries: dict) -> set:
++    """`changed` plus every module that imports a changed one, transitively."""
++    result = set(changed)
++    while True:
++        more = {
++            name for name, entry in entries.items()
++            if name not in result and set(entry["imports"]) & result
++        }
++        if not more:
++            return result
++        result |= more
++
++
++def _check_cross_module_calls(parsed: dict, entries: dict) -> None:
++    """A call of a project module's function is checked against the export index:
++    both `from a import f` → `f(...)` and `import a as u` → `u.f(...)`.
++
++    ``parsed`` — {name: ir.Module}, one parse per module per build."""
++    for name, module in parsed.items():
++        source_path = entries[name]["source"]
++        for f in module.functions:
++            with nesting_limit(source_path):
++                records = emit.calls_of(f)
++            for record in records:
++                if record[0] == "call":
++                    _, call, arity, line = record
++                    for entry in module.imports.values():
++                        if entry[0] != "fun" or entry[1] not in entries:
++                            continue
++                        if entry[2] != call:
++                            continue
++                        _check_export(entries[entry[1]], entry[1], call, arity,
++                                      source_path, line)
++                else:
++                    _, receiver, call, arity, line = record
++                    entry = module.imports.get(receiver)
++                    if entry is None or entry[0] != "mod" or entry[1] not in entries:
++                        continue
++                    _check_export(entries[entry[1]], entry[1], call, arity,
++                                  source_path, line)
++
++
++def _check_export(target_entry: dict, module: str, call: str, arity: int,
++                  source_path: str, line: int) -> None:
++    have = target_entry["exports"].get(call, [])
++    if arity not in have:
++        listing = ", ".join(f"{call}/{a}" for a in have) or "none"
++        raise EelError(
++            f"{source_path}:{line}: module {module} has no function "
++            f"{call}/{arity} (has: {listing})"
++        )
++
++
++    # build(): импорты проекта попадают в манифест
++        imports = _project_deps(module, sources)
++    # ...
++        entry = {
++            "digest": digest,
++            "imports": sorted(imports),
++            # ...
++        }
+diff --git a/imports-review/eel/ir.py b/imports-review/eel/ir.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/ir.py
+@@ -0,0 +1,9 @@
++# eel/ir.py — таблица импортов в IR
++# Строки: 458–463
++
++@dataclass(frozen=True)
++class Module(Node):
++    name: str
++    path: str
++    functions: tuple = _role(EXPR)  # (Function, ...)
++    imports: dict = field(default_factory=dict)
+diff --git a/imports-review/eel/emit.py b/imports-review/eel/emit.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/emit.py
+@@ -0,0 +1,140 @@
++# eel/emit.py — разрешение импортов при кодогенерации
++# Строки: 88–95, 198–204, 554–574, 576–610, 677–687, 1071–1102, 1108–1117
++
++
++@dataclass
++class Ctx:
++    """What is constant across one build (or one cell in shell mode)."""
++    imports: dict = field(default_factory=dict)
++    module_defs: frozenset = frozenset()
++    module_name: str = "m"
++    shell: bool = False
++    later_defs: set = field(default_factory=set)  # shell: defined later in this cell
++
++
++    def resolve_free(self, scope: Scope, name: str, line: int) -> None:
++        """A name read inside a closure must be resolvable where the closure is defined
++        (capture is by value at the definition point)."""
++        if (self.lookup(scope, name, line) is not None or name in self.ctx.imports
++                or name in BUILTINS or self.module_arities(name)):
++            return
++        raise EelError(f"{line}: name {name!r} is not defined")
++
++
++    def var_form(self, scope: Scope, e: ir.Var):
++        """A name as a value: a local, a module function of one arity — or an error."""
++        target = self.lookup(scope, e.name, e.line)
++        if target is not None:
++            return var(e.line, target)
++        arities = self.module_arities(e.name)
++        if len(arities) == 1:
++            return local_fun(e.line, e.name, arities[0])
++        if arities:
++            raise EelError(
++                f"{e.line}: {e.name} has several arities ({listing(e.name, arities)}) — "
++                "a bare name cannot choose one"
++            )
++        if e.name in self.ctx.imports:
++            raise EelError(f"{e.line}: an imported function is not a value — wrap it in a lambda")
++        if e.name in BUILTINS:
++            raise EelError(f"{e.line}: builtin {e.name!r} is not a value")
++        hint = ""
++        if self.ctx.shell and any(n == e.name for n, _ in self.ctx.later_defs):
++            hint = " (defined below in this cell — move it up)"
++        raise EelError(f"{e.line}: name {e.name!r} is not defined{hint}")
++
++
++    def call(self, scope: Scope, e: ir.Call):
++        """A call resolves like a name: a local (a closure), an import, a module function,
++        a builtin. A nested def called with a foreign arity is a compile error."""
++        line = e.line
++        args = [self.emit_expr(scope, a) for a in e.args]
++        target = self.lookup(scope, e.name, line)
++        if target is not None:
++            arities = scope.fun_arities.get(e.name)
++            if arities is not None and len(args) not in arities:
++                raise EelError(
++                    f"{line}: function {e.name}/{len(args)} is not defined "
++                    f"(have: {listing(e.name, arities)})"
++                )
++            return call_(line, var(line, target), args)
++        entry = self.ctx.imports.get(e.name)
++        if entry is not None:
++            if entry[0] != "fun":
++                raise EelError(
++                    f"{line}: {e.name!r} is a module — call it as {e.name}.function(...)"
++                )
++            return call_(line, remote_zero(line, entry[1], entry[2]), args)
++        arities = self.module_arities(e.name)
++        if arities:
++            if len(args) not in arities:
++                raise EelError(
++                    f"{line}: function {e.name}/{len(args)} is not defined "
++                    f"(have: {listing(e.name, arities)})"
++                )
++            return call_(line, atom(line, e.name), args)
++        if e.name in BUILTINS:
++            return builtin_form(e, args)
++        hint = ""
++        if self.ctx.shell and (e.name, len(args)) in self.ctx.later_defs:
++            hint = " (defined below in this cell — move it up)"
++        raise EelError(f"{line}: function {e.name}/{len(args)} is not defined{hint}")
++
++
++    def method(self, scope: Scope, e: ir.Method):
++        """An stdlib method: dispatch by name and receiver type at runtime.
++
++        ``u.f(...)`` where ``u`` is an ``import x as u`` alias is a remote call
++        ``x@y:f(...)`` — a variable of the same name shadows the import."""
++        line, name, arity = e.line, e.name, len(e.args)
++        alias = self.ctx.imports.get(e.receiver.name) if isinstance(e.receiver, ir.Var) else None
++        if (alias is not None and alias[0] == "mod"
++                and e.receiver.name not in scope.vars and e.receiver.name not in scope.locals):
++            return remote_call(line, alias[1], name, [self.emit_expr(scope, a) for a in e.args])
++        recv = self.emit_expr(scope, e.receiver)
++
++
++def decorator_value(dec, gen: Gen, scope: "Scope | None") -> tuple:
++    """The form of a decorator value (a fun of arity 1): a name in scope (a nested
++    function or a variable), an imported name, a module function — or a call of one.
++    ``scope`` is None for a module decorator, which is applied when the module loads."""
++    line, ctx = dec.line, gen.ctx
++    if isinstance(dec, ir.FunRef):
++        target = gen.lookup(scope, dec.name, line) if scope is not None else None
++        if target is not None:
++            return var(line, target)
++        if dec.name in ctx.imports:
++            entry = ctx.imports[dec.name]
++            if entry[0] != "fun":
++                raise EelError(f"{line}: a decorator must be a function import, not a module")
++            return remote_fun(line, entry[1], entry[2], 1)
++        if (dec.name, 1) in ctx.module_defs:
++            return local_fun(line, dec.name, 1)
++        arities = gen.module_arities(dec.name)
++        if arities:
++            raise EelError(
++                f"{line}: decorator {dec.name} must take 1 argument "
++                f"(defined as {dec.name}/{arities[0]})"
++            )
++        raise EelError(f"{line}: decorator {dec.name}/1 is not defined")
++    if isinstance(dec, ir.RemoteFunRef):
++        return remote_fun(line, dec.module, dec.name, 1)
++    if isinstance(dec, ir.Call):
++        return gen.call(scope if scope is not None else gen.scope(None, (), ()), dec)
++    if isinstance(dec, ir.RemoteCall):
++        here = scope if scope is not None else gen.scope(None, (), ())
++        return remote_call(line, dec.module, dec.name,
++                           [gen.emit_expr(here, a) for a in dec.args])
++    raise EelError(f"{line}: unsupported decorator: {dec!r}")
++
++
++def module_forms(module: ir.Module) -> list:
++    ctx = Ctx(
++        imports=dict(module.imports),
++        module_defs=frozenset((f.name, len(f.params)) for f in module.functions),
++        module_name=module.name,
++    )
++    decorated, func_forms = [], []
++    for function in module.functions:
++        func_forms.extend(function_forms(function, ctx, decorated))
++    forms = [attribute(0, "module", Atom(module.name))]
+diff --git a/imports-review/eel/forms.py b/imports-review/eel/forms.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/forms.py
+@@ -0,0 +1,15 @@
++# eel/forms.py — форма remote-ссылки для from-import и импортированного декоратора
++# Строки: 86–89, 141–146
++
++def remote_zero(line: int, module: str, function: str) -> tuple:
++    """A remote reference whose module/function atoms carry the line 0 — the shape the
++    from-import lowering has always used."""
++    return (Atom("remote"), line, atom(0, module), atom(0, function))
++
++
++def remote_fun(line: int, module: str, function: str, arity: int) -> tuple:
++    return (
++        Atom("fun"),
++        line,
++        (Atom("function"), atom(line, module), atom(line, function), int_(line, arity)),
++    )
+diff --git a/imports-review/eel/session.py b/imports-review/eel/session.py
+new file mode 100644
+--- /dev/null
++++ b/imports-review/eel/session.py
+@@ -0,0 +1,18 @@
++# eel/session.py — импорты в shell/notebook живут между ячейками
++# Строки: 21–24, 39–40, 66–68
++
++class Session:
++    def __init__(self):
++        self.imports: dict = {}
++        self.gen = emit.Gen(emit.Ctx(module_name="cell", shell=True))
++
++
++    def compile(self, source: str) -> tuple[list, bool]:
++        # ...
++        ctx = self.gen.ctx
++        ctx.imports = self.imports
++        # ...
++            elif isinstance(node, (ast.Import, ast.ImportFrom)):
++                self.imports.update(frontend._collect_imports(tree))
++                only_definitions = True
++                # ...
