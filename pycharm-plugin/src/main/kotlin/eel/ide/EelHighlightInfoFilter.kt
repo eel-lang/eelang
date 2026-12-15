@@ -16,6 +16,7 @@ import com.jetbrains.python.psi.PyKeyValuePattern
 import com.jetbrains.python.psi.PyListLiteralExpression
 import com.jetbrains.python.psi.PyParenthesizedExpression
 import com.jetbrains.python.psi.PyPattern
+import com.jetbrains.python.psi.PyTypeDeclarationStatement
 import com.jetbrains.python.psi.PyTupleExpression
 
 /**
@@ -32,9 +33,14 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         if (file == null || !file.isEel()) return true
         val description = info.description ?: return true
         return when {
-            description == CANT_ASSIGN_TO_LITERAL -> !info.rangeHoldsDictPattern(file)
+            // `1 = x`, `"s" = x`, `True = True`: in eel the left-hand side of `=` is a pattern,
+            // so a literal or keyword there is a match against that value, not an assignment.
+            description == CANT_ASSIGN_TO_LITERAL || description == KEYWORD_ASSIGNMENT ->
+                !info.rangeIsAssignmentPattern(file)
             // `case {Ok: x}:` — a capitalized key is an atom, not a capture Python rejects
             description == KEY_PATTERN_ONLY_VALUE_OR_LITERAL -> !info.isAtomMappingKey(file)
+            // eel states this one itself (a tuple target under an annotation is not a name)
+            description == TUPLE_ANNOTATION -> false
             // eel checks or-patterns itself: EelAnnotator states the rule the compiler has
             description == UNREACHABLE_ALTERNATIVE || DOES_NOT_BIND.any { description.startsWith(it) } -> false
             // Python reads a capture as irrefutable; in eel a capitalized one is an atom and a
@@ -44,9 +50,20 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         }
     }
 
-    /** `{"k": x} = d` — the dictionary is a target of `=`, so it is a pattern. */
-    private fun HighlightInfo.rangeHoldsDictPattern(file: PsiFile): Boolean =
-        dictLiteralAt(file, startOffset)?.isAssignmentPattern() == true
+    /** The problem's range is on the left-hand side of `=` — a pattern in eel. */
+    private fun HighlightInfo.rangeIsAssignmentPattern(file: PsiFile): Boolean {
+        val element = file.findElementAt(startOffset) ?: return false
+        var node: PsiElement? = element
+        while (node != null) {
+            if (node is PyAssignmentStatement) {
+                val eq = node.node.findChildByType(PyTokenTypes.EQ) ?: return false
+                return startOffset < eq.startOffset
+            }
+            if (node is PyTypeDeclarationStatement) return false
+            node = node.parent
+        }
+        return false
+    }
 
     /** `case {Ok: x}:` — the key is a capture Python rejects, but eel reads it as the atom `ok`. */
     private fun HighlightInfo.isAtomMappingKey(file: PsiFile): Boolean {
@@ -55,40 +72,16 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
         return (keyValue.keyPattern as? PyCapturePattern)?.let { EelNames.isAtom(it.getTarget().name) } == true
     }
 
-    /** The dictionary literal a problem's range starts at, if it is one. */
-    private fun dictLiteralAt(file: PsiFile, offset: Int): PyDictLiteralExpression? {
-        var element: PsiElement? = file.findElementAt(offset)
-        while (element != null) {
-            if (element is PyDictLiteralExpression) return element
-            element = element.parent
-        }
-        return null
-    }
-
     private fun patternAt(file: PsiFile, offset: Int): PyPattern? {
         val element = file.findElementAt(offset) ?: return null
         PsiTreeUtil.getParentOfType(element, PyCaseClause::class.java)?.let { return it.pattern }
         return PsiTreeUtil.getParentOfType(element, PyPattern::class.java)
     }
 
-    /** The literal is a target of `=`, maybe through a tuple / list / parentheses and dict values. */
-    private fun PyDictLiteralExpression.isAssignmentPattern(): Boolean {
-        var node: PsiElement = this
-        while (true) {
-            val parent = node.parent
-            node = when (parent) {
-                is PyKeyValueExpression -> if (parent.value === node) parent else return false
-                is PyTupleExpression, is PyListLiteralExpression, is PyParenthesizedExpression -> parent
-                // Python produces no target for a dictionary, so the position decides: before the `=`
-                is PyAssignmentStatement -> return parent.node.findChildByType(PyTokenTypes.EQ)
-                    ?.let { node.textRange.endOffset <= it.startOffset } == true
-                else -> return false
-            }
-        }
-    }
-
     private companion object {
         val CANT_ASSIGN_TO_LITERAL = PyPsiBundle.message("ANN.cant.assign.to.literal")
+        val KEYWORD_ASSIGNMENT = "Assignment to keyword"
+        val TUPLE_ANNOTATION = "A variable annotation cannot be combined with tuple unpacking"
         val KEY_PATTERN_ONLY_VALUE_OR_LITERAL = PyPsiBundle.message("ANN.patterns.key.pattern.can.only.be.value.or.literal.pattern")
         val UNREACHABLE_CASE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.case.clauses.unreachable")
         val UNREACHABLE_ALTERNATIVE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.alternatives.unreachable")

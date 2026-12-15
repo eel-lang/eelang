@@ -189,7 +189,7 @@ internal fun PyFile.moduleFunctions(): Map<String, Set<Int>> =
         )
     }
 
-/** The names a module imports: `from a import f as g` and `import a.b as u` alike. */
+/** The names a module imports: `from Lists import map as m` — the only import form eel has. */
 internal fun PyFile.importedNames(): Set<String> =
     CachedValuesManager.getCachedValue(this, IMPORTED_NAMES_KEY) {
         val names = mutableSetOf<String>()
@@ -197,9 +197,6 @@ internal fun PyFile.importedNames(): Set<String> =
             for (element in statement.importElements) {
                 names += (element.asName ?: element.name) ?: continue
             }
-        }
-        for (element in importTargets) {
-            names += (element.asName ?: element.name) ?: continue
         }
         CachedValueProvider.Result.create(names, PsiModificationTracker.MODIFICATION_COUNT)
     }
@@ -225,12 +222,12 @@ internal fun PyFile.importedArities(): Map<String, Set<Int>> =
         )
     }
 
-/** What a `def` takes: eel has no defaults and no varargs, so the named parameters are the arity. */
+/** What a `def` takes: positional parameters are the arity (`*`/`**` and keyword-only are rejected). */
 internal fun PyFunction.arity(): Int =
     parameterList.parameters.count { it.asNamed?.let { named -> named.isPlainParameter } == true }
 
 private val PyNamedParameter.isPlainParameter: Boolean
-    get() = !isPositionalContainer && !isKeywordContainer
+    get() = !isPositionalContainer && !isKeywordContainer && !isKeywordOnly
 
 /**
  * The reference is a place a value is bound — the target of `=`, of `x |= y`, a name inside

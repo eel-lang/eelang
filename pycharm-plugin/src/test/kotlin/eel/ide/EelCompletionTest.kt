@@ -89,7 +89,7 @@ class EelCompletionTest : BasePlatformTestCase() {
     fun test_a_module_function_and_an_import_complete() {
         val names = complete(
             """
-            from lists import reverse
+            from Lists import reverse
 
             def fib(n):
                 n

@@ -73,6 +73,9 @@ class Analyzer:
         self.module = module
         self.imports: dict[str, Import] = module.imports
         self.chars = module.chars
+        #: The final scope of the last function analyzed (the cell session reads the
+        #: definitely-bound names of its synthetic cell function from here).
+        self.last_scope: Scope | None = None
         self.module_arities: dict[str, set] = {}
         for fn in module.functions:
             arity = len(fn.args.posonlyargs) + len(fn.args.args)
@@ -297,7 +300,13 @@ class Analyzer:
         if own_name is not None:
             scope.bound.add(own_name)
             scope.fun_arities[own_name] = len(params)
+        cell_functions = getattr(self.module, "cell_functions", None)
+        if top and cell_functions:
+            for name, arity in cell_functions.items():
+                if name in scope.bound:
+                    scope.fun_arities[name] = arity
         self.analyze_block(node.body, scope, tail=True)
+        self.last_scope = scope
 
     def analyze_top_function(self, node: ast.FunctionDef) -> None:
         self.analyze_function(node, None, top=True)

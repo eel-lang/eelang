@@ -8,9 +8,10 @@ import com.jetbrains.python.psi.PyFunction
 import com.jetbrains.python.psi.PyReferenceExpression
 
 /**
- * Cross-module resolution: `from a.b import f` (and `import a.b as u`) resolves `a.b` into
- * `src/a/b.eel`, so a use of `f` navigates to its `def` — the same mapping the compiler's
- * `module_name` does in reverse (`src/a/b/c.eel` → `a@b@c`). A plain `.py` import is untouched.
+ * Cross-module resolution in the new era: modules are flat and canonical CapWords
+ * (`HttpServer` → `src/http_server.eel`). `from Math import double` resolves to
+ * `src/math.eel`, and a use of `double` navigates to its `def`. A plain `.py` import is
+ * untouched.
  */
 class EelImportResolverTest : BasePlatformTestCase() {
     private fun resolveAt(code: String, files: Map<String, String>): PsiElement? {
@@ -25,22 +26,31 @@ class EelImportResolverTest : BasePlatformTestCase() {
 
     fun test_the_module_path_of_a_from_import_resolves_to_the_src_file() {
         val target = resolveAt(
-            "from lib.ma<caret>th import double\n",
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
+            "from Ma<caret>th import double\n",
+            mapOf("src/math.eel" to "def double(x):\n    x * 2\n"),
         )
         assertTrue("expected the src file, got $target", target is PyFile)
         assertEquals("math.eel", (target as PyFile).name)
     }
 
+    fun test_a_canonical_capwords_module_maps_to_a_snake_case_file() {
+        val target = resolveAt(
+            "from HttpSe<caret>rver import start\n",
+            mapOf("src/http_server.eel" to "def start(x):\n    x\n"),
+        )
+        assertTrue("expected the src file, got $target", target is PyFile)
+        assertEquals("http_server.eel", (target as PyFile).name)
+    }
+
     fun test_a_function_imported_across_modules_resolves_to_its_definition() {
         val target = resolveAt(
             """
-            from lib.math import double
+            from Math import double
 
             def use(x):
                 do<caret>uble(x)
             """,
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
+            mapOf("src/math.eel" to "def double(x):\n    x * 2\n"),
         )
         assertTrue("expected a function, got $target", target is PyFunction)
         assertEquals("double", (target as PyFunction).name)
@@ -49,12 +59,12 @@ class EelImportResolverTest : BasePlatformTestCase() {
     fun test_an_aliased_import_resolves() {
         val target = resolveAt(
             """
-            import lib.math as m
+            from Math import double as dbl
 
             def use(x):
-                m.d<caret>ouble(x)
+                db<caret>l(x)
             """,
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
+            mapOf("src/math.eel" to "def double(x):\n    x * 2\n"),
         )
         assertTrue("expected a function, got $target", target is PyFunction)
         assertEquals("double", (target as PyFunction).name)
@@ -63,7 +73,7 @@ class EelImportResolverTest : BasePlatformTestCase() {
     fun test_an_import_without_a_matching_src_file_stays_unresolved() {
         val target = resolveAt(
             """
-            from nowhere.missing import f
+            from Missing import f
 
             def use():
                 f<caret>()
@@ -73,7 +83,15 @@ class EelImportResolverTest : BasePlatformTestCase() {
         assertNull("no src file should mean no resolution, got $target", target)
     }
 
-    // ---- arity checks reach across modules -----------------------------------------------------
+    fun test_an_invalid_module_name_is_not_resolved() {
+        val target = resolveAt(
+            "from lists import revers<caret>e\n",
+            mapOf("src/lists.eel" to "def reverse(xs):\n    xs\n"),
+        )
+        assertNull("a lowercase module name is not a valid module, got $target", target)
+    }
+
+    // ---- imported calls are not arity-checked (the compiler leaves that to runtime undef) ----
 
     private fun messages(code: String, files: Map<String, String>): List<String> {
         for ((path, content) in files) {
@@ -83,43 +101,30 @@ class EelImportResolverTest : BasePlatformTestCase() {
         return annotatorMessages(file)
     }
 
-    fun test_a_call_of_an_imported_function_is_checked_by_its_arity() {
+    fun test_an_imported_function_call_is_not_checked_by_arity() {
         val found = messages(
             """
-            from lib.math import double
+            from Math import double
 
             def use(x):
-                double(x)
                 double(x, x)
             """,
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
-        )
-        assertEquals(listOf("function double/2 is not defined (have: double/1)"), found)
-    }
-
-    fun test_a_correct_arity_across_modules_is_clean() {
-        val found = messages(
-            """
-            from lib.math import double
-
-            def use(x):
-                double(x)
-            """,
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
+            mapOf("src/math.eel" to "def double(x):\n    x * 2\n"),
         )
         assertEquals(emptyList<String>(), found)
     }
 
-    fun test_an_aliased_import_is_checked_under_its_alias() {
+    fun test_a_function_reference_to_an_imported_function_is_allowed() {
         val found = messages(
             """
-            from lib.math import double as dbl
+            from Math import double
 
-            def use(x):
-                dbl(x, x, x)
+            def use():
+                f = double/2
+                f
             """,
-            mapOf("src/lib/math.eel" to "def double(x):\n    x * 2\n"),
+            mapOf("src/math.eel" to "def double(x):\n    x * 2\n"),
         )
-        assertEquals(listOf("function dbl/3 is not defined (have: dbl/1)"), found)
+        assertEquals(emptyList<String>(), found)
     }
 }

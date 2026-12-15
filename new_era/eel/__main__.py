@@ -46,6 +46,17 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--no-daemon", action="store_true", help="accepted as a no-op")
     r.add_argument("--force", action="store_true", help="accepted as a no-op")
 
+    sh = sub.add_parser("shell", help="an interactive eel session (the REPL in the terminal)")
+    sh.add_argument("dir", nargs="?", default=None, help="project root (accepted for compatibility)")
+
+    k = sub.add_parser("install-kernel", help="register the eel kernelspec for Jupyter")
+    k.add_argument("action", nargs="?", choices=["install"], default="install")
+    k.add_argument(
+        "--prefix",
+        default=None,
+        help="install into this environment (<prefix>/share/jupyter/kernels)",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "compile":
         return _compile(args)
@@ -53,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
         return _build(args)
     if args.command == "run":
         return _run(args)
+    if args.command == "shell":
+        return _shell(args)
+    if args.command == "install-kernel":
+        return _install_kernel(args.prefix)
     return 1
 
 
@@ -153,6 +168,67 @@ def _run(args) -> int:
         [erl, "-noshell", "-pa", str(ebin), "-eval", script]
     )
     return out.returncode
+
+
+def _install_kernel(prefix: str | None = None) -> int:
+    try:
+        from .kernel import install_kernelspec
+        path = install_kernelspec(prefix)
+    except ImportError as exc:  # ipykernel/jupyter_core are optional
+        return _error(f"{exc} — pip install ipykernel")
+    print(f"kernelspec: {path}")
+    return 0
+
+
+def _shell(args) -> int:
+    """An interactive session: a line is compiled as a cell and evaluated in the REPL."""
+    from .errors import EelError
+    from .repl import ErlangRepl
+    from .session import Session, compile_cell, error_text
+
+    session = Session()
+    repl = ErlangRepl()
+    try:
+        while True:
+            try:
+                line = input("eel> ")
+            except KeyboardInterrupt:
+                print("interrupted", file=sys.stderr)
+                continue
+            except EOFError:
+                print()
+                return 0
+            if not line.strip():
+                continue
+            if line.strip() in ("quit", "exit", ":q"):
+                return 0
+            try:
+                forms, only_definitions = compile_cell(line + "\n", session)
+            except EelError as exc:
+                print(error_text(exc), file=sys.stderr)
+                continue
+            if not forms:
+                session.commit()
+                continue
+            try:
+                status, value = repl.eval_forms(forms)
+            except KeyboardInterrupt:
+                repl.interrupt(drain=True)
+                session.failed()
+                print("interrupted", file=sys.stderr)
+                continue
+            if status == "error":
+                session.failed()
+                if value == "interrupted":
+                    print("interrupted", file=sys.stderr)
+                else:
+                    print(f"eel: {value}", file=sys.stderr)
+            else:
+                session.commit()
+                if not only_definitions and value != "nil":
+                    print(value)
+    finally:
+        repl.close()
 
 
 def _erl_binary(value: str) -> str:

@@ -236,6 +236,7 @@ def parse_module(
     _check_reserved_markers(source)
     source, timeouts = rewrite_timeout_expressions(source, path)
     source = rewrite_pattern_assignments(source)
+    source = rewrite_positive_pattern_numbers(source)
     source = rewrite_case_atom_keys(source)
     chars = _SourceChars(source)
     try:
@@ -640,6 +641,42 @@ def rewrite_case_atom_keys(source: str) -> str:
                 finish = _offset(starts, source, tok.end)
                 edits.append((begin, finish, f"{ATOM_KEY_MARKER}.{tok.string}"))
 
+    for begin, finish, replacement in sorted(edits, reverse=True):
+        source = source[:begin] + replacement + source[finish:]
+    return source
+
+
+# --- rewrite: unary plus on a numeric pattern (Python 3.11–3.13) ---
+
+
+def rewrite_positive_pattern_numbers(source: str) -> str:
+    """``case +2:`` → ``case  2:``.
+
+    Eel treats a signed number as one literal in a pattern, but CPython's pattern grammar
+    before 3.14 accepts ``-1`` and rejects ``+2``.  The ``+`` is dropped (the parsed
+    pattern is the same positive number); the replacement keeps the column."""
+    if "case" not in source:
+        return source
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return source
+    starts = _line_offsets(source)
+    edits = []
+    for sig in _logical_segments(tokens):
+        if not sig or not (sig[0].type == tokenize.NAME and sig[0].string == "case"):
+            continue
+        start, end = _pattern_region(sig)
+        for i in range(start, end - 1):
+            tok = sig[i]
+            if (
+                tok.type == tokenize.OP
+                and tok.string == "+"
+                and sig[i + 1].type == tokenize.NUMBER
+            ):
+                begin = _offset(starts, source, tok.start)
+                finish = _offset(starts, source, tok.end)
+                edits.append((begin, finish, " "))
     for begin, finish, replacement in sorted(edits, reverse=True):
         source = source[:begin] + replacement + source[finish:]
     return source

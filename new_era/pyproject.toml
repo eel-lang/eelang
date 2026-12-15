@@ -27,6 +27,7 @@ eel = "eel.__main__:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
+notebook = ["ipykernel"]
 
 [tool.setuptools]
 packages = ["eel"]

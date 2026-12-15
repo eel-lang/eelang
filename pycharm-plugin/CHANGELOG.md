@@ -5,29 +5,19 @@
 ## [Unreleased]
 ### Added
 - `.eel` files: their own language, file type and PSI file on top of the Python plugin's parser
-- eel's own errors: no `for`/`while`, `class`, `del`, `try`, `with`, `global`, `nonlocal`,
-  `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generators, assignment expressions,
-  keyword and star arguments, `is`/`is not`, `~`, bitwise operators, comparison chains,
-  `import *`, relative imports, annotations without a value
-- pattern rules: one or more branches for `match`, `case Timeout(ms):` as the last clause of
-  `match receive():` only, no as-pattern or `**rest`, one trailing star, a star only for a
-  lowercase name
-- atoms: capitalized names highlighted as predefined constants, and rejected as function,
-  parameter or decorator names
-- Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays Python
-- guards: a call, `in`, indexing, a comprehension, `a if c else b`, `%`, `//` and `**` are errors
-  in a guard — it has to stay an Erlang guard
-- or-patterns (`case p1 | p2:`) must bind the same names; a capitalized name is an atom
-- names: a duplicate `def` of the same name and arity, a reserved name (`receive`, `Timeout`,
-  `eel_rt`, `__eel_match__`, `__eel_key__`), a call of a function arity nobody defines, a module function with
-  several arities / an imported function / a builtin used as a value, the fixed arity of a builtin
-  (`print`, `zip`, `len`, `send`, `self`, `spawn`, `enumerate`, `range`), and a rebinding of a name a
-  closure has already read
-- completion offers only eel's own names — parameters, locals, module functions, imports, the
-  builtins, `receive`/`Timeout`, and the atoms spelled in the file — never Python's builtins
-- a dictionary target (`{"k": v} = d`) binds its values, and a comprehension target is local to the
-  comprehension — the name rules see both the way the compiler does
-- an atom key of a case mapping (`case {Ok: x}:`) is an atom, not the Python error
-  "Key pattern can only be a value pattern or a literal pattern"
-- the Python inspections are told what eel means: a body's last value is its value, a discarded
-  value / unused binding / rebinding is not a warning, `{"key": x} = data` is a pattern
+- new-era eel rules: no loops, classes, exceptions, mutation (`|=`/`+=`), sets, f-strings, bytes,
+  slices, starred expressions, walrus, `is`/`is not`, bitwise operators or comparison chains
+- flat modules with canonical CapWords names: `from Lists import map`, `Lists.map(...)`; `import`,
+  hierarchical and relative imports are errors, module names and import aliases are validated
+- function values only with explicit arity (`f/N`, `Lists.map/N`, `map/N`); module functions
+  overload by arity; decorators only on top-level `def`s and checked for arity and existence
+- single-binding names and all-paths checking (`unsafe variable`), pattern rules, comprehension
+  target freshness, reserved names, and imported-name collisions
+- `match`/`case`: a single plain branch needs `=`, type and or-patterns are allowed, duplicate
+  pattern names are rejected, `Timeout` only as the last clause of `match receive():`
+- guards stay Erlang guards (no calls, `in`, indexing, comprehensions, `%`, `//`, `**`, unary `+`)
+- stdlib method whitelist with arity checks; unknown methods are errors
+- completion offers only eel's own names; the Python inspections are told what eel means
+- Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays
+  Python; cells follow the new-era session (cell imports, definitely-bound export, no `def`
+  redefinition)

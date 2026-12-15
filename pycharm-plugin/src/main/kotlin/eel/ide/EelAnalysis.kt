@@ -1,0 +1,1942 @@
+package eel.ide
+
+import com.intellij.lang.ASTNode
+import com.intellij.openapi.util.Key
+import com.intellij.openapi.util.TextRange
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
+import com.intellij.psi.util.CachedValue
+import com.intellij.psi.util.CachedValueProvider
+import com.intellij.psi.util.CachedValuesManager
+import com.intellij.psi.util.PsiModificationTracker
+import com.intellij.psi.util.PsiTreeUtil
+import com.jetbrains.python.PyTokenTypes
+import com.jetbrains.python.psi.PyAssertStatement
+import com.jetbrains.python.psi.PyAsPattern
+import com.jetbrains.python.psi.PyAssignmentExpression
+import com.jetbrains.python.psi.PyAssignmentStatement
+import com.jetbrains.python.psi.PyAugAssignmentStatement
+import com.jetbrains.python.psi.PyBinaryExpression
+import com.jetbrains.python.psi.PyBoolLiteralExpression
+import com.jetbrains.python.psi.PyBreakStatement
+import com.jetbrains.python.psi.PyCallExpression
+import com.jetbrains.python.psi.PyCapturePattern
+import com.jetbrains.python.psi.PyCaseClause
+import com.jetbrains.python.psi.PyClass
+import com.jetbrains.python.psi.PyClassPattern
+import com.jetbrains.python.psi.PyComprehensionElement
+import com.jetbrains.python.psi.PyComprehensionForComponent
+import com.jetbrains.python.psi.PyComprehensionIfComponent
+import com.jetbrains.python.psi.PyConditionalExpression
+import com.jetbrains.python.psi.PyContinueStatement
+import com.jetbrains.python.psi.PyDecorator
+import com.jetbrains.python.psi.PyDelStatement
+import com.jetbrains.python.psi.PyDictCompExpression
+import com.jetbrains.python.psi.PyDictLiteralExpression
+import com.jetbrains.python.psi.PyDoubleStarExpression
+import com.jetbrains.python.psi.PyDoubleStarPattern
+import com.jetbrains.python.psi.PyEllipsisLiteralExpression
+import com.jetbrains.python.psi.PyExpression
+import com.jetbrains.python.psi.PyExpressionStatement
+import com.jetbrains.python.psi.PyFile
+import com.jetbrains.python.psi.PyForStatement
+import com.jetbrains.python.psi.PyFromImportStatement
+import com.jetbrains.python.psi.PyFunction
+import com.jetbrains.python.psi.PyGeneratorExpression
+import com.jetbrains.python.psi.PyGlobalStatement
+import com.jetbrains.python.psi.PyGroupPattern
+import com.jetbrains.python.psi.PyIfStatement
+import com.jetbrains.python.psi.PyImportElement
+import com.jetbrains.python.psi.PyImportStatement
+import com.jetbrains.python.psi.PyKeyValueExpression
+import com.jetbrains.python.psi.PyKeyValuePattern
+import com.jetbrains.python.psi.PyKeywordArgument
+import com.jetbrains.python.psi.PyKeywordPattern
+import com.jetbrains.python.psi.PyLambdaExpression
+import com.jetbrains.python.psi.PyListCompExpression
+import com.jetbrains.python.psi.PyListLiteralExpression
+import com.jetbrains.python.psi.PyLiteralPattern
+import com.jetbrains.python.psi.PyMappingPattern
+import com.jetbrains.python.psi.PyMatchStatement
+import com.jetbrains.python.psi.PyNamedParameter
+import com.jetbrains.python.psi.PyNoneLiteralExpression
+import com.jetbrains.python.psi.PyNonlocalStatement
+import com.jetbrains.python.psi.PyNumericLiteralExpression
+import com.jetbrains.python.psi.PyOrPattern
+import com.jetbrains.python.psi.PyParameter
+import com.jetbrains.python.psi.PyParameterList
+import com.jetbrains.python.psi.PyParenthesizedExpression
+import com.jetbrains.python.psi.PyPassStatement
+import com.jetbrains.python.psi.PyPattern
+import com.jetbrains.python.psi.PyPrefixExpression
+import com.jetbrains.python.psi.PyQualifiedExpression
+import com.jetbrains.python.psi.PyRaiseStatement
+import com.jetbrains.python.psi.PyReferenceExpression
+import com.jetbrains.python.psi.PyReturnStatement
+import com.jetbrains.python.psi.PySequencePattern
+import com.jetbrains.python.psi.PySetCompExpression
+import com.jetbrains.python.psi.PySetLiteralExpression
+import com.jetbrains.python.psi.PySingleStarPattern
+import com.jetbrains.python.psi.PySingleStarParameter
+import com.jetbrains.python.psi.PySlashParameter
+import com.jetbrains.python.psi.PySliceItem
+import com.jetbrains.python.psi.PyStarArgument
+import com.jetbrains.python.psi.PyStarExpression
+import com.jetbrains.python.psi.PyStatement
+import com.jetbrains.python.psi.PyStringLiteralExpression
+import com.jetbrains.python.psi.PySubscriptionExpression
+import com.jetbrains.python.psi.PyTargetExpression
+import com.jetbrains.python.psi.PyTryExceptStatement
+import com.jetbrains.python.psi.PyTupleExpression
+import com.jetbrains.python.psi.PyTupleParameter
+import com.jetbrains.python.psi.PyTypeDeclarationStatement
+import com.jetbrains.python.psi.PyValuePattern
+import com.jetbrains.python.psi.PyWhileStatement
+import com.jetbrains.python.psi.PyWildcardPattern
+import com.jetbrains.python.psi.PyWithStatement
+import com.jetbrains.python.psi.PyYieldExpression
+import java.math.BigInteger
+
+internal data class EelDiagnostic(val range: TextRange, val message: String)
+
+internal class EelFileDiagnostics(val byElement: Map<PsiElement, List<EelDiagnostic>>)
+
+private val DIAGNOSTICS_KEY: Key<CachedValue<EelFileDiagnostics>> =
+    Key.create("eel.fileDiagnostics")
+
+internal fun eelFileDiagnostics(file: PsiFile): EelFileDiagnostics =
+    CachedValuesManager.getCachedValue(file as PyFile, DIAGNOSTICS_KEY) {
+        val result = try {
+            EelAnalyzer(file).run()
+        } catch (e: Exception) {
+            // Partial/incomplete code must never break highlighting.
+            EelFileDiagnostics(emptyMap())
+        }
+        CachedValueProvider.Result.create(result, PsiModificationTracker.MODIFICATION_COUNT)
+    }
+
+private data class ImportInfo(val module: String, val function: String, val alias: String)
+
+private const val TIMEOUT_ONLY = "Timeout is only allowed inside `match receive():`"
+private const val ATTR_ACCESS =
+    "attribute access is not supported (stdlib methods are called as value.method(...), modules as Module.function(...))"
+private const val CALL_FORM =
+    "a call is only allowed on a name, Module.function or a method"
+private const val KEY_MUST_BE_LITERAL =
+    "a dictionary pattern key must be a literal or a capitalized atom"
+private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute"
+
+private class Scope(val parent: Scope?) {
+    val bound = mutableSetOf<String>()
+    val maybe = mutableSetOf<String>()
+    val funArities = mutableMapOf<String, Int>()
+
+    fun copy(): Scope {
+        val other = Scope(parent)
+        other.bound.addAll(bound)
+        other.maybe.addAll(maybe)
+        other.funArities.putAll(funArities)
+        return other
+    }
+}
+
+internal fun PyReferenceExpression.isClassNameOfPattern(): Boolean =
+    PsiTreeUtil.getParentOfType(this, PyClassPattern::class.java)?.classNameReference === this
+
+private class EelAnalyzer(private val file: PyFile) {
+    private val diagnostics = LinkedHashMap<PsiElement, MutableList<EelDiagnostic>>()
+    private val imports = LinkedHashMap<String, ImportInfo>()
+    private val moduleArities = LinkedHashMap<String, MutableSet<Int>>()
+    private var topFunctions: List<PyFunction> = emptyList()
+
+    fun run(): EelFileDiagnostics {
+        if (file.isEelModule()) analyzeModule() else analyzeNotebook()
+        return EelFileDiagnostics(diagnostics.mapValues { (_, list) -> list.toList() })
+    }
+
+    // ---- reporting -------------------------------------------------------------------------
+
+    private fun ownerOf(target: PsiElement): PsiElement? {
+        var element: PsiElement? = target
+        while (element != null) {
+            if (element is PsiFile) return element
+            if (element is PyStatement) return element
+            element = element.parent
+        }
+        return null
+    }
+
+    private fun report(target: PsiElement, message: String, range: TextRange = target.textRange) {
+        val owner = ownerOf(target) ?: return
+        val list = diagnostics.getOrPut(owner) { mutableListOf() }
+        if (list.none { it.range == range && it.message == message }) {
+            list.add(EelDiagnostic(range, message))
+        }
+    }
+
+    private fun reportKeyword(statement: PsiElement, type: com.intellij.psi.tree.IElementType, message: String) {
+        val leaf = findLeaf(statement.node, type)
+        report(statement, message, leaf?.textRange ?: statement.textRange)
+    }
+
+    private fun reportFirstToken(statement: PsiElement, message: String) {
+        val leaf = firstLeaf(statement.node)
+        report(statement, message, leaf?.textRange ?: statement.textRange)
+    }
+
+    private fun findLeaf(node: ASTNode, type: com.intellij.psi.tree.IElementType): ASTNode? {
+        var child = node.firstChildNode
+        while (child != null) {
+            if (child.elementType == type) return child
+            findLeaf(child, type)?.let { return it }
+            child = child.treeNext
+        }
+        return null
+    }
+
+    private fun firstLeaf(node: ASTNode): ASTNode? {
+        var current = node
+        while (current.firstChildNode != null) current = current.firstChildNode!!
+        return current
+    }
+
+    // ---- module and imports ----------------------------------------------------------------
+
+    private fun analyzeModule() {
+        val statements = file.children.filterIsInstance<PyStatement>()
+        topFunctions = statements.filterIsInstance<PyFunction>()
+
+        for (statement in statements) {
+            when (statement) {
+                is PyImportStatement ->
+                    report(statement, "`import` is not supported — use from Module import function")
+                is PyFromImportStatement -> collectImports(statement)
+                is PyClass -> reportKeyword(statement, PyTokenTypes.CLASS_KEYWORD, "classes are not supported — eel has no types")
+                is PyFunction -> if (statement.isAsync) report(statement, "async functions are not supported")
+                else -> reportFirstToken(statement, "only def and from … import are allowed at the top level")
+            }
+        }
+
+        for (function in topFunctions) {
+            val name = function.name ?: continue
+            moduleArities.getOrPut(name) { mutableSetOf() } += functionArity(function)
+        }
+
+        val seen = mutableSetOf<Pair<String, Int>>()
+        for (function in topFunctions) {
+            if (function.isAsync) continue
+            val name = function.name ?: continue
+            val target = function.nameIdentifier ?: function
+            when {
+                name.isEmpty() -> report(function, "function name is empty")
+                name == "_" -> report(target, "function name '_' is reserved")
+                name[0].isUpperCase() -> report(target, "capitalized names are atoms — a function name is lowercase")
+                name in EelNames.RESERVED_NAMES -> report(target, "name '$name' is reserved by the compiler")
+                name in imports -> report(target, "defining imported function '$name'")
+            }
+            val arity = functionArity(function)
+            if ((name to arity) in seen) report(target, "duplicate definition of function $name/$arity")
+            seen += name to arity
+        }
+
+        if (topFunctions.isEmpty()) {
+            val target = statements.firstOrNull() ?: file
+            report(target, "a module must define at least one function")
+        }
+
+        for (function in topFunctions) {
+            if (function.isAsync) continue
+            analyzeTopDecorators(function)
+            analyzeFunction(function, parent = null, ownName = null)
+        }
+    }
+
+    private fun collectImports(statement: PyFromImportStatement) {
+        if (statement.relativeLevel > 0) {
+            report(statement, "relative imports are not supported")
+            return
+        }
+        val module = statement.importSourceQName?.toString()
+            ?: statement.importSource?.text?.replace(" ", "")
+        if (module.isNullOrEmpty()) {
+            report(statement, "import without a module name")
+            return
+        }
+        if ('.' in module) {
+            report(statement, "hierarchical imports are not supported — modules are flat")
+            return
+        }
+        EelNames.moduleNameError(module)?.let { report(statement, it) }
+        if (statement.isStarImport) report(statement, "import * is not supported")
+        val moduleAtom = EelNames.snakeCase(module)
+
+        for (element in statement.importElements) {
+            val function = element.importedQName?.toString() ?: element.name ?: continue
+            if (function == "*") continue
+            when {
+                function.isEmpty() -> report(element, "imported function name is empty")
+                function == "_" -> report(element, "imported function name '_' is reserved")
+                function[0].isUpperCase() ->
+                    report(element, "capitalized names are atoms — a imported function name is lowercase")
+                function in EelNames.RESERVED_NAMES ->
+                    report(element, "name '$function' is reserved by the compiler")
+            }
+            val local = element.asName ?: function
+            when {
+                local.isEmpty() -> Unit
+                local[0].isUpperCase() ->
+                    report(element, "capitalized names are atoms — an import alias is lowercase")
+                local == "_" -> report(element, "'_' cannot be an import alias")
+                local in EelNames.RESERVED_NAMES ->
+                    report(element, "name '$local' is reserved by the compiler")
+            }
+            val entry = ImportInfo(moduleAtom, function, local)
+            val existing = imports[local]
+            if (existing == null) {
+                imports[local] = entry
+            } else if (existing != entry) {
+                report(
+                    element,
+                    "duplicate import of '$local' (already from ${existing.module} import ${existing.function})",
+                )
+            }
+        }
+    }
+
+    private fun analyzeTopDecorators(function: PyFunction) {
+        val moduleScope = Scope(null)
+        function.decoratorList?.decorators?.forEach { analyzeDecorator(it, moduleScope) }
+    }
+
+    private fun analyzeNotebook() {
+        val scope = Scope(null)
+        for (cell in notebookCells()) {
+            for (statement in cell) {
+                when (statement) {
+                    is PyImportStatement ->
+                        report(statement, "`import` is not supported — use from Module import function")
+                    is PyFromImportStatement -> {
+                        checkNotebookImportCollision(statement, scope)
+                        collectImports(statement)
+                    }
+                }
+            }
+            val body = cell.filterNot {
+                it is PyFromImportStatement || it is PyImportStatement
+            }
+            val cellDefs = mutableListOf<PyFunction>()
+            collectCellDefs(body, cellDefs)
+            val seen = mutableSetOf<String>()
+            for (function in cellDefs) {
+                val name = function.name ?: continue
+                if (name in scope.bound || name in seen) {
+                    report(
+                        function.nameIdentifier ?: function,
+                        "name '$name' is already defined — restart the kernel to redefine it",
+                    )
+                }
+                seen += name
+            }
+            for ((index, statement) in body.withIndex()) {
+                analyzeStmt(statement, scope, index == body.lastIndex)
+            }
+            // Only definitely-bound names leave a cell for the next one.
+            scope.maybe.clear()
+            scope.funArities.keys.retainAll(scope.bound)
+        }
+    }
+
+    private fun notebookCells(): List<List<PyStatement>> {
+        val cells = mutableListOf<MutableList<PyStatement>>()
+        var current = mutableListOf<PyStatement>()
+        for (child in file.children) {
+            if (child is com.intellij.psi.templateLanguages.OuterLanguageElement) {
+                if (current.isNotEmpty()) {
+                    cells += current
+                    current = mutableListOf()
+                }
+            } else if (child is PyStatement) {
+                current += child
+            }
+        }
+        if (current.isNotEmpty()) cells += current
+        return cells
+    }
+
+    private fun checkNotebookImportCollision(statement: PyFromImportStatement, scope: Scope) {
+        for (element in statement.importElements) {
+            val function = element.importedQName?.toString() ?: element.name ?: continue
+            if (function == "*") continue
+            val local = element.asName ?: function
+            if (local in scope.bound) {
+                report(element, "name '$local' is an imported function and cannot be used as a variable")
+            }
+        }
+    }
+
+    private fun collectCellDefs(statements: List<PyStatement>, out: MutableList<PyFunction>) {
+        for (statement in statements) {
+            when (statement) {
+                is PyFunction -> out += statement
+                is PyIfStatement -> {
+                    statement.ifPart?.statementList?.statements?.toList()?.let { collectCellDefs(it, out) }
+                    statement.elifParts.forEach { part ->
+                        part.statementList?.statements?.toList()?.let { collectCellDefs(it, out) }
+                    }
+                    statement.elsePart?.statementList?.statements?.toList()?.let { collectCellDefs(it, out) }
+                }
+                is PyMatchStatement -> statement.caseClauses.forEach { clause ->
+                    clause.statementList?.statements?.toList()?.let { collectCellDefs(it, out) }
+                }
+            }
+        }
+    }
+
+    // ---- functions, parameters, decorators -------------------------------------------------
+
+    private fun functionArity(function: PyFunction): Int =
+        function.parameterList.parameters.count { parameter ->
+            parameter.asNamed?.let { named ->
+                !named.isKeywordOnly && !named.isPositionalContainer && !named.isKeywordContainer
+            } == true
+        }
+
+    private fun analyzeFunction(function: PyFunction, parent: Scope?, ownName: String?) {
+        val parameters = validateParameters(function.parameterList, function, ownName)
+        val scope = Scope(parent)
+        for (name in parameters) if (name != "_") scope.bound.add(name)
+        if (ownName != null) {
+            scope.bound.add(ownName)
+            scope.funArities[ownName] = functionArity(function)
+        }
+        analyzeBlock(function.statementList?.statements?.toList().orEmpty(), scope, tail = true)
+    }
+
+    private fun validateParameters(list: PyParameterList, function: PsiElement, ownName: String?): List<String> {
+        val names = mutableListOf<String>()
+        for (parameter in list.parameters) {
+            val named = parameter.asNamed
+            if (named == null) {
+                if (parameter is PySlashParameter || parameter is PySingleStarParameter ||
+                    parameter is PyTupleParameter
+                ) {
+                    report(parameter, "parameters with defaults/vararg/kwonly are not supported")
+                }
+                continue
+            }
+            if (named.hasDefaultValue() || named.isPositionalContainer || named.isKeywordContainer ||
+                named.isKeywordOnly || named.isPositionalOnly
+            ) {
+                report(named, "parameters with defaults/vararg/kwonly are not supported")
+            }
+            val name = named.name
+            if (name == null) continue
+            if (name != "_") {
+                when {
+                    name[0].isUpperCase() ->
+                        report(named, "capitalized names are atoms — a parameter name is lowercase")
+                    name in EelNames.RESERVED_BINDINGS ->
+                        report(named, "name '$name' is reserved by the compiler")
+                    name in imports ->
+                        report(named, "parameter '$name' has the name of an imported function")
+                }
+            }
+            names += name
+        }
+        if (ownName != null && ownName in names) {
+            report(function, "parameter '$ownName' has the same name as the nested function")
+        }
+        return names
+    }
+
+    private fun analyzeDecorator(decorator: PyDecorator, scope: Scope) {
+        if (decorator.hasArgumentList()) {
+            analyzeCall(decorator, scope)
+            return
+        }
+        val expression = unwrap(decorator.expression)
+        if (expression !is PyReferenceExpression) {
+            report(decorator, "decorator must be a name, Module.function or a call of them")
+            return
+        }
+        if (!expression.isQualified) {
+            val name = expression.name ?: return
+            when {
+                name[0].isUpperCase() -> report(decorator, "capitalized names are atoms — not decorators")
+                name == "_" -> report(decorator, "decorator name '_' is reserved")
+                name in EelNames.RESERVED_BINDINGS ->
+                    report(decorator, "name '$name' is reserved by the compiler")
+                name in moduleArities -> {
+                    val arities = moduleArities[name]!!
+                    if (1 !in arities) {
+                        report(decorator, "decorator $name must take 1 argument (defined as ${listing(name, arities)})")
+                    }
+                }
+                name in imports -> Unit
+                name in EelNames.BUILTINS -> report(decorator, "builtin '$name' is not a decorator")
+                else -> report(decorator, "decorator $name/1 is not defined")
+            }
+            return
+        }
+        val qualifier = unwrap(expression.qualifier)
+        val attribute = expression.referencedName ?: return
+        if (qualifier is PyReferenceExpression && !qualifier.isQualified &&
+            qualifier.name?.firstOrNull()?.isUpperCase() == true
+        ) {
+            validateModule(qualifier.name!!, decorator)
+            validateFunctionAttr(attribute, decorator)
+        } else {
+            report(decorator, "decorator must be a name, Module.function or a call of them")
+        }
+    }
+
+    // ---- statements ------------------------------------------------------------------------
+
+    private fun analyzeBlock(statements: List<PyStatement>, scope: Scope, tail: Boolean) {
+        for ((index, statement) in statements.withIndex()) {
+            analyzeStmt(statement, scope, tail && index == statements.lastIndex)
+        }
+    }
+
+    private fun analyzeStmt(statement: PyStatement, scope: Scope, isTail: Boolean) {
+        when (statement) {
+            is PyFunction -> analyzeNestedFunction(statement, scope)
+            is PyAssignmentStatement -> analyzeAssignment(statement, scope)
+            is PyTypeDeclarationStatement ->
+                report(statement, "annotation without a value is not supported")
+            is PyAugAssignmentStatement ->
+                report(statement, "augmented assignment is not supported")
+            is PyExpressionStatement -> analyzeExpr(statement.expression, scope)
+            is PyReturnStatement -> {
+                if (!isTail) reportKeyword(statement, PyTokenTypes.RETURN_KEYWORD, "return is allowed only in tail position")
+                statement.expression?.let { analyzeExpr(it, scope) }
+            }
+            is PyPassStatement -> Unit
+            is PyIfStatement -> analyzeIf(statement, scope, isTail)
+            is PyMatchStatement -> analyzeMatch(statement, scope, isTail)
+            is PyImportStatement, is PyFromImportStatement ->
+                report(statement, "imports are only allowed at the top level")
+            is PyForStatement ->
+                reportKeyword(statement, PyTokenTypes.FOR_KEYWORD, "loop For is forbidden — eel has no mutation")
+            is PyWhileStatement ->
+                reportKeyword(statement, PyTokenTypes.WHILE_KEYWORD, "loop While is forbidden — eel has no mutation")
+            is PyClass ->
+                reportKeyword(statement, PyTokenTypes.CLASS_KEYWORD, "classes are not supported — eel has no types")
+            is PyAssertStatement -> reportKeyword(statement, PyTokenTypes.ASSERT_KEYWORD, "assert is not supported")
+            is PyDelStatement -> reportKeyword(statement, PyTokenTypes.DEL_KEYWORD, "del is forbidden")
+            is PyTryExceptStatement ->
+                reportKeyword(statement, PyTokenTypes.TRY_KEYWORD, "statement Try is not supported")
+            is PyWithStatement ->
+                reportKeyword(statement, PyTokenTypes.WITH_KEYWORD, "statement With is not supported")
+            is PyGlobalStatement ->
+                reportKeyword(statement, PyTokenTypes.GLOBAL_KEYWORD, "statement Global is not supported")
+            is PyNonlocalStatement ->
+                reportKeyword(statement, PyTokenTypes.NONLOCAL_KEYWORD, "statement Nonlocal is not supported")
+            is PyRaiseStatement ->
+                reportKeyword(statement, PyTokenTypes.RAISE_KEYWORD, "statement Raise is not supported")
+            is PyBreakStatement -> report(statement, "statement Break is not supported")
+            is PyContinueStatement -> report(statement, "statement Continue is not supported")
+            else -> Unit
+        }
+    }
+
+    private fun analyzeNestedFunction(function: PyFunction, scope: Scope) {
+        if (function.isAsync) {
+            report(function, "async functions are not supported")
+            return
+        }
+        val name = function.name
+        val target = function.nameIdentifier ?: function
+        var validName = name != null
+        if (name != null) {
+            when {
+                name == "_" -> {
+                    report(target, "function name '_' is reserved")
+                    validName = false
+                }
+                name[0].isUpperCase() -> {
+                    report(target, "capitalized names are atoms — a function name is lowercase")
+                    validName = false
+                }
+                name in EelNames.RESERVED_NAMES -> {
+                    report(target, "name '$name' is reserved by the compiler")
+                    validName = false
+                }
+                name in imports -> {
+                    report(target, "defining imported function '$name'")
+                    validName = false
+                }
+            }
+        }
+        val decorators = function.decoratorList?.decorators
+        if (!decorators.isNullOrEmpty()) {
+            report(decorators[0], "decorators are only allowed on a top-level def")
+            validName = false
+        }
+        if (name != null && validName) {
+            val fresh = bindPatternName(name, scope, target)
+            if (fresh) scope.funArities[name] = functionArity(function)
+        }
+        analyzeFunction(function, scope, name)
+    }
+
+    private fun analyzeAssignment(statement: PyAssignmentStatement, scope: Scope) {
+        val targets = statement.rawTargets
+        if (targets.size > 1) {
+            report(statement, "chained assignment a = b = … is not supported")
+            return
+        }
+        if (statement.annotation != null) {
+            val first = unwrap(targets.firstOrNull())
+            if (first is PyTupleExpression) {
+                report(statement, "only single target (not tuple) can be annotated")
+                return
+            }
+            val isName = (first is PyTargetExpression && !first.isQualified) ||
+                (first is PyReferenceExpression && !first.isQualified)
+            if (first != null && !isName) {
+                report(statement, "annotation is only allowed on a name")
+                return
+            }
+            if (statement.assignedValue == null) {
+                report(statement, "annotation without a value is not supported")
+                return
+            }
+        }
+        statement.assignedValue?.let { analyzeExpr(it, scope) }
+        for (target in targets) analyzeTargetExpression(target, scope)
+    }
+
+    private fun analyzeIf(statement: PyIfStatement, scope: Scope, isTail: Boolean) {
+        val paths = mutableListOf<Scope>()
+        val parts = mutableListOf<Pair<PyExpression?, List<PyStatement>>>()
+        statement.ifPart?.let { part ->
+            parts += part.condition to part.statementList?.statements?.toList().orEmpty()
+        }
+        statement.elifParts.forEach { part ->
+            parts += part.condition to part.statementList?.statements?.toList().orEmpty()
+        }
+        for ((condition, body) in parts) {
+            analyzeExpr(condition, scope)
+            val branch = scope.copy()
+            analyzeBlock(body, branch, isTail)
+            paths += branch
+        }
+        val elseScope = scope.copy()
+        statement.elsePart?.let { part ->
+            analyzeBlock(part.statementList?.statements?.toList().orEmpty(), elseScope, isTail)
+        }
+        paths += elseScope
+        mergePaths(scope, paths)
+    }
+
+    private fun analyzeMatch(statement: PyMatchStatement, scope: Scope, isTail: Boolean) {
+        val clauses = statement.caseClauses
+        var isReceive = false
+        val subject = statement.subject
+        val unwrappedSubject = unwrap(subject)
+        val subjectCallee = (unwrappedSubject as? PyCallExpression)?.let { unwrap(it.callee) }
+        val subjectIsReceiveCall = subjectCallee is PyReferenceExpression && !subjectCallee.isQualified &&
+            subjectCallee.name == EelNames.RECEIVE
+        if (subjectIsReceiveCall) {
+            if ((unwrappedSubject as PyCallExpression).arguments.isNotEmpty()) {
+                report(unwrappedSubject, "receive takes no arguments (use `case Timeout(ms):` for a timeout)")
+            } else {
+                isReceive = true
+            }
+        } else {
+            analyzeExpr(subject, scope)
+        }
+
+        var timeoutCase: PyCaseClause? = null
+        val ordinary = mutableListOf<PyCaseClause>()
+        for ((index, clause) in clauses.withIndex()) {
+            val pattern = clause.pattern
+            if (pattern is PyClassPattern && pattern.classNameReference?.name == EelNames.TIMEOUT) {
+                if (timeoutCase != null || index != clauses.lastIndex) {
+                    report(pattern, "Timeout clause must be the last one")
+                }
+                if (!isReceive) report(pattern, TIMEOUT_ONLY)
+                if (clause.guardCondition != null) report(pattern, "Timeout clause takes no guard")
+                val argumentList = pattern.argumentList
+                val arguments = argumentList?.patterns.orEmpty()
+                val keywords = argumentList?.let {
+                    PsiTreeUtil.getChildrenOfTypeAsList(it, PyKeywordPattern::class.java)
+                }.orEmpty()
+                if (arguments.size != 1 || keywords.isNotEmpty()) {
+                    report(pattern, "Timeout takes exactly one positional argument (milliseconds)")
+                }
+                timeoutCase = clause
+            } else {
+                ordinary += clause
+            }
+        }
+
+        if (!isReceive) {
+            if (clauses.size == 1 && ordinary.size == 1) {
+                val clause = ordinary[0]
+                if (clause.guardCondition == null && !patternIsComplex(clause.pattern)) {
+                    report(
+                        clause.pattern ?: clause,
+                        "a single-branch match with a plain pattern is not allowed — use `=`",
+                    )
+                }
+            }
+        } else if (ordinary.isEmpty() && timeoutCase == null) {
+            report(statement, "receive without case clauses")
+        }
+
+        val paths = mutableListOf<Scope>()
+        for (clause in ordinary) {
+            val clauseScope = scope.copy()
+            val seen = mutableSetOf<String>()
+            analyzePattern(clause.pattern, clauseScope, "case", seen)
+            clause.guardCondition?.let { analyzeGuard(it, clauseScope) }
+            analyzeBlock(clause.statementList?.statements?.toList().orEmpty(), clauseScope, isTail)
+            paths += clauseScope
+        }
+        if (timeoutCase != null) {
+            val pattern = timeoutCase.pattern as? PyClassPattern
+            analyzeTimeoutPatternArgument(pattern?.argumentList?.patterns?.firstOrNull(), scope)
+            val after = scope.copy()
+            analyzeBlock(timeoutCase.statementList?.statements?.toList().orEmpty(), after, isTail)
+            paths += after
+        }
+        if (paths.isNotEmpty()) mergePaths(scope, paths)
+    }
+
+    // ---- targets ---------------------------------------------------------------------------
+
+    private fun analyzeTargetExpression(expression: PyExpression?, scope: Scope): Set<String> {
+        val expr = unwrap(expression) ?: return emptySet()
+        return when (expr) {
+            is PyTargetExpression -> {
+                if (expr.isQualified) {
+                    report(expr, "unsupported assignment pattern")
+                    emptySet()
+                } else {
+                    analyzeTargetName(expr.name, expr, scope)
+                }
+            }
+            is PyReferenceExpression -> {
+                if (expr.isQualified) {
+                    report(expr, "unsupported assignment pattern")
+                    emptySet()
+                } else {
+                    analyzeTargetName(expr.name, expr, scope)
+                }
+            }
+            is PyTupleExpression -> {
+                val names = mutableSetOf<String>()
+                for (element in expr.elements) {
+                    if (element is PyStarExpression) {
+                        report(element, "* is not allowed in a tuple pattern")
+                    } else {
+                        names += analyzeTargetExpression(element, scope)
+                    }
+                }
+                names
+            }
+            is PyListLiteralExpression -> analyzeListTarget(expr, scope)
+            is PyDictLiteralExpression -> analyzeDictTarget(expr, scope)
+            is PyNumericLiteralExpression, is PyBoolLiteralExpression,
+            is PyNoneLiteralExpression, is PyStringLiteralExpression -> {
+                checkPatternLiteralConstant(expr, expr)
+                emptySet()
+            }
+            is PyEllipsisLiteralExpression -> {
+                report(expr, "unsupported literal")
+                emptySet()
+            }
+            is PyPrefixExpression -> {
+                val text = expr.psiOperator?.text
+                val operand = unwrap(expr.operand)
+                if ((text == "-" || text == "+") && operand is PyNumericLiteralExpression &&
+                    !isComplex(operand)
+                ) {
+                    emptySet()
+                } else {
+                    report(expr, "unsupported assignment pattern")
+                    emptySet()
+                }
+            }
+            is PyCallExpression -> {
+                report(expr, "type patterns are only allowed in match/case")
+                emptySet()
+            }
+            is PyStarExpression -> {
+                report(expr, "star is only allowed in a list pattern")
+                emptySet()
+            }
+            else -> {
+                report(expr, "unsupported assignment pattern")
+                emptySet()
+            }
+        }
+    }
+
+    private fun analyzeTargetName(name: String?, target: PsiElement, scope: Scope): Set<String> {
+        if (name == null) return emptySet()
+        if (name == "Timeout") {
+            report(target, TIMEOUT_ONLY)
+            return emptySet()
+        }
+        if (name == "_") return emptySet()
+        if (name[0].isUpperCase()) {
+            if (name in EelNames.RESERVED_NAMES) {
+                report(target, "name '$name' is reserved by the compiler")
+            }
+            return emptySet()
+        }
+        bindPatternName(name, scope, target)
+        return setOf(name)
+    }
+
+    private fun analyzeListTarget(list: PyListLiteralExpression, scope: Scope): Set<String> {
+        val elements = list.elements
+        val stars = elements.filterIsInstance<PyStarExpression>()
+        if (stars.isNotEmpty() && (stars.size != 1 || elements.lastOrNull() !is PyStarExpression)) {
+            report(list, "only one star, and at the end of the pattern")
+        }
+        val names = mutableSetOf<String>()
+        for (element in elements) {
+            if (element is PyStarExpression) {
+                val operand = unwrap(element.expression)
+                val target = operand as? PyTargetExpression ?: operand as? PyReferenceExpression
+                val name = target?.let { if (it is PyReferenceExpression && it.isQualified) null else it.name }
+                when {
+                    name == null -> report(element, "star is only allowed for a lowercase name")
+                    name == "_" -> Unit
+                    name == "Timeout" -> report(element, TIMEOUT_ONLY)
+                    name[0].isUpperCase() -> report(element, "star is only allowed for a lowercase name")
+                    else -> {
+                        bindPatternName(name, scope, target)
+                        names += name
+                    }
+                }
+            } else {
+                names += analyzeTargetExpression(element, scope)
+            }
+        }
+        return names
+    }
+
+    private fun analyzeDictTarget(dict: PyDictLiteralExpression, scope: Scope): Set<String> {
+        val names = mutableSetOf<String>()
+        for (child in dict.children) {
+            when (child) {
+                is PyDoubleStarExpression -> report(child, "** in a pattern is not supported")
+                is PyKeyValueExpression -> {
+                    checkDictionaryPatternKey(child.key)
+                    names += analyzeTargetExpression(child.value, scope)
+                }
+            }
+        }
+        return names
+    }
+
+    private fun checkDictionaryPatternKey(key: PyExpression?) {
+        val expr = unwrap(key) ?: return
+        when (expr) {
+            is PyStringLiteralExpression -> {
+                if (expr.stringElements.any { it.isBytes }) report(expr, "bytes literals are not supported")
+                else if (expr.stringElements.any { it.isTemplate || it.isFormatted }) report(expr, KEY_MUST_BE_LITERAL)
+            }
+            is PyNumericLiteralExpression -> if (isComplex(expr)) report(expr, "complex literals are not supported")
+            is PyBoolLiteralExpression, is PyNoneLiteralExpression -> Unit
+            is PyEllipsisLiteralExpression -> report(expr, "unsupported literal")
+            is PyPrefixExpression -> {
+                val text = expr.psiOperator?.text
+                val operand = unwrap(expr.operand)
+                if ((text == "-" || text == "+") && operand is PyNumericLiteralExpression && !isComplex(operand)) {
+                    Unit
+                } else {
+                    report(expr, KEY_MUST_BE_LITERAL)
+                }
+            }
+            is PyReferenceExpression -> {
+                if (expr.isQualified) {
+                    report(expr, KEY_MUST_BE_LITERAL)
+                } else {
+                    val name = expr.name
+                    if (name == "Timeout") report(expr, TIMEOUT_ONLY)
+                    else if (name == null || name.isEmpty() || !name[0].isUpperCase()) report(expr, KEY_MUST_BE_LITERAL)
+                }
+            }
+            is PyTargetExpression -> {
+                val name = expr.name
+                if (name == "Timeout") report(expr, TIMEOUT_ONLY)
+                else if (name == null || name.isEmpty() || !name[0].isUpperCase()) report(expr, KEY_MUST_BE_LITERAL)
+            }
+            else -> report(expr, KEY_MUST_BE_LITERAL)
+        }
+    }
+
+    private fun checkPatternLiteralConstant(expression: PyExpression?, target: PsiElement) {
+        val expr = unwrap(expression) ?: return
+        when (expr) {
+            is PyStringLiteralExpression -> {
+                if (expr.stringElements.any { it.isBytes }) report(target, "bytes literals are not supported")
+                else if (expr.stringElements.any { it.isTemplate || it.isFormatted }) {
+                    report(target, "unsupported literal pattern")
+                }
+            }
+            is PyNumericLiteralExpression -> if (isComplex(expr)) report(target, "complex literals are not supported")
+            is PyBoolLiteralExpression, is PyNoneLiteralExpression -> Unit
+            is PyEllipsisLiteralExpression -> report(target, "unsupported literal")
+            is PyPrefixExpression -> {
+                val text = expr.psiOperator?.text
+                val operand = unwrap(expr.operand)
+                if ((text == "-" || text == "+") && operand is PyNumericLiteralExpression && !isComplex(operand)) {
+                    Unit
+                } else {
+                    report(target, "unsupported literal pattern")
+                }
+            }
+            is PyReferenceExpression -> {
+                val name = expr.name
+                if (name == "Timeout") report(target, TIMEOUT_ONLY)
+                else if (name == null || name.isEmpty() || !name[0].isUpperCase()) {
+                    report(target, "unsupported literal pattern")
+                }
+            }
+            else -> report(target, "unsupported literal pattern")
+        }
+    }
+
+    // ---- patterns --------------------------------------------------------------------------
+
+    private fun analyzePattern(
+        pattern: PyPattern?,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        val p = pattern ?: return emptySet()
+        return when (p) {
+            is PyWildcardPattern -> emptySet()
+            is PyCapturePattern -> analyzeCapturePattern(p, scope, mode, seen)
+            is PyLiteralPattern -> {
+                checkPatternLiteralConstant(p.expression, p)
+                emptySet()
+            }
+            is PyValuePattern -> {
+                checkPatternValue(p)
+                emptySet()
+            }
+            is PySequencePattern -> analyzeSequencePattern(p, scope, mode, seen)
+            is PyMappingPattern -> analyzeMappingPattern(p, scope, mode, seen)
+            is PyClassPattern -> analyzeClassPattern(p, mode)
+            is PyOrPattern -> analyzeOrPattern(p, scope, mode, seen)
+            is PyAsPattern -> {
+                if (p.getPattern() != null) {
+                    report(p, "as-pattern is not supported")
+                    emptySet()
+                } else {
+                    val target = p.getTarget()
+                    val name = target?.name
+                    when {
+                        name == null || name == "_" -> emptySet()
+                        name == "Timeout" -> {
+                            report(p, TIMEOUT_ONLY)
+                            emptySet()
+                        }
+                        name[0].isUpperCase() -> emptySet()
+                        else -> {
+                            if (mode == "case") {
+                                if (name in seen) report(p, "duplicate name '$name' in a pattern")
+                                else seen += name
+                            }
+                            bindPatternName(name, scope, target ?: p)
+                            setOf(name)
+                        }
+                    }
+                }
+            }
+            is PyGroupPattern -> analyzePattern(p.pattern, scope, mode, seen)
+            is PySingleStarPattern -> analyzeStarPattern(p, scope, mode, seen)
+            is PyDoubleStarPattern -> {
+                report(p, "**rest in a pattern is not supported")
+                emptySet()
+            }
+            else -> emptySet()
+        }
+    }
+
+    private fun analyzeCapturePattern(
+        pattern: PyCapturePattern,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        val target = pattern.getTarget()
+        val name = target?.name ?: return emptySet()
+        if (name == "_") return emptySet()
+        if (name == "Timeout") {
+            report(pattern, TIMEOUT_ONLY)
+            return emptySet()
+        }
+        if (name[0].isUpperCase()) {
+            if (name in EelNames.RESERVED_NAMES) {
+                report(pattern, "name '$name' is reserved by the compiler")
+            }
+            return emptySet()
+        }
+        if (mode == "case") {
+            if (name in seen) report(pattern, "duplicate name '$name' in a pattern")
+            else seen += name
+        }
+        bindPatternName(name, scope, target ?: pattern)
+        return setOf(name)
+    }
+
+    private fun analyzeStarPattern(
+        star: PySingleStarPattern,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        val inner = star.pattern
+        if (inner is PyWildcardPattern) return emptySet()
+        val capture = inner as? PyCapturePattern
+        val target = capture?.getTarget()
+        val name = target?.name ?: return run {
+            report(star, "star is only allowed for a lowercase name")
+            emptySet()
+        }
+        if (name == "_") return emptySet()
+        if (name == "Timeout") {
+            report(star, TIMEOUT_ONLY)
+            return emptySet()
+        }
+        if (name[0].isUpperCase()) {
+            report(star, "star is only allowed for a lowercase name")
+            return emptySet()
+        }
+        if (mode == "case") {
+            if (name in seen) report(star, "duplicate name '$name' in a pattern")
+            else seen += name
+        }
+        bindPatternName(name, scope, target ?: star)
+        return setOf(name)
+    }
+
+    private fun analyzeSequencePattern(
+        pattern: PySequencePattern,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        val elements = pattern.elements
+        val isList = pattern.text.trimStart().startsWith("[")
+        val stars = elements.filterIsInstance<PySingleStarPattern>()
+        if (stars.isNotEmpty()) {
+            if (!isList) report(pattern, "* is only allowed in a list pattern")
+            if (stars.size > 1 || elements.lastOrNull() !is PySingleStarPattern) {
+                report(pattern, "only one star, and at the end of the pattern")
+            }
+        }
+        val names = mutableSetOf<String>()
+        for (element in elements) {
+            names += if (element is PySingleStarPattern) {
+                analyzeStarPattern(element, scope, mode, seen)
+            } else {
+                analyzePattern(element, scope, mode, seen)
+            }
+        }
+        return names
+    }
+
+    private fun analyzeMappingPattern(
+        pattern: PyMappingPattern,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        val names = mutableSetOf<String>()
+        if (PsiTreeUtil.getChildrenOfTypeAsList(pattern, PyDoubleStarPattern::class.java).isNotEmpty()) {
+            report(pattern, "**rest in a pattern is not supported")
+        }
+        for (entry in PsiTreeUtil.getChildrenOfTypeAsList(pattern, PyKeyValuePattern::class.java)) {
+            checkMappingPatternKey(entry.keyPattern)
+            names += analyzePattern(entry.valuePattern, scope, mode, seen)
+        }
+        return names
+    }
+
+    private fun checkMappingPatternKey(pattern: PyPattern?) {
+        val p = pattern ?: return
+        when (p) {
+            is PyCapturePattern -> {
+                val name = p.getTarget()?.name ?: return
+                when {
+                    name == "Timeout" -> report(p, TIMEOUT_ONLY)
+                    name.isEmpty() || !name[0].isUpperCase() -> report(p, KEY_MUST_BE_LITERAL)
+                }
+            }
+            is PyValuePattern -> {
+                val value = p.value
+                if (value.isQualified) {
+                    val qualifier = unwrap(value.qualifier)
+                    val marker = qualifier as? PyReferenceExpression
+                    if (marker != null && !marker.isQualified && marker.name == EelNames.ATOM_KEY_MARKER) {
+                        val attr = value.referencedName
+                        if (attr == "Timeout") report(p, TIMEOUT_ONLY)
+                        else if (attr.isNullOrEmpty() || !attr[0].isUpperCase()) report(p, KEY_MUST_BE_LITERAL)
+                    } else {
+                        report(p, KEY_MUST_BE_LITERAL)
+                    }
+                } else {
+                    val name = value.name
+                    when {
+                        name == "Timeout" -> report(p, TIMEOUT_ONLY)
+                        name.isNullOrEmpty() || !name[0].isUpperCase() -> report(p, KEY_MUST_BE_LITERAL)
+                    }
+                }
+            }
+            is PyLiteralPattern -> checkPatternLiteralConstant(p.expression, p)
+            else -> report(p, KEY_MUST_BE_LITERAL)
+        }
+    }
+
+    private fun checkPatternValue(pattern: PyValuePattern) {
+        val value = pattern.value
+        if (!value.isQualified) {
+            val name = value.name
+            when {
+                name == "Timeout" -> report(pattern, TIMEOUT_ONLY)
+                name.isNullOrEmpty() || !name[0].isUpperCase() -> report(pattern, KEY_MUST_BE_LITERAL)
+            }
+            return
+        }
+        val qualifier = unwrap(value.qualifier)
+        val marker = qualifier as? PyReferenceExpression
+        if (marker != null && !marker.isQualified && marker.name == EelNames.ATOM_KEY_MARKER) {
+            val attribute = value.referencedName
+            when {
+                attribute == "Timeout" -> report(pattern, TIMEOUT_ONLY)
+                attribute.isNullOrEmpty() || !attribute[0].isUpperCase() -> report(pattern, KEY_MUST_BE_LITERAL)
+            }
+        } else {
+            report(pattern, KEY_MUST_BE_LITERAL)
+        }
+    }
+
+    private fun analyzeClassPattern(pattern: PyClassPattern, mode: String): Set<String> {
+        val reference = pattern.classNameReference
+        val name = reference?.name
+        if (name == EelNames.TIMEOUT) {
+            report(pattern, TIMEOUT_ONLY)
+            return emptySet()
+        }
+        if (name != null && name in EelNames.TYPE_CHECKERS) {
+            val argumentList = pattern.argumentList
+            val arguments = argumentList?.patterns.orEmpty()
+            val keywords = argumentList?.let {
+                PsiTreeUtil.getChildrenOfTypeAsList(it, PyKeywordPattern::class.java)
+            }.orEmpty()
+            if (arguments.isNotEmpty() || keywords.isNotEmpty()) report(pattern, "$name() takes no arguments")
+            if (mode != "case") report(pattern, "a type pattern is only allowed in match/case")
+            return emptySet()
+        }
+        if (name != null && name[0].isUpperCase()) {
+            report(pattern, "capitalized pattern takes no arguments — eel has no types in this release")
+        } else if (name != null) {
+            report(
+                pattern,
+                "unknown pattern $name(…) — type patterns are ${EelNames.TYPE_CHECKERS.joinToString(", ")}",
+            )
+        } else if (reference != null && reference.isQualified) {
+            report(pattern, "pattern Attribute is not supported")
+        }
+        return emptySet()
+    }
+
+    private fun analyzeOrPattern(
+        pattern: PyOrPattern,
+        scope: Scope,
+        mode: String,
+        seen: MutableSet<String>,
+    ): Set<String> {
+        if (mode != "case") {
+            report(pattern, "an or-pattern is only allowed in match/case")
+            return emptySet()
+        }
+        val baseBound = scope.bound.toMutableSet()
+        val baseMaybe = scope.maybe.toMutableSet()
+        val results = mutableListOf<Pair<Scope, MutableSet<String>>>()
+        val alternativeNames = mutableListOf<Set<String>>()
+        for (alternative in pattern.alternatives) {
+            val altScope = Scope(scope.parent)
+            altScope.bound.addAll(baseBound)
+            altScope.maybe.addAll(baseMaybe)
+            val altSeen = seen.toMutableSet()
+            alternativeNames += analyzePattern(alternative, altScope, mode, altSeen)
+            results += altScope to altSeen
+        }
+        if (alternativeNames.isNotEmpty() && alternativeNames.any { it != alternativeNames[0] }) {
+            report(pattern, "or-pattern alternatives must bind the same names")
+        }
+        val (firstScope, firstSeen) = results.first()
+        scope.bound.clear()
+        scope.bound.addAll(firstScope.bound)
+        scope.maybe.clear()
+        scope.maybe.addAll(firstScope.maybe)
+        seen.clear()
+        seen.addAll(firstSeen)
+        return alternativeNames.firstOrNull().orEmpty()
+    }
+
+    private fun patternIsComplex(pattern: PyPattern?): Boolean {
+        val p = pattern ?: return false
+        if (p is PyOrPattern) return true
+        if (p is PyClassPattern && p.classNameReference?.name != null &&
+            p.classNameReference?.name in EelNames.TYPE_CHECKERS
+        ) return true
+        return PsiTreeUtil.collectElementsOfType(p, PyPattern::class.java).any {
+            it is PyOrPattern ||
+                (it is PyClassPattern && it.classNameReference?.name != null &&
+                    it.classNameReference?.name in EelNames.TYPE_CHECKERS)
+        }
+    }
+
+    private fun analyzeTimeoutPatternArgument(pattern: PyPattern?, scope: Scope) {
+        val p = pattern ?: return
+        when (p) {
+            is PyLiteralPattern -> p.expression?.let { analyzeExpr(it, scope) }
+            is PyCapturePattern -> {
+                val target = p.getTarget() ?: p
+                val name = target.name ?: return
+                analyzeNameReference(name, target, scope)
+            }
+            is PyValuePattern -> analyzeExpr(p.value, scope)
+            is PyClassPattern -> {
+                val reference = p.classNameReference
+                val name = reference?.name
+                val arguments = p.argumentList?.patterns.orEmpty()
+                if (name != null) {
+                    analyzeBareCall(name, reference ?: p, arguments.size, scope)
+                }
+                for (argument in arguments) analyzeTimeoutPatternArgument(argument, scope)
+            }
+            is PySequencePattern -> p.elements.forEach { element ->
+                when (element) {
+                    is PySingleStarPattern -> element.pattern?.let { analyzeTimeoutPatternArgument(it, scope) }
+                    else -> analyzeTimeoutPatternArgument(element, scope)
+                }
+            }
+            is PyGroupPattern -> analyzeTimeoutPatternArgument(p.pattern, scope)
+            else -> Unit
+        }
+    }
+
+    // ---- expressions -----------------------------------------------------------------------
+
+    private fun analyzeExpr(expression: PyExpression?, scope: Scope) {
+        val expr = unwrap(expression) ?: return
+        when (expr) {
+            is PyReferenceExpression -> analyzeReference(expr, scope)
+            is PyTargetExpression -> analyzeNameReference(expr.name, expr, scope)
+            is PyNumericLiteralExpression -> if (isComplex(expr)) report(expr, "complex literals are not supported")
+            is PyStringLiteralExpression -> checkStringLiteral(expr)
+            is PyBoolLiteralExpression, is PyNoneLiteralExpression -> Unit
+            is PyEllipsisLiteralExpression -> report(expr, "unsupported literal")
+            is PyListLiteralExpression -> for (element in expr.elements) {
+                if (element is PyStarExpression) report(element, "unpacking in a list literal is not supported")
+                else analyzeExpr(element, scope)
+            }
+            is PyTupleExpression -> for (element in expr.elements) {
+                if (element is PyStarExpression) report(element, "starred expressions are not supported")
+                else analyzeExpr(element, scope)
+            }
+            is PyDictLiteralExpression -> for (child in expr.children) {
+                when (child) {
+                    is PyKeyValueExpression -> {
+                        analyzeExpr(child.key, scope)
+                        analyzeExpr(child.value, scope)
+                    }
+                    is PyDoubleStarExpression -> report(child, "dict unpacking is not supported")
+                }
+            }
+            is PySetLiteralExpression -> report(expr, "sets are not supported")
+            is PySetCompExpression -> report(expr, "eel has no sets — set comprehension is not supported")
+            is PyGeneratorExpression -> report(expr, "generator expressions are not supported yet")
+            is PyListCompExpression -> analyzeComprehension(expr, scope) { inner ->
+                analyzeExpr(expr.resultExpression, inner)
+            }
+            is PyDictCompExpression -> analyzeComprehension(expr, scope) { inner ->
+                val entry = expr.resultExpression as? PyKeyValueExpression
+                if (entry != null) {
+                    analyzeExpr(entry.key, inner)
+                    analyzeExpr(entry.value, inner)
+                } else {
+                    analyzeExpr(expr.resultExpression, inner)
+                }
+            }
+            is PyBinaryExpression -> analyzeBinary(expr, scope)
+            is PyPrefixExpression -> analyzePrefix(expr, scope)
+            is PyCallExpression -> analyzeCall(expr, scope)
+            is PySubscriptionExpression -> {
+                val index = expr.indexExpression
+                when (index) {
+                    is PySliceItem -> report(index, "slices are not supported yet")
+                    is PyStarExpression -> report(index, "starred expressions are not supported")
+                    else -> analyzeExpr(index, scope)
+                }
+                expr.operand?.let { analyzeExpr(it, scope) }
+            }
+            is PyConditionalExpression -> {
+                analyzeExpr(expr.condition, scope)
+                analyzeExpr(expr.truePart, scope)
+                analyzeExpr(expr.falsePart, scope)
+            }
+            is PyLambdaExpression -> analyzeLambda(expr, scope)
+            is PyAssignmentExpression -> report(expr, "walrus operator := is not supported")
+            is PyYieldExpression -> report(
+                expr,
+                if (expr.text.trimStart().startsWith("yield from")) "yieldfrom is not supported"
+                else "yield is not supported",
+            )
+            is PyStarExpression -> report(expr, "starred expressions are not supported")
+            is PyDoubleStarExpression -> report(expr, "dict unpacking is not supported")
+            is PySliceItem -> report(expr, "slices are not supported yet")
+            is PyParenthesizedExpression -> analyzeExpr(expr.containedExpression, scope)
+        }
+    }
+
+    private fun checkStringLiteral(expr: PyStringLiteralExpression) {
+        val elements = expr.stringElements
+        if (elements.any { it.isTemplate || it.prefix.contains('t', ignoreCase = true) }) {
+            report(expr, "unsupported expression TemplateStr")
+        } else if (elements.any { it.isFormatted }) {
+            report(expr, "f-strings are not supported yet")
+        } else if (elements.any { it.isBytes }) {
+            report(expr, "bytes literals are not supported")
+        }
+    }
+
+    private fun analyzeReference(expr: PyReferenceExpression, scope: Scope) {
+        if (!expr.isQualified) {
+            analyzeNameReference(expr.name, expr, scope)
+            return
+        }
+        val qualifier = unwrap(expr.qualifier)
+        val attribute = expr.referencedName ?: expr.name ?: return
+        if (qualifier is PyReferenceExpression && !qualifier.isQualified &&
+            qualifier.name?.firstOrNull()?.isUpperCase() == true
+        ) {
+            val module = qualifier.name!!
+            validateModule(module, expr)
+            validateFunctionAttr(attribute, expr)
+            report(expr, "module function $module.$attribute is not a value — use an explicit arity: /N")
+        } else if (qualifier is PyReferenceExpression && qualifier.name in EelNames.RESERVED_BINDINGS) {
+            report(expr, "name '${qualifier.name}' is reserved by the compiler")
+        } else {
+            report(expr, ATTR_ACCESS)
+        }
+    }
+
+    private fun analyzeNameReference(name: String?, target: PsiElement, scope: Scope) {
+        if (name == null) return
+        when {
+            name == "Timeout" -> {
+                report(target, TIMEOUT_ONLY)
+                return
+            }
+            name in EelNames.RESERVED_BINDINGS -> {
+                report(target, "name '$name' is reserved by the compiler")
+                return
+            }
+            name == "_" -> {
+                report(target, "wildcard '_' cannot be read as a variable")
+                return
+            }
+            name[0].isUpperCase() -> return
+        }
+        if (lookupVar(scope, name, target) != null) return
+        when {
+            name in moduleArities -> report(target, "function '$name' is not a value — use $name/N")
+            name in imports -> report(target, "imported function '$name' is not a value — use $name/N")
+            name in EelNames.BUILTINS ->
+                report(target, "builtin '$name' is not a value — wrap it in a lambda")
+            else -> report(target, "name '$name' is not defined")
+        }
+    }
+
+    private fun analyzePrefix(expr: PyPrefixExpression, scope: Scope) {
+        val text = expr.psiOperator?.text
+        when (text) {
+            "-", "not" -> analyzeExpr(expr.operand, scope)
+            "+" -> {
+                report(expr.psiOperator ?: expr, "operator UAdd is not supported")
+                analyzeExpr(expr.operand, scope)
+            }
+            "~" -> {
+                report(expr.psiOperator ?: expr, "operator Invert is not supported")
+                analyzeExpr(expr.operand, scope)
+            }
+            "await" -> {
+                report(expr, "await is not supported")
+                analyzeExpr(expr.operand, scope)
+            }
+            else -> analyzeExpr(expr.operand, scope)
+        }
+    }
+
+    private fun analyzeBinary(expr: PyBinaryExpression, scope: Scope) {
+        val text = expr.operatorTokensText
+        val op = text.replace(" ", "")
+        val left = expr.leftExpression
+        val right = expr.rightExpression
+        if (op in COMPARISON_OPERATORS) {
+            if (op == "is" || op == "isnot") {
+                report(expr.psiOperator ?: expr, "identity comparisons (is/is not) are not supported")
+            } else if (unwrap(left) is PyBinaryExpression &&
+                (unwrap(left) as PyBinaryExpression).operatorTokensText.replace(" ", "") in COMPARISON_OPERATORS
+            ) {
+                report(expr, "comparison chains are not supported yet")
+            }
+            analyzeExpr(left, scope)
+            analyzeExpr(right, scope)
+            return
+        }
+        if (op == "and" || op == "or") {
+            analyzeExpr(left, scope)
+            analyzeExpr(right, scope)
+            return
+        }
+        if (op == "/" && analyzeFunctionReference(expr, scope)) return
+        if (op in ARITHMETIC_OPERATORS) {
+            analyzeExpr(left, scope)
+            analyzeExpr(right, scope)
+            return
+        }
+        report(expr.psiOperator ?: expr, "operator ${operatorName(text)} is not supported")
+        analyzeExpr(left, scope)
+        analyzeExpr(right, scope)
+    }
+
+    private fun analyzeFunctionReference(expr: PyBinaryExpression, scope: Scope): Boolean {
+        val right = unwrap(expr.rightExpression) as? PyNumericLiteralExpression ?: return false
+        if (!right.isIntegerLiteral || isComplex(right)) return false
+        val value = right.bigIntegerValue ?: return false
+        if (value.signum() < 0) return false
+        val left = unwrap(expr.leftExpression) ?: return false
+        if (left is PyReferenceExpression && left.isQualified) {
+            val qualifier = unwrap(left.qualifier)
+            if (qualifier is PyReferenceExpression && !qualifier.isQualified &&
+                qualifier.name?.firstOrNull()?.isUpperCase() == true
+            ) {
+                val module = qualifier.name!!
+                val attribute = left.referencedName ?: left.name ?: return true
+                validateModule(module, left)
+                validateFunctionAttr(attribute, left)
+                return true
+            }
+            return false
+        }
+        val name = when (left) {
+            is PyReferenceExpression -> if (!left.isQualified) left.name else null
+            is PyTargetExpression -> if (!left.isQualified) left.name else null
+            else -> null
+        } ?: return false
+        if (name.isEmpty() || name[0].isUpperCase()) return false
+        if (name == "Timeout") {
+            report(left, TIMEOUT_ONLY)
+            return true
+        }
+        if (name in EelNames.RESERVED_BINDINGS) {
+            report(left, "name '$name' is reserved by the compiler")
+            return true
+        }
+        if (name == "_") {
+            report(left, "wildcard '_' cannot be read as a variable")
+            return true
+        }
+        val arity = if (value.bitLength() < 31) value.toInt() else -1
+        val status = lookupVar(scope, name, left)
+        if (status != null) {
+            val nested = lookupFunArity(scope, name)
+            if (nested != null) {
+                if (arity == nested) return true
+                report(expr, "function $name/$arity is not defined (nested $name/$nested)")
+                return true
+            }
+            return false
+        }
+        val arities = moduleArities[name]
+        if (arities != null) {
+            if (arity !in arities) {
+                report(expr, "function $name/$arity is not defined (have: ${listing(name, arities)})")
+            }
+            return true
+        }
+        if (name in imports) return true
+        if (name in EelNames.BUILTINS) {
+            report(left, "builtin '$name' is not a value — wrap it in a lambda")
+            return true
+        }
+        report(expr, "function $name/$arity is not defined")
+        return true
+    }
+
+    private fun analyzeCall(call: PyCallExpression, scope: Scope) {
+        val arguments = call.arguments
+        for (argument in arguments) {
+            when (argument) {
+                is PyKeywordArgument -> report(argument, "named arguments are not supported")
+                is PyStarArgument -> report(
+                    argument,
+                    if (argument.isKeyword) "named arguments are not supported"
+                    else "starred arguments are not supported",
+                )
+            }
+        }
+        val callee = unwrap(call.callee)
+        if (callee is PyReferenceExpression) {
+            if (!callee.isQualified) {
+                analyzeBareCall(callee.name ?: return, callee, arguments.size, scope)
+            } else {
+                val qualifier = unwrap(callee.qualifier)
+                val attribute = callee.referencedName ?: callee.name ?: return
+                if (qualifier is PyReferenceExpression && !qualifier.isQualified &&
+                    qualifier.name?.firstOrNull()?.isUpperCase() == true
+                ) {
+                    validateModule(qualifier.name!!, callee)
+                    validateFunctionAttr(attribute, callee)
+                } else {
+                    if (!isKnownMethod(attribute, arguments.size)) {
+                        report(callee, "method $attribute/${arguments.size} is not supported (standard library only)")
+                        return
+                    }
+                    analyzeExpr(qualifier, scope)
+                }
+            }
+        } else {
+            report(call, CALL_FORM)
+        }
+        for (argument in arguments) {
+            when (argument) {
+                is PyKeywordArgument -> argument.valueExpression?.let { analyzeExpr(it, scope) }
+                is PyStarArgument -> argument.expression?.let { analyzeExpr(it, scope) }
+                else -> analyzeExpr(argument, scope)
+            }
+        }
+    }
+
+    private fun analyzeBareCall(name: String, target: PsiElement, arity: Int, scope: Scope) {
+        when {
+            name == "receive" -> {
+                if (arity > 0) report(target, "receive takes no arguments (use `case Timeout(ms):` for a timeout)")
+                else report(target, "receive is only allowed as `match receive():`")
+            }
+            name == "Timeout" -> report(target, TIMEOUT_ONLY)
+            name in EelNames.RESERVED_BINDINGS ->
+                report(target, "name '$name' is reserved by the compiler")
+            name[0].isUpperCase() ->
+                report(target, "capitalized names are atoms — they take no arguments")
+            name == "_" -> report(target, "wildcard '_' cannot be called")
+            else -> {
+                if (lookupVar(scope, name, target) != null) return
+                val arities = moduleArities[name]
+                when {
+                    arities != null -> if (arity !in arities) {
+                        report(target, "function $name/$arity is not defined (have: ${listing(name, arities)})")
+                    }
+                    name in imports -> Unit
+                    name in EelNames.BUILTINS -> checkBuiltinArity(name, arity, target)
+                    else -> report(target, "name '$name' is not defined (function $name/$arity)")
+                }
+            }
+        }
+    }
+
+    private fun analyzeLambda(lambda: PyLambdaExpression, scope: Scope) {
+        val parameters = validateParameters(lambda.parameterList, lambda, null)
+        val child = Scope(scope)
+        for (name in parameters) if (name != "_") child.bound.add(name)
+        analyzeExpr(lambda.body, child)
+    }
+
+    private fun analyzeComprehension(
+        comprehension: PyComprehensionElement,
+        outer: Scope,
+        analyzeResult: (Scope) -> Unit,
+    ) {
+        val scope = Scope(outer)
+        for (component in comprehension.components) {
+            when (component) {
+                is PyComprehensionForComponent -> {
+                    if (component.isAsync) report(comprehension, "async generator is not supported")
+                    analyzeExpr(component.getIteratedList<PyExpression>(), scope)
+                    bindComprehensionTarget(component.getIteratorVariable<PyExpression>(), scope, comprehension)
+                }
+                is PyComprehensionIfComponent -> analyzeExpr(component.getTest<PyExpression>(), scope)
+            }
+        }
+        analyzeResult(scope)
+    }
+
+    private fun bindComprehensionTarget(target: PyExpression?, scope: Scope, owner: PsiElement) {
+        val names = mutableListOf<Pair<String, PsiElement>>()
+        collectComprehensionTarget(target, names, owner)
+        for ((name, element) in names) {
+            if (name == "_") continue
+            when (variableExists(scope, name)) {
+                "bound" -> report(element, "comprehension target '$name' is already bound")
+                "maybe" -> report(element, "unsafe variable '$name'")
+            }
+        }
+        for ((name, _) in names) if (name != "_") scope.bound.add(name)
+    }
+
+    private fun collectComprehensionTarget(
+        target: PyExpression?,
+        names: MutableList<Pair<String, PsiElement>>,
+        owner: PsiElement,
+    ) {
+        val expr = unwrap(target) ?: return
+        when (expr) {
+            is PyTargetExpression -> collectComprehensionName(expr.name, expr, names)
+            is PyReferenceExpression -> {
+                if (expr.isQualified) report(expr, "unsupported comprehension target")
+                else collectComprehensionName(expr.name, expr, names)
+            }
+            is PyTupleExpression -> for (element in expr.elements) {
+                if (element is PyStarExpression) report(element, "* is not allowed in a tuple pattern")
+                else collectComprehensionTarget(element, names, owner)
+            }
+            is PyListLiteralExpression -> {
+                val elements = expr.elements
+                val stars = elements.filterIsInstance<PyStarExpression>()
+                if (stars.isNotEmpty() && (stars.size != 1 || elements.lastOrNull() !is PyStarExpression)) {
+                    report(expr, "only one star, and at the end of the pattern")
+                }
+                for (element in elements) {
+                    if (element is PyStarExpression) {
+                        val operand = unwrap(element.expression)
+                        val targetElement = operand as? PyTargetExpression ?: operand as? PyReferenceExpression
+                        val name = targetElement?.let {
+                            if (it is PyReferenceExpression && it.isQualified) null else it.name
+                        }
+                        when {
+                            name == null -> report(element, "star is only allowed for a lowercase name")
+                            name == "_" -> Unit
+                            name == "Timeout" -> report(element, TIMEOUT_ONLY)
+                            name[0].isUpperCase() -> report(element, "star is only allowed for a lowercase name")
+                            else -> collectComprehensionName(name, targetElement, names)
+                        }
+                    } else {
+                        collectComprehensionTarget(element, names, owner)
+                    }
+                }
+            }
+            is PyNumericLiteralExpression, is PyBoolLiteralExpression,
+            is PyNoneLiteralExpression, is PyStringLiteralExpression -> checkPatternLiteralConstant(expr, expr)
+            is PyEllipsisLiteralExpression -> report(expr, "unsupported literal")
+            is PyPrefixExpression -> {
+                val text = expr.psiOperator?.text
+                val operand = unwrap(expr.operand)
+                if (!((text == "-" || text == "+") && operand is PyNumericLiteralExpression && !isComplex(operand))) {
+                    report(expr, "unsupported comprehension target")
+                }
+            }
+            else -> report(expr, "unsupported comprehension target")
+        }
+    }
+
+    private fun collectComprehensionName(
+        name: String?,
+        target: PsiElement,
+        names: MutableList<Pair<String, PsiElement>>,
+    ) {
+        if (name == null) return
+        if (name == "Timeout") {
+            report(target, TIMEOUT_ONLY)
+            return
+        }
+        if (name == "_" || (name.isNotEmpty() && name[0].isUpperCase())) return
+        checkBindingName(name, target)
+        names += name to target
+    }
+
+    // ---- guards ----------------------------------------------------------------------------
+
+    private fun analyzeGuard(expression: PyExpression?, scope: Scope) {
+        val expr = unwrap(expression) ?: return
+        when (expr) {
+            is PyStringLiteralExpression -> {
+                val elements = expr.stringElements
+                when {
+                    elements.any { it.isTemplate || it.isFormatted } -> report(expr, GUARD_CANNOT_COMPUTE)
+                    elements.any { it.isBytes } -> report(expr, "bytes literals are not supported")
+                }
+            }
+            is PyNumericLiteralExpression -> if (isComplex(expr)) report(expr, "complex literals are not supported")
+            is PyBoolLiteralExpression, is PyNoneLiteralExpression -> Unit
+            is PyEllipsisLiteralExpression -> report(expr, "unsupported literal")
+            is PyReferenceExpression -> {
+                if (expr.isQualified) report(expr, GUARD_CANNOT_COMPUTE)
+                else analyzeGuardName(expr.name, expr, scope)
+            }
+            is PyTargetExpression -> analyzeGuardName(expr.name, expr, scope)
+            is PyTupleExpression -> for (element in expr.elements) {
+                if (element is PyStarExpression) report(element, GUARD_CANNOT_COMPUTE)
+                else analyzeGuard(element, scope)
+            }
+            is PyListLiteralExpression -> for (element in expr.elements) {
+                if (element is PyStarExpression) report(element, GUARD_CANNOT_COMPUTE)
+                else analyzeGuard(element, scope)
+            }
+            is PyDictLiteralExpression -> for (child in expr.children) {
+                when (child) {
+                    is PyKeyValueExpression -> {
+                        analyzeGuard(child.key, scope)
+                        analyzeGuard(child.value, scope)
+                    }
+                    is PyDoubleStarExpression -> report(child, GUARD_CANNOT_COMPUTE)
+                }
+            }
+            is PyPrefixExpression -> {
+                val text = expr.psiOperator?.text
+                if (text == "-" || text == "not") analyzeGuard(expr.operand, scope)
+                else report(expr, GUARD_CANNOT_COMPUTE)
+            }
+            is PyBinaryExpression -> analyzeGuardBinary(expr, scope)
+            is PyParenthesizedExpression -> analyzeGuard(expr.containedExpression, scope)
+            else -> report(expr, GUARD_CANNOT_COMPUTE)
+        }
+    }
+
+    private fun analyzeGuardName(name: String?, target: PsiElement, scope: Scope) {
+        if (name == null) return
+        when {
+            name == "Timeout" -> {
+                report(target, TIMEOUT_ONLY)
+                return
+            }
+            name in EelNames.RESERVED_BINDINGS -> {
+                report(target, "name '$name' is reserved by the compiler")
+                return
+            }
+            name == "_" -> {
+                report(target, "wildcard '_' cannot be read as a variable")
+                return
+            }
+            name[0].isUpperCase() -> return
+        }
+        if (lookupVar(scope, name, target) == null) report(target, "name '$name' is not defined")
+    }
+
+    private fun analyzeGuardBinary(expr: PyBinaryExpression, scope: Scope) {
+        val text = expr.operatorTokensText
+        val op = text.replace(" ", "")
+        if (op in COMPARISON_OPERATORS) {
+            val chain = (unwrap(expr.leftExpression) as? PyBinaryExpression)
+                ?.operatorTokensText?.replace(" ", "") in COMPARISON_OPERATORS
+            if (op == "is" || op == "isnot" || op == "in" || op == "notin" || chain) {
+                report(expr, GUARD_CANNOT_COMPUTE)
+                return
+            }
+            analyzeGuard(expr.leftExpression, scope)
+            analyzeGuard(expr.rightExpression, scope)
+            return
+        }
+        when (op) {
+            "and", "or" -> {
+                analyzeGuard(expr.leftExpression, scope)
+                analyzeGuard(expr.rightExpression, scope)
+            }
+            "+", "-", "*", "/" -> {
+                analyzeGuard(expr.leftExpression, scope)
+                analyzeGuard(expr.rightExpression, scope)
+            }
+            "%" -> report(expr, "`%` is not allowed in a guard — move the computation into the branch body")
+            "//" -> report(expr, "`//` is not allowed in a guard — move the computation into the branch body")
+            "**" -> report(expr, "`**` is not allowed in a guard — move the computation into the branch body")
+            else -> report(expr, GUARD_CANNOT_COMPUTE)
+        }
+    }
+
+    // ---- scope -----------------------------------------------------------------------------
+
+    private fun checkBindingName(name: String, target: PsiElement) {
+        when {
+            name in EelNames.RESERVED_BINDINGS ->
+                report(target, "name '$name' is reserved by the compiler")
+            name in imports ->
+                report(target, "name '$name' is an imported function and cannot be used as a variable")
+        }
+    }
+
+    private fun bindPatternName(name: String, scope: Scope, target: PsiElement): Boolean {
+        if (name == "_") return false
+        checkBindingName(name, target)
+        if (name in scope.bound) return false
+        if (name in scope.maybe) {
+            report(target, "unsafe variable '$name'")
+            scope.maybe.remove(name)
+            scope.bound.add(name)
+            return false
+        }
+        var outer = scope.parent
+        while (outer != null) {
+            if (name in outer.bound) return false
+            if (name in outer.maybe) {
+                report(target, "unsafe variable '$name'")
+                scope.bound.add(name)
+                return true
+            }
+            outer = outer.parent
+        }
+        scope.bound.add(name)
+        return true
+    }
+
+    private fun lookupVar(scope: Scope, name: String, target: PsiElement): String? {
+        if (name in scope.bound) return "local"
+        if (name in scope.maybe) {
+            report(target, "unsafe variable '$name'")
+            return "local"
+        }
+        var outer = scope.parent
+        while (outer != null) {
+            if (name in outer.bound) return "captured"
+            if (name in outer.maybe) {
+                report(target, "unsafe variable '$name'")
+                return "captured"
+            }
+            outer = outer.parent
+        }
+        return null
+    }
+
+    private fun variableExists(scope: Scope, name: String): String? {
+        if (name in scope.bound) return "bound"
+        if (name in scope.maybe) return "maybe"
+        var outer = scope.parent
+        while (outer != null) {
+            if (name in outer.bound) return "bound"
+            if (name in outer.maybe) return "maybe"
+            outer = outer.parent
+        }
+        return null
+    }
+
+    private fun lookupFunArity(scope: Scope, name: String): Int? {
+        scope.funArities[name]?.let { return it }
+        if (name in scope.bound || name in scope.maybe) return null
+        var outer = scope.parent
+        while (outer != null) {
+            outer.funArities[name]?.let { return it }
+            if (name in outer.bound || name in outer.maybe) return null
+            outer = outer.parent
+        }
+        return null
+    }
+
+    private fun mergePaths(scope: Scope, paths: List<Scope>) {
+        if (paths.isEmpty()) return
+        val common = paths[0].bound.toMutableSet()
+        val names = mutableSetOf<String>()
+        for (path in paths) {
+            common.retainAll(path.bound)
+            names += path.bound
+            names += path.maybe
+        }
+        scope.bound.clear()
+        scope.bound.addAll(common)
+        scope.maybe.clear()
+        scope.maybe.addAll(names - common)
+        for (name in scope.funArities.keys.toList()) {
+            if (name !in common) {
+                scope.funArities.remove(name)
+                continue
+            }
+            val arities = paths.map { it.funArities[name] }.toSet()
+            if (arities.size != 1 || null in arities) scope.funArities.remove(name)
+        }
+    }
+
+    // ---- small helpers ---------------------------------------------------------------------
+
+    private fun validateModule(name: String, target: PsiElement) {
+        EelNames.moduleNameError(name)?.let { report(target, it) }
+    }
+
+    private fun validateFunctionAttr(attribute: String, target: PsiElement) {
+        when {
+            attribute.isEmpty() -> report(target, "function name is empty")
+            attribute == "_" -> report(target, "function name '_' is reserved")
+            attribute[0].isUpperCase() ->
+                report(target, "capitalized names are atoms — a function name is lowercase")
+            attribute in EelNames.RESERVED_NAMES ->
+                report(target, "name '$attribute' is reserved by the compiler")
+        }
+    }
+
+    private fun checkBuiltinArity(name: String, arity: Int, target: PsiElement) {
+        val message = when (name) {
+            "print" -> if (arity != 1) "print takes exactly one argument, got $arity" else null
+            "zip" -> if (arity != 2) "zip takes exactly two lists, got $arity" else null
+            "enumerate" -> if (arity !in 1..2) "enumerate takes one or two arguments, got $arity" else null
+            "len" -> if (arity != 1) "len takes one argument, got $arity" else null
+            "send" -> if (arity != 2) "send takes a pid and a message, got $arity arguments" else null
+            "self" -> if (arity != 0) "self takes no arguments, got $arity" else null
+            "spawn" -> if (arity != 1) "spawn takes one function, got $arity arguments" else null
+            "range" -> if (arity !in 1..3) "range takes one to three arguments, got $arity" else null
+            else -> null
+        }
+        if (message != null) report(target, message)
+    }
+
+    private fun isKnownMethod(name: String, arity: Int): Boolean = (name to arity) in METHODS
+
+    private fun isComplex(expr: PyNumericLiteralExpression): Boolean =
+        expr.text.trim().endsWith("j", ignoreCase = true)
+
+    private fun unwrap(expression: PyExpression?): PyExpression? {
+        var expr = expression
+        while (expr is PyParenthesizedExpression) expr = expr.containedExpression
+        return expr
+    }
+
+    private fun isLastOfCell(statement: PyStatement): Boolean {
+        var sibling: PsiElement? = statement.nextSibling
+        while (sibling != null) {
+            when {
+                sibling is PyStatement -> return false
+                sibling is com.intellij.psi.templateLanguages.OuterLanguageElement -> return true
+                else -> sibling = sibling.nextSibling
+            }
+        }
+        return true
+    }
+
+    private fun listing(name: String, arities: Set<Int>): String =
+        arities.sorted().joinToString { "$name/$it" }
+
+    private fun operatorName(text: String): String = when (text) {
+        "&" -> "BitAnd"
+        "|" -> "BitOr"
+        "^" -> "BitXor"
+        "<<" -> "LShift"
+        ">>" -> "RShift"
+        "@" -> "MatMult"
+        "~" -> "Invert"
+        "+" -> "UAdd"
+        else -> text
+    }
+
+    private companion object {
+        val COMPARISON_OPERATORS = setOf("==", "!=", "<", "<=", ">", ">=", "in", "notin", "is", "isnot")
+        val ARITHMETIC_OPERATORS = setOf("+", "-", "*", "/", "//", "%", "**")
+        val METHODS = setOf(
+            "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
+            "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,
+            "join" to 1, "replace" to 2, "splitlines" to 0,
+            "map" to 1, "count" to 1,
+            "keys" to 0, "values" to 0, "items" to 0, "get" to 1, "get" to 2,
+        )
+    }
+}

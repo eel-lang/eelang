@@ -29,7 +29,7 @@ class EelNotebookTest : BasePlatformTestCase() {
     fun test_eel_rules_reach_a_notebook_cell() {
         val python = pythonViewOf(notebook("eel", "x = 1\\nfor x in xs:\\n    x\\n"))
         val messages = annotatorMessages(python)
-        assertEquals(listOf("loop for is forbidden — eel has no mutation"), messages)
+        assertEquals(listOf("loop For is forbidden — eel has no mutation"), messages)
     }
 
     fun test_a_cell_is_a_body_so_return_belongs_in_its_tail() {
@@ -57,6 +57,31 @@ class EelNotebookTest : BasePlatformTestCase() {
 
     fun test_a_python_file_is_not_eel() {
         assertFalse(myFixture.configureByText("a.py", "x = 1\n").isEel())
+    }
+
+    fun test_a_cell_top_level_import_is_an_eel_alias_for_later_cells() {
+        val python = pythonViewOf(
+            twoCellNotebook("from Lists import map\\n", "map(lambda x: x, [1, 2])\\n"),
+        )
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_a_def_cannot_be_redefined_in_a_later_cell() {
+        val python = pythonViewOf(
+            twoCellNotebook("def f(x):\\n    x\\n", "def f(x):\\n    x + 1\\n"),
+        )
+        val messages = annotatorMessages(python)
+        assertTrue(
+            "expected the restart-the-kernel error, got $messages",
+            messages.any { "already defined" in it && "restart the kernel" in it },
+        )
+    }
+
+    fun test_a_name_bound_in_one_branch_does_not_leave_its_cell() {
+        val python = pythonViewOf(
+            twoCellNotebook("if True:\\n    z = 1\\n", "z\\n"),
+        )
+        assertEquals(listOf("name 'z' is not defined"), annotatorMessages(python))
     }
 
     // ---- helpers -------------------------------------------------------------------------------

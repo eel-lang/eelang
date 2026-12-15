@@ -1,5 +1,14 @@
 # HANDOFF — Eel plugin for PyCharm
 
+> **New-era update (2026-12-15):** the plugin now targets `new_era/spec.md`. The analyzer was
+> rewritten in `EelAnalysis.kt` (flat CapWords modules, `from Lists import map`, function
+> references `f/N`, all-paths `unsafe variable`, comprehension targets, method whitelist,
+> top-level decorators, the new single-branch `match` rule, and the compiler's messages). A
+> corpus of 316 programs covering both the old and new rules is compared with the new compiler:
+> 316/316 verdicts agree (0 false positives, 0 false negatives). Sections below that describe
+> the old language rules (`import a.b`, `|=`, rewriting after a closure, closure-call arity) are
+> historical; see `README.md` for the current feature list.
+
 State of the work in `pycharm-plugin/`, for the session that continues it. Everything below was
 verified on this machine unless marked "unverified".
 
@@ -230,7 +239,7 @@ compiler's), and each is covered by a test:
 only duplicated it.
 
 **`EelCorpusTest` is the guard against over-firing**: it runs the annotator over every program in
-`tests/differential_programs/*.eel` (the corpus the eel suite compiles and runs) and asserts
+`new_era/tests/differential_programs/*.eel` (the corpus the eel suite compiles and runs) and asserts
 silence. A rule that is stricter than the compiler shows up there first — add a program there
 rather than testing the rule alone.
 
@@ -247,7 +256,7 @@ Still not checked (deliberately, they need dataflow the PSI does not give for fr
 ## 9. Next steps
 
 1. **`./gradlew runIde`** — still never run (needs a GUI). Open this repo in the sandbox and look at
-   `examples.ipynb` and `tests/differential_programs/*.eel`. Then install
+   `examples.ipynb` and `new_era/tests/differential_programs/*.eel`. Then install
    `build/distributions/eel-ide-0.0.1.zip` into the real PyCharm (*Install Plugin from Disk*).
 2. **`./gradlew verifyPlugin`** — configured (`pluginVerification.ides.local(pycharmHome)` and the
    `pluginVerifier()` dependency), and `verifyPluginStructure` plus `verifyPluginProjectConfiguration`
