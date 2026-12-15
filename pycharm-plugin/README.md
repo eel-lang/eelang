@@ -38,8 +38,8 @@ differently, and what eel does not have:
 - decorators only on top-level `def`s; a decorator is a name, `Module.function` or a call of
   them, checked for arity/existence;
 - Jupyter notebooks run by the eel kernel follow the new-era cell session: cell-level imports
-  are compile-time aliases, only definitely-bound names leave a cell, and a `def` cannot be
-  redefined without a kernel restart;
+  are compile-time aliases, only definitely-bound names leave a cell, and a top-level `def`
+  in a later cell replaces the earlier binding (a `def` inside a branch cannot);
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
   builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;

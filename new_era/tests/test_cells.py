@@ -1,8 +1,8 @@
 """Notebook cells through the real `Runner` (new era).
 
 A cell is a function of the session names it mentions; only names bound on every path are
-exported, assignments to an existing name are matches, and a def cannot be redefined
-without restarting the kernel.
+exported, assignments to an existing name are matches, and a top-level def in a later
+cell replaces the earlier binding.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def test_a_match_case_binds_and_exports_on_all_paths(runner):
     assert runner.run("q")[2] == "40"
 
 
-# --- defs: kept, not redefined --------------------------------------------------------------
+# --- defs: top-level definitions replace earlier bindings -----------------------------------
 
 
 def test_a_definition_is_kept(runner):
@@ -131,12 +131,54 @@ def test_a_definition_is_kept(runner):
     assert runner.run("twice(21)")[2] == "42"
 
 
-def test_redefining_a_def_is_refused(runner):
+def test_redefining_a_def_replaces_it(runner):
     _cells(runner, "def f(x):\n    x")
-    status, _, value = runner.run("def f(x):\n    x + 1")
+    assert runner.run("def f(x):\n    x + 1") == ("ok", "", "")
+    assert runner.run("f(1)")[2] == "2"
+
+
+def test_a_redefinition_is_used_by_the_code_after_it_in_the_same_cell(runner):
+    _cells(runner, "def add(a, b):\n    a - b")
+    assert runner.run("def add(a, b):\n    a + b\nadd(3, 4)") == ("ok", "", "7")
+
+
+def test_a_redefinition_replaces_the_old_arity(runner):
+    _cells(runner, "def f(x):\n    x")
+    assert runner.run("def f(x, y):\n    x + y")[0] == "ok"
+    assert runner.session.functions == {"f": 2}
+    status, _, value = runner.run("f/1")
     assert status == "error"
-    assert "already defined" in value and "restart the kernel" in value
+    assert "function f/1 is not defined (nested f/2)" in value
+    assert runner.run("f(1, 2)")[2] == "3"
+
+
+def test_a_redefining_cell_does_not_see_the_old_value_before_the_def(runner):
+    _cells(runner, "def f(x):\n    x")
+    status, _, value = runner.run("f(1)\ndef f(x):\n    x + 1")
+    assert status == "error"
+    assert "name 'f' is not defined" in value
     assert runner.run("f(1)")[2] == "1"
+
+
+def test_a_failed_cell_keeps_the_old_def(runner):
+    _cells(runner, "def f(x):\n    x")
+    status, _, value = runner.run("def f(x):\n    x + 1\n1 / 0")
+    assert status == "error" and "eel runtime error" in value
+    assert runner.run("f(1)")[2] == "1"
+
+
+def test_a_def_inside_a_branch_cannot_replace_a_def(runner):
+    _cells(runner, "def f(x):\n    x")
+    status, _, value = runner.run("if True:\n    def f(x):\n        x + 1")
+    assert status == "error"
+    assert "only a top-level def can replace it" in value
+    assert runner.run("f(1)")[2] == "1"
+
+
+def test_two_defs_of_the_same_name_in_a_cell_are_refused(runner):
+    status, _, value = runner.run("def f(x):\n    x\ndef f(y):\n    y")
+    assert status == "error"
+    assert "already defined in this cell" in value
 
 
 def test_function_references_reach_a_function_from_an_earlier_cell(runner):

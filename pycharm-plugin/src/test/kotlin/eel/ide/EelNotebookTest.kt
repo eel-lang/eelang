@@ -66,14 +66,40 @@ class EelNotebookTest : BasePlatformTestCase() {
         assertEquals(emptyList<String>(), annotatorMessages(python))
     }
 
-    fun test_a_def_cannot_be_redefined_in_a_later_cell() {
+    fun test_a_def_in_a_later_cell_replaces_the_earlier_one() {
         val python = pythonViewOf(
-            twoCellNotebook("def f(x):\\n    x\\n", "def f(x):\\n    x + 1\\n"),
+            twoCellNotebook("def f(x):\\n    x\\n", "def f(x):\\n    x + 1\\nf(1)\\n"),
         )
-        val messages = annotatorMessages(python)
-        assertTrue(
-            "expected the restart-the-kernel error, got $messages",
-            messages.any { "already defined" in it && "restart the kernel" in it },
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_a_redefinition_replaces_the_old_arity() {
+        val python = pythonViewOf(
+            twoCellNotebook("def f(x):\\n    x\\n", "def f(x, y):\\n    x + y\\nf/1\\n"),
+        )
+        assertEquals(
+            listOf("function f/1 is not defined (nested f/2)"),
+            annotatorMessages(python),
+        )
+    }
+
+    fun test_a_redefining_cell_does_not_see_the_old_value_before_the_def() {
+        val python = pythonViewOf(
+            twoCellNotebook("def f(x):\\n    x\\n", "f(1)\\ndef f(x):\\n    x + 1\\n"),
+        )
+        assertEquals(
+            listOf("name 'f' is not defined (function f/1)"),
+            annotatorMessages(python),
+        )
+    }
+
+    fun test_a_def_inside_a_branch_cannot_replace_a_def() {
+        val python = pythonViewOf(
+            twoCellNotebook("def f(x):\\n    x\\n", "if True:\\n    def f(x):\\n        x + 1\\n"),
+        )
+        assertEquals(
+            listOf("name 'f' is already defined — only a top-level def can replace it"),
+            annotatorMessages(python),
         )
     }
 

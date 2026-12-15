@@ -12,8 +12,9 @@ modules, `eel_rt` runtime). See `spec.md`.
 Cells and the Jupyter kernel are the second stage:
 
 - a cell is a function of the session names it mentions; only names bound on every path
-  are exported to the next cell, assignments to an existing name are matches, and a `def`
-  cannot be redefined without restarting the kernel;
+  are exported to the next cell, assignments to an existing name are matches, and a
+  top-level `def` in a later cell replaces the earlier binding (a `def` inside a branch
+  cannot);
 - imports are compile-time aliases and are idempotent across cells;
 - `eel.kernel` is the ipykernel subclass (`language_info.name == "python"`), and
   `eel.debug` bridges PyCharm's Jupyter DAP (`debug_request`) to `edb dap` for Debug Cell.

@@ -326,16 +326,32 @@ private class EelAnalyzer(private val file: PyFile) {
             }
             val cellDefs = mutableListOf<PyFunction>()
             collectCellDefs(body, cellDefs)
+            val topLevelDefs = body.filterIsInstance<PyFunction>()
+            val topLevelNames = topLevelDefs.mapNotNull { it.name }.toSet()
             val seen = mutableSetOf<String>()
             for (function in cellDefs) {
                 val name = function.name ?: continue
-                if (name in scope.bound || name in seen) {
+                if (name in seen) {
                     report(
                         function.nameIdentifier ?: function,
-                        "name '$name' is already defined — restart the kernel to redefine it",
+                        "name '$name' is already defined in this cell",
+                    )
+                    continue
+                }
+                if (name in scope.bound && function !in topLevelDefs) {
+                    report(
+                        function.nameIdentifier ?: function,
+                        "name '$name' is already defined — only a top-level def can replace it",
                     )
                 }
                 seen += name
+            }
+            // A top-level def in this cell replaces the session binding. The old value is
+            // not visible while this cell is analyzed, just as the kernel does not pass
+            // it in as a parameter of the cell function.
+            for (name in topLevelNames) {
+                scope.bound.remove(name)
+                scope.funArities.remove(name)
             }
             for ((index, statement) in body.withIndex()) {
                 analyzeStmt(statement, scope, index == body.lastIndex)

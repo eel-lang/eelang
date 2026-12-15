@@ -19,5 +19,5 @@
 - stdlib method whitelist with arity checks; unknown methods are errors
 - completion offers only eel's own names; the Python inspections are told what eel means
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays
-  Python; cells follow the new-era session (cell imports, definitely-bound export, no `def`
-  redefinition)
+  Python; cells follow the new-era session (cell imports, definitely-bound export, a
+  top-level `def` replaces the earlier binding)

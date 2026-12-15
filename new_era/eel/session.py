@@ -3,9 +3,11 @@
 A cell is the body of a function whose parameters are the session names it mentions and
 whose successful result is ``{eel_cell, Value, [{Name, Value}, …]}``.  Only the names the
 cell binds on every path are exported; a name bound in one branch only stays local to
-that branch.  Session names are passed in so ``x = …`` in a later cell stays a match, and
-a ``def`` of a name that is already bound is refused (the kernel restart is the only way
-to redefine it).  Imports are compile-time aliases and are merged into the session.
+that branch.  Session names are passed in so ``x = …`` in a later cell stays a match.  A
+top-level ``def`` in a cell always creates a fresh binding: if the name is already part
+of the session, the old value is not passed into the cell and the new function replaces
+it when the cell succeeds.  Imports are compile-time aliases and are merged into the
+session.
 """
 
 from __future__ import annotations
@@ -90,17 +92,26 @@ class Session:
         if not remaining:
             return [], True
 
+        cell_defs = _cell_defs(remaining)
         defs: dict[str, tuple[int, int]] = {}
-        for name, line, arity in _cell_defs(remaining):
-            if name in self.names or name in defs:
+        for name, line, arity, top_level in cell_defs:
+            if name in defs:
+                raise EelError(f"name {name!r} is already defined in this cell", line)
+            if name in self.names and not top_level:
                 raise EelError(
-                    f"name {name!r} is already defined — restart the kernel to redefine it",
+                    f"name {name!r} is already defined — only a top-level def can replace it",
                     line,
                 )
             defs[name] = (line, arity)
 
+        # A top-level def that replaces a session binding is a fresh variable in this cell:
+        # the old value must not be passed in as a parameter, or the def would become a
+        # match against it instead of a binding.
+        top_defs = {name for name, _, _, top in cell_defs if top}
         mentioned = _mentioned_names(remaining)
-        params = sorted(name for name in self.names if name in mentioned)
+        params = sorted(
+            name for name in self.names if name in mentioned and name not in top_defs
+        )
         fn = _synthetic_function(remaining, params)
         module = frontend.ParsedModule(
             atom="cell",
@@ -238,22 +249,26 @@ def _mentioned_names(body: list[ast.stmt]) -> set[str]:
     return names
 
 
-def _cell_defs(body: list[ast.stmt]) -> list[tuple[str, int, int]]:
-    """The defs that execute in the cell's own scope (not inside a def/lambda/comprehension)."""
-    found: list[tuple[str, int, int]] = []
+def _cell_defs(body: list[ast.stmt]) -> list[tuple[str, int, int, bool]]:
+    """The defs that execute in the cell's own scope (not inside a def/lambda/comprehension).
 
-    def walk(statements) -> None:
+    The last element says whether the def is a direct statement of the cell: only those
+    can replace a binding from an earlier cell.
+    """
+    found: list[tuple[str, int, int, bool]] = []
+
+    def walk(statements, top_level: bool) -> None:
         for node in statements:
             if isinstance(node, ast.FunctionDef):
                 arity = len(node.args.posonlyargs) + len(node.args.args)
-                found.append((node.name, node.lineno, arity))
+                found.append((node.name, node.lineno, arity, top_level))
                 continue
             if isinstance(node, ast.If):
-                walk(node.body)
-                walk(node.orelse)
+                walk(node.body, False)
+                walk(node.orelse, False)
             elif isinstance(node, ast.Match):
                 for case in node.cases:
-                    walk(case.body)
+                    walk(case.body, False)
 
-    walk(body)
+    walk(body, True)
     return found
