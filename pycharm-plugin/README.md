@@ -48,7 +48,9 @@ differently, and what eel does not have:
   re-executing the owning cell replaces its names after success. Editing or deleting a cell
   without executing it does not remove its runtime names. A cell cannot read the old value
   of a name it declares (`x = x + 1` is a compile error); a `def` inside a branch cannot
-  replace a binding either;
+  replace a binding either. The IDE does not see the kernel session, so its notebook
+  analysis approximates the executed workspace with the union of all cells'
+  definitely-bound declarations; cell position does not matter;
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
   builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;

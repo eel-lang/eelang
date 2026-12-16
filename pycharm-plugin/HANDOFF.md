@@ -10,6 +10,15 @@
 > the old language rules (`import a.b`, `|=`, rewriting after a closure, closure-call arity) are
 > historical; see `README.md` for the current feature list. Local decorators were added after
 > that corpus check and are not in it yet.
+>
+> **Notebook model update (2026-12-16):** notebook cells are now analysed independently of
+> their position. The kernel's source of truth is the executed runtime, which the IDE cannot
+> see; `EelAnalysis.kt` approximates it with the union of all cells' definitely-bound
+> declarations. A cell's own declarations are removed from that union (they are fresh), and
+> duplicate declarations in different cells are execution-time ownership conflicts rather
+> than static errors. Per-cell imports drive language collision checks, while the union of
+> all imports is used for name/arity resolution. `EelNotebookTest.kt` covers the
+> order-independent cases.
 
 State of the work in `pycharm-plugin/`, for the session that continues it. Everything below was
 verified on this machine unless marked "unverified".

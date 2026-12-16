@@ -148,6 +148,10 @@ private class EelAnalyzer(private val file: PyFile) {
     private val imports = LinkedHashMap<String, ImportInfo>()
     private val moduleArities = LinkedHashMap<String, MutableSet<Int>>()
     private var topFunctions: List<PyFunction> = emptyList()
+    /** Import aliases declared by the current module or by the current notebook cell. */
+    private var localImports: Set<String> = emptySet()
+    /** Suppresses reporting while exports of a cell are collected for the union scope. */
+    private var reportingEnabled = true
 
     fun run(): EelFileDiagnostics {
         if (file.isEelModule()) analyzeModule() else analyzeNotebook()
@@ -167,6 +171,7 @@ private class EelAnalyzer(private val file: PyFile) {
     }
 
     private fun report(target: PsiElement, message: String, range: TextRange = target.textRange) {
+        if (!reportingEnabled) return
         val owner = ownerOf(target) ?: return
         val list = diagnostics.getOrPut(owner) { mutableListOf() }
         if (list.none { it.range == range && it.message == message }) {
@@ -216,6 +221,7 @@ private class EelAnalyzer(private val file: PyFile) {
                 else -> reportFirstToken(statement, "only def and from … import are allowed at the top level")
             }
         }
+        localImports = imports.keys.toSet()
 
         for (function in topFunctions) {
             val name = function.name ?: continue
@@ -232,7 +238,7 @@ private class EelAnalyzer(private val file: PyFile) {
                 name == "_" -> report(target, "function name '_' is reserved")
                 name[0].isUpperCase() -> report(target, "capitalized names are atoms — a function name is lowercase")
                 name in EelNames.RESERVED_NAMES -> report(target, "name '$name' is reserved by the compiler")
-                name in imports -> report(target, "defining imported function '$name'")
+                name in localImports -> report(target, "defining imported function '$name'")
             }
             val arity = functionArity(function)
             if ((name to arity) in seen) report(target, "duplicate definition of function $name/$arity")
@@ -251,7 +257,10 @@ private class EelAnalyzer(private val file: PyFile) {
         }
     }
 
-    private fun collectImports(statement: PyFromImportStatement) {
+    private fun collectImports(
+        statement: PyFromImportStatement,
+        target: MutableMap<String, ImportInfo> = imports,
+    ) {
         if (statement.relativeLevel > 0) {
             report(statement, "relative imports are not supported")
             return
@@ -291,9 +300,9 @@ private class EelAnalyzer(private val file: PyFile) {
                     report(element, "name '$local' is reserved by the compiler")
             }
             val entry = ImportInfo(moduleAtom, function, local)
-            val existing = imports[local]
+            val existing = target[local]
             if (existing == null) {
-                imports[local] = entry
+                target[local] = entry
             } else if (existing != entry) {
                 report(
                     element,
@@ -308,26 +317,71 @@ private class EelAnalyzer(private val file: PyFile) {
         function.decoratorList?.decorators?.forEach { analyzeDecorator(it, moduleScope) }
     }
 
+    private data class CellExports(val bound: Set<String>, val arities: Map<String, Int>)
+
     private fun analyzeNotebook() {
-        val scope = Scope(null)
-        for (cell in notebookCells()) {
+        val cells = notebookCells()
+        val cellImports = cells.map { cell ->
+            val local = LinkedHashMap<String, ImportInfo>()
             for (statement in cell) {
                 when (statement) {
                     is PyImportStatement ->
                         report(statement, "`import` is not supported — use from Module import function")
-                    is PyFromImportStatement -> {
-                        checkNotebookImportCollision(statement, scope)
-                        collectImports(statement)
-                    }
+                    is PyFromImportStatement -> collectImports(statement, local)
                 }
             }
-            val body = cell.filterNot {
-                it is PyFromImportStatement || it is PyImportStatement
+            local
+        }
+        val allImports = LinkedHashMap<String, ImportInfo>()
+        for (local in cellImports) {
+            for ((name, entry) in local) if (name !in allImports) allImports[name] = entry
+        }
+        // Any cell may have been executed, so the union of all cells' imports is potentially
+        // visible.  Duplicate imports in different cells are an execution-time ownership
+        // conflict, not a language error of either cell.
+        imports.clear()
+        imports.putAll(allImports)
+
+        // The runtime, not cell position, decides what is live.  The IDE cannot see the
+        // kernel session, so it approximates the executed workspace with the union of all
+        // cells' definitely-bound exports.  A cell's own declarations are removed from that
+        // union: they are fresh bindings and never read the old value.
+        val exports = cells.mapIndexed { index, cell -> cellExports(cell, cellImports[index]) }
+        val allBound = mutableSetOf<String>()
+        val arities = mutableMapOf<String, Int>()
+        val conflictingArities = mutableSetOf<String>()
+        for (export in exports) {
+            allBound += export.bound
+            for ((name, arity) in export.arities) {
+                val previous = arities[name]
+                if (previous == null) arities[name] = arity
+                else if (previous != arity) conflictingArities += name
             }
+        }
+        for (name in conflictingArities) arities.remove(name)
+
+        for ((index, cell) in cells.withIndex()) {
+            val own = exports[index]
+            val ownImports = cellImports[index]
+            val ownNames = own.bound + ownImports.keys
+            val scope = Scope(null)
+            for (name in allBound) if (name !in ownNames) scope.bound += name
+            for ((name, arity) in arities) if (name !in ownNames) scope.funArities[name] = arity
+
+            // The current cell's own declarations are fresh; its own imports are language
+            // aliases.  An import alias from another cell is only a possible live name, so it
+            // must not make a local binding in this cell a language error.
+            imports.clear()
+            for ((name, entry) in allImports) {
+                if (name !in own.bound) imports[name] = entry
+            }
+            for ((name, entry) in ownImports) imports[name] = entry
+            localImports = ownImports.keys.toSet()
+
+            val body = cell.filterNot { it is PyFromImportStatement || it is PyImportStatement }
             val cellDefs = mutableListOf<PyFunction>()
             collectCellDefs(body, cellDefs)
             val topLevelDefs = body.filterIsInstance<PyFunction>()
-            val topLevelNames = topLevelDefs.mapNotNull { it.name }.toSet()
             val seen = mutableSetOf<String>()
             for (function in cellDefs) {
                 val name = function.name ?: continue
@@ -346,20 +400,35 @@ private class EelAnalyzer(private val file: PyFile) {
                 }
                 seen += name
             }
-            // A top-level def in this cell replaces the session binding. The old value is
-            // not visible while this cell is analyzed, just as the kernel does not pass
-            // it in as a parameter of the cell function.
-            for (name in topLevelNames) {
-                scope.bound.remove(name)
-                scope.funArities.remove(name)
+            for ((statementIndex, statement) in body.withIndex()) {
+                analyzeStmt(statement, scope, statementIndex == body.lastIndex)
             }
+        }
+    }
+
+    /** The names a cell exports on every path, computed without reporting any diagnostics. */
+    private fun cellExports(
+        cell: List<PyStatement>,
+        cellImports: Map<String, ImportInfo>,
+    ): CellExports {
+        val body = cell.filterNot { it is PyFromImportStatement || it is PyImportStatement }
+        val scope = Scope(null)
+        val savedReporting = reportingEnabled
+        val savedLocalImports = localImports
+        reportingEnabled = false
+        localImports = cellImports.keys.toSet()
+        try {
             for ((index, statement) in body.withIndex()) {
                 analyzeStmt(statement, scope, index == body.lastIndex)
             }
-            // Only definitely-bound names leave a cell for the next one.
-            scope.maybe.clear()
-            scope.funArities.keys.retainAll(scope.bound)
+        } finally {
+            reportingEnabled = savedReporting
+            localImports = savedLocalImports
         }
+        return CellExports(
+            scope.bound.toSet(),
+            scope.funArities.filterKeys { it in scope.bound }.toMap(),
+        )
     }
 
     private fun notebookCells(): List<List<PyStatement>> {
@@ -377,17 +446,6 @@ private class EelAnalyzer(private val file: PyFile) {
         }
         if (current.isNotEmpty()) cells += current
         return cells
-    }
-
-    private fun checkNotebookImportCollision(statement: PyFromImportStatement, scope: Scope) {
-        for (element in statement.importElements) {
-            val function = element.importedQName?.toString() ?: element.name ?: continue
-            if (function == "*") continue
-            val local = element.asName ?: function
-            if (local in scope.bound) {
-                report(element, "name '$local' is an imported function and cannot be used as a variable")
-            }
-        }
     }
 
     private fun collectCellDefs(statements: List<PyStatement>, out: MutableList<PyFunction>) {
@@ -453,7 +511,7 @@ private class EelAnalyzer(private val file: PyFile) {
                         report(named, "capitalized names are atoms — a parameter name is lowercase")
                     name in EelNames.RESERVED_BINDINGS ->
                         report(named, "name '$name' is reserved by the compiler")
-                    name in imports ->
+                    name in localImports ->
                         report(named, "parameter '$name' has the name of an imported function")
                 }
             }
@@ -595,7 +653,7 @@ private class EelAnalyzer(private val file: PyFile) {
                     report(target, "name '$name' is reserved by the compiler")
                     validName = false
                 }
-                name in imports -> {
+                name in localImports -> {
                     report(target, "defining imported function '$name'")
                     validName = false
                 }
@@ -1797,7 +1855,7 @@ private class EelAnalyzer(private val file: PyFile) {
         when {
             name in EelNames.RESERVED_BINDINGS ->
                 report(target, "name '$name' is reserved by the compiler")
-            name in imports ->
+            name in localImports ->
                 report(target, "name '$name' is an imported function and cannot be used as a variable")
         }
     }

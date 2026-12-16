@@ -59,14 +59,46 @@ class EelNotebookTest : BasePlatformTestCase() {
         assertFalse(myFixture.configureByText("a.py", "x = 1\n").isEel())
     }
 
-    fun test_a_cell_top_level_import_is_an_eel_alias_for_later_cells() {
+    fun test_a_cell_top_level_import_is_an_eel_alias_for_other_cells() {
         val python = pythonViewOf(
             twoCellNotebook("from Lists import map\\n", "map(lambda x: x, [1, 2])\\n"),
         )
         assertEquals(emptyList<String>(), annotatorMessages(python))
     }
 
-    fun test_a_def_in_a_later_cell_replaces_the_earlier_one() {
+    fun test_a_cell_can_use_a_name_declared_in_a_later_cell() {
+        val python = pythonViewOf(twoCellNotebook("x", "x = 1"))
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_two_cells_may_declare_the_same_name() {
+        val python = pythonViewOf(twoCellNotebook("x = 1", "x = 2"))
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_a_cell_that_declares_a_name_does_not_read_another_cells_value() {
+        val python = pythonViewOf(twoCellNotebook("x = 1", "x = x + 1"))
+        assertEquals(listOf("name 'x' is not defined"), annotatorMessages(python))
+    }
+
+    fun test_an_import_alias_from_another_cell_is_not_a_language_collision() {
+        val python = pythonViewOf(
+            twoCellNotebook("from Lists import map", "map = 1"),
+        )
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_a_cell_import_alias_collides_with_its_own_variable() {
+        val python = pythonViewOf(
+            notebook("eel", "from Lists import map; map = 1"),
+        )
+        assertEquals(
+            listOf("name 'map' is an imported function and cannot be used as a variable"),
+            annotatorMessages(python),
+        )
+    }
+
+    fun test_defs_in_two_cells_are_both_valid_and_keep_their_own_arities() {
         val python = pythonViewOf(
             twoCellNotebook("def f(x):\\n    x\\n", "def f(x):\\n    x + 1\\nf(1)\\n"),
         )

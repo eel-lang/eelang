@@ -19,5 +19,7 @@
 - stdlib method whitelist with arity checks; unknown methods are errors
 - completion offers only eel's own names; the Python inspections are told what eel means
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays
-  Python; cells follow the new-era session (cell imports, definitely-bound export, a
-  top-level `def` replaces the earlier binding)
+  Python; cell analysis is position-independent and approximates the executed workspace
+  with the union of all cells' definitely-bound declarations; a cell's own declarations
+  are fresh, and duplicate declarations in different cells are execution-time ownership
+  conflicts rather than static language errors
