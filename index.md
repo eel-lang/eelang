@@ -77,7 +77,7 @@ Types are welcome, never required. The language accepts type annotations today w
 leaves them alone; static checking is a future layer rather than a prerequisite, and code without a
 single annotation is a first-class citizen.
 
-## OOP-styled _standard library_
+## The stdlib, _OOP style_
 
 Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard
 library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. The examples below
