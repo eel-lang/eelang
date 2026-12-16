@@ -208,10 +208,11 @@ h2 .muted{color:var(--faint)}
 
 /* ---------- jupyter integration ---------- */
 .jupyter{padding:0 0 4px}
-.jp{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);border-top:1px solid var(--line)}
-.jp-demo{min-width:0;padding:26px 32px 30px;border-right:1px solid var(--line);display:flex;
-  flex-direction:column;justify-content:center;grid-column:1;grid-row:1}
-.jp-window{border:1px solid var(--line-warm);border-radius:5px;overflow:hidden;background:#fff}
+.jp{display:block;border-top:1px solid var(--line)}
+.jp-demo{min-width:0;padding:32px;border-bottom:1px solid var(--line);display:flex;
+  flex-direction:column;align-items:center}
+.jp-window{width:100%;max-width:720px;border:1px solid var(--line-warm);border-radius:5px;
+  overflow:hidden;background:#fff}
 .jp-bar{display:flex;align-items:center;gap:9px;padding:9px 14px;border-bottom:1px solid var(--line-warm);
   background:var(--subtle);font-family:var(--mono);font-stretch:88%;font-size:.56rem;letter-spacing:.08em;
   text-transform:uppercase;color:var(--faint)}
@@ -229,14 +230,11 @@ h2 .muted{color:var(--faint)}
 .jp-input pre,.jp-output pre{flex:1;min-width:0;padding:0;background:transparent;font-size:.65rem;
   line-height:1.8;white-space:pre;overflow-x:auto}
 .jp-output pre{color:var(--ink-2)}
-.jp-caption{margin:14px 2px 0;font-family:var(--mono);font-stretch:88%;font-size:.52rem;letter-spacing:.07em;
-  line-height:1.6;text-transform:uppercase;color:var(--faint)}
-.jp-notes{display:contents}
-.jp-note{min-width:0;padding:22px 26px 24px}
-.jp-note:nth-child(1){grid-column:2;grid-row:1}
-.jp-note:nth-child(2){grid-column:1;grid-row:2;border-top:1px solid var(--line);
-  border-right:1px solid var(--line);padding-left:32px}
-.jp-note:nth-child(3){grid-column:2;grid-row:2;border-top:1px solid var(--line)}
+.jp-caption{margin:14px 0 0;text-align:center;font-family:var(--mono);font-stretch:88%;font-size:.52rem;
+  letter-spacing:.07em;line-height:1.6;text-transform:uppercase;color:var(--faint)}
+.jp-notes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.jp-note{min-width:0;padding:22px 32px 24px}
+.jp-note + .jp-note{border-left:1px solid var(--line)}
 .jp-note h3{margin:10px 0 4px;font-family:var(--display);font-weight:700;font-size:1.07rem;
   letter-spacing:-.025em;font-stretch:95%}
 .jp-note .sub{margin:0 0 9px;font-family:var(--mono);font-stretch:88%;font-size:.52rem;letter-spacing:.08em;
@@ -280,15 +278,10 @@ footer nav a:hover{color:var(--pink-strong)}
   .std-grid{grid-template-columns:1fr}
   .std-block{border-right:0}
   .std-block:last-child{border-bottom:0}
-  .jp{display:block}
-  .jp-demo{grid-column:auto;grid-row:auto;border-right:0;border-bottom:1px solid var(--line);padding:24px}
+  .jp-demo{padding:24px}
   .jp-notes{display:flex;flex-direction:column}
-  .jp-note,
-  .jp-note:nth-child(1),
-  .jp-note:nth-child(2),
-  .jp-note:nth-child(3){grid-column:auto;grid-row:auto;border-top:1px solid var(--line);
-    border-right:0;padding:20px 24px 22px}
-  .jp-note:first-child{border-top:0}
+  .jp-note{padding:20px 24px 22px}
+  .jp-note + .jp-note{border-left:0;border-top:1px solid var(--line)}
 }
 @media (max-width:620px){
   footer .inner{flex-direction:column;gap:12px}

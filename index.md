@@ -20,7 +20,7 @@ footer: Eel · Python syntax, Erlang semantics.
   - A `#anchor` link points at a section id; footer links come from FOOTER_LABELS.
 -->
 
-# A _Python-shaped_ language for the _BEAM_.
+# A _subset_ of Python on the _BEAM_.
 
 Immutable variables, pattern matching, comprehensions and flat modules — written in the Python
 syntax you already know, compiled to Erlang abstract forms for the BEAM.
@@ -145,11 +145,3 @@ the saved file, is the source of truth:
 - Every name is owned by the cell that successfully declared it; a new cell cannot take a live name from another.
 - Re-running the owner replaces its bindings after success; a failed or interrupted run changes nothing.
 - Cells are not reactive: values derived from old names stay stale until their cell runs again.
-
-### PyCharm and Debug Cell
-_an IDE that knows the language_
-
-The plugin treats `.eel` files and Eel notebook cells as Eel, keeping the Python plugin's parser,
-highlighting, navigation and completion while adding Eel's checks. Debug Cell routes PyCharm's
-Jupyter debug requests to `edb dap`, so breakpoints and stepping work inside cells when `edb` is
-available.

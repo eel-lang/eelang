@@ -34,7 +34,7 @@
   <!-- HERO -->
   <section class="hero">
     <div class="hero-left">
-      <h1>A <span class="muted">Python-shaped</span> language for the <span class="muted">BEAM</span>.</h1>
+      <h1>A <span class="muted">subset</span> of Python on the <span class="muted">BEAM</span>.</h1>
       <p class="hero-sub">Immutable variables, pattern matching, comprehensions and flat modules — written in the Python syntax you already know, compiled to Erlang abstract forms for the BEAM.</p>
 
 <a class="after-link" href="#stdlib">Explore the standard library →</a>
@@ -205,12 +205,6 @@
             <li>Re-running the owner replaces its bindings after success; a failed or interrupted run changes nothing.</li>
             <li>Cells are not reactive: values derived from old names stay stale until their cell runs again.</li>
           </ul>
-      </article>
-      <article class="jp-note">
-        <span class="idx">03</span>
-        <h3>PyCharm and Debug Cell</h3>
-          <p class="sub">an IDE that knows the language</p>
-          <p class="desc">The plugin treats <code>.eel</code> files and Eel notebook cells as Eel, keeping the Python plugin&#x27;s parser, highlighting, navigation and completion while adding Eel&#x27;s checks. Debug Cell routes PyCharm&#x27;s Jupyter debug requests to <code>edb dap</code>, so breakpoints and stepping work inside cells when <code>edb</code> is available.</p>
       </article>
       </div>
     </div>
