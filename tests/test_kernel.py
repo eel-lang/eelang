@@ -1,87 +1,131 @@
 """The notebook kernel: a cell stays Python text, execution goes through eel.
 
 Form-level and session-level tests for `eel.kernel.Runner`; the ipykernel subclass itself is
-thin enough to be read (it only turns the runner's result into Jupyter messages).
+thin enough to be read (it only turns the runner's result into Jupyter messages).  The kernel
+reads the saved `.ipynb` named by `EEL_NOTEBOOK` (or by the launcher's explicit config).
 """
 
 from __future__ import annotations
 
-import shutil
+import json
 import sys
 
 import pytest
 
-ERL = shutil.which("erl")
+from platform_support import needs_erl
+from notebook_support import Notebook, run_cell, run_ok
 
-needs_erl = pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+
+@pytest.fixture(autouse=True)
+def _no_ambient_notebook(monkeypatch):
+    monkeypatch.delenv("EEL_NOTEBOOK", raising=False)
+    monkeypatch.delenv("JPY_SESSION_NAME", raising=False)
 
 
 @pytest.fixture
-def runner():
-    from eel.kernel import Runner
+def start_runner():
+    opened = []
 
-    r = Runner()
-    try:
-        yield r
-    finally:
-        r.close()
+    def start(notebook=None):
+        from eel.kernel import Runner
+
+        if notebook is None:
+            runner = Runner()
+        elif hasattr(notebook, "path"):
+            runner = Runner(notebook=str(notebook.path))
+        else:
+            runner = Runner(notebook=str(notebook))
+        opened.append(runner)
+        return runner
+
+    yield start
+    for runner in opened:
+        runner.close()
 
 
-@needs_erl
-def test_a_cell_returns_its_value(runner):
-    assert runner.run("1 + 2") == ("ok", "", "3")
-
-
-@needs_erl
-def test_state_flows_between_cells(runner):
-    assert runner.run("x = 41")[2] == "41"
-    assert runner.run("x + 1")[2] == "42"
-
-
-@needs_erl
-def test_an_empty_cell_does_nothing(runner):
-    assert runner.run("x = 1")[2] == "1"
-    # an empty cell must not repeat the previous one
-    assert runner.run("") == ("ok", "", "")
-    assert runner.run("   \n\n") == ("ok", "", "")
+def _notebook(tmp_path, *cells):
+    name = f"nb{len(list(tmp_path.iterdir()))}.ipynb"
+    return Notebook(tmp_path / name, cells)
 
 
 @needs_erl
-def test_a_definition_prints_nothing(runner):
-    status, printed, value = runner.run("def f(x):\n    x + 1")
-    assert status == "ok" and value == "" and printed == ""
-    assert runner.run("f(1)")[2] == "2"
+def test_a_cell_returns_its_value(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 + 2"))
+    runner = start_runner(nb)
+    assert run_cell(runner, nb, "a") == ("ok", "", "3")
 
 
 @needs_erl
-def test_print_output_is_captured(runner):
-    status, printed, value = runner.run('print("hi")\nprint([1, 2])')
+def test_state_flows_between_cells(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 41"), ("b", "x + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "41")
+    run_ok(runner, nb, "b", "42")
+
+
+@needs_erl
+def test_an_empty_cell_does_nothing(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("e", ""), ("w", "   \n\n"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    assert run_cell(runner, nb, "e") == ("ok", "", "")
+    assert run_cell(runner, nb, "w") == ("ok", "", "")
+
+
+@needs_erl
+def test_a_definition_prints_nothing(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "def f(x):\n    x + 1"), ("b", "f(1)"))
+    runner = start_runner(nb)
+    assert run_cell(runner, nb, "a") == ("ok", "", "")
+    assert run_cell(runner, nb, "b") == ("ok", "", "2")
+
+
+@needs_erl
+def test_print_output_is_captured(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", 'print("hi")\nprint([1, 2])'))
+    runner = start_runner(nb)
+    status, printed, value = run_cell(runner, nb, "a")
     assert status == "ok"
     assert printed == "hi\n[1, 2]\n"
     assert value == ""  # print returns nil, and nil is not shown
 
 
 @needs_erl
-def test_a_compile_error_is_reported_and_the_session_survives(runner):
-    status, _, value = runner.run("for x in [1]:\n    x")
+def test_a_compile_error_is_reported_and_the_session_survives(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "for x in [1]:\n    x"),
+        ("b", "40 + 2"),
+    )
+    runner = start_runner(nb)
+    status, _, value = run_cell(runner, nb, "a")
     assert status == "error"
     assert value.startswith("eel: ") and "loop" in value
-    assert runner.run("40 + 2")[2] == "42"
+    run_ok(runner, nb, "b", "42")
 
 
 @needs_erl
-def test_a_runtime_error_is_reported(runner):
-    status, _, value = runner.run("1 / 0")
+def test_a_runtime_error_is_reported(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 / 0"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    status, _, value = run_cell(runner, nb, "a")
     assert status == "error"
     assert "eel runtime error" in value
-    assert runner.run("1 + 1")[2] == "2"
+    run_ok(runner, nb, "b", "2")
 
 
 @needs_erl
-def test_atoms_and_containers_display_in_eel_syntax(runner):
-    assert runner.run("Ok")[2] == "ok"
-    assert runner.run("(Ok, 1)")[2] == "{ok,1}"
-    assert runner.run('{"a": 1}')[2] == '#{<<"a">> => 1}'
+def test_atoms_and_containers_display_in_eel_syntax(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "Ok"),
+        ("b", "(Ok, 1)"),
+        ("c", '{"a": 1}'),
+    )
+    runner = start_runner(nb)
+    assert run_cell(runner, nb, "a")[2] == "ok"
+    assert run_cell(runner, nb, "b")[2] == "{ok,1}"
+    assert run_cell(runner, nb, "c")[2] == '#{<<"a">> => 1}'
 
 
 def test_the_kernel_declares_python_as_its_language():
@@ -95,6 +139,75 @@ def test_the_kernel_declares_python_as_its_language():
     assert kernel.implementation == "eel"
 
 
+def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
+    """An exception escaping `do_execute` would leave the front-end waiting on a kernel
+    that is in fact idle: it gets the `idle` status, but no `execute_reply`."""
+    pytest.importorskip("ipykernel")
+    import logging
+    from types import SimpleNamespace
+
+    from eel.kernel import _kernel_class
+
+    kernel_class = _kernel_class()
+    # no ipykernel machinery: only what `do_execute` touches (`log` is a trait: a Logger)
+    kernel = kernel_class.__new__(kernel_class)
+    kernel.execution_count = 5
+    kernel.log = logging.getLogger("eel.test.kernel")
+    kernel.log.disabled = True  # the error is asserted below, not printed
+    sent = []
+    kernel.send_response = lambda socket, kind, content: sent.append((kind, content))
+    kernel.iopub_socket = None
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+
+    def broken_run(code, cell_id=None, *, execution_count=None):
+        raise RuntimeError("repl process exited")
+
+    kernel.runner = SimpleNamespace(run=broken_run)
+    reply = kernel.do_execute("1 + 1", silent=False)
+    assert reply["status"] == "error"
+    assert "eel: internal error" in reply["evalue"]
+    assert "repl process exited" in reply["evalue"]
+    assert reply["execution_count"] == 5
+    assert ("stream", {"name": "stderr", "text": reply["evalue"] + "\n"}) in sent
+
+    # the kernel itself is alive: the next cell goes the usual way
+    kernel.runner = SimpleNamespace(
+        run=lambda code, cell_id=None, *, execution_count=None: ("ok", "", "2")
+    )
+    sent.clear()
+    assert kernel.do_execute("1 + 1", silent=False) == {
+        "status": "ok", "execution_count": 5, "payload": [], "user_expressions": {}}
+    assert ("execute_result", {"execution_count": 5, "data": {"text/plain": "2"},
+                               "metadata": {}}) in sent
+
+
+def test_the_kernel_passes_its_execution_number_to_the_runner():
+    pytest.importorskip("ipykernel")
+    import logging
+    from types import SimpleNamespace
+
+    from eel.kernel import _kernel_class
+
+    kernel_class = _kernel_class()
+    kernel = kernel_class.__new__(kernel_class)
+    kernel.execution_count = 17
+    kernel.log = logging.getLogger("eel.test.kernel")
+    kernel.log.disabled = True
+    kernel.send_response = lambda socket, kind, content: None
+    kernel.iopub_socket = None
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+    seen = []
+
+    def run(code, cell_id=None, *, execution_count=None):
+        seen.append(execution_count)
+        return "ok", "", "2"
+
+    kernel.runner = SimpleNamespace(run=run)
+    reply = kernel.do_execute("1 + 1", silent=False)
+    assert reply["status"] == "ok"
+    assert seen == [17]
+
+
 @needs_erl
 def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch):
     """End to end: the kernelspec, a real kernel process, and the messages it sends back."""
@@ -106,20 +219,30 @@ def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch)
 
     from platform_support import ROOT
 
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 21\nx * 2"),
+        ("b", 'print("hi")\n(Ok, x)'),
+        ("c", "for i in [1]:\n    i"),
+        ("d", ""),
+        ("e", "1 + 1"),
+        ("dup1", "6 * 7"),
+        ("dup2", "6 * 7"),
+    )
+
     monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "jupyter"))
     from eel.kernel import install_kernelspec
 
     install_kernelspec()
 
-    environ = dict(os.environ, PYTHONPATH=str(ROOT))
+    environ = dict(os.environ, PYTHONPATH=str(ROOT), EEL_NOTEBOOK=str(nb.path))
+    environ.pop("JPY_SESSION_NAME", None)
     km = KernelManager(kernel_name="eel")
     km.start_kernel(env=environ)
     kc = km.client()
     kc.start_channels()
 
-    def run(code):
-        kc.wait_for_ready(timeout=120)
-        msg_id = kc.execute(code)
+    def collect(msg_id):
         messages = []
         while True:
             try:
@@ -136,28 +259,59 @@ def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch)
             elif kind == "status" and msg["content"]["execution_state"] == "idle":
                 return messages
 
+    def run(code):
+        kc.wait_for_ready(timeout=120)
+        return collect(kc.execute(code))
+
+    def run_with_metadata(code, metadata):
+        content = {
+            "code": code,
+            "silent": False,
+            "store_history": True,
+            "user_expressions": {},
+            "allow_stdin": False,
+            "stop_on_error": True,
+        }
+        msg = kc.session.msg("execute_request", content)
+        msg["metadata"] = metadata
+        kc.shell_channel.send(msg)
+        return collect(msg["header"]["msg_id"])
+
     try:
+        kc.wait_for_ready(timeout=120)
         assert ("result", "42") in run("x = 21\nx * 2")
         assert ("stream", "stdout", "hi\n") in run('print("hi")\n(Ok, x)')
         assert any(m[0] == "stream" and m[1] == "stderr" for m in run("for i in [1]:\n    i"))
         assert run("") == []                       # an empty cell does nothing
         assert ("result", "2") in run("1 + 1")     # the session survived the error
+        # ipykernel passes metadata.cellId through do_execute; it selects one of two
+        # cells with identical code, which the code-only fallback cannot do
+        assert ("result", "42") in run_with_metadata("6 * 7", {"cellId": "dup2"})
+        ambiguous = run("6 * 7")
+        assert any(m[0] == "stream" and "cannot identify" in m[2] for m in ambiguous)
     finally:
         kc.stop_channels()
         km.shutdown_kernel(now=True)
 
 
 @needs_erl
-def test_interrupt_kills_the_cell_but_not_the_session(runner):
+def test_interrupt_kills_the_cell_but_not_the_session(tmp_path, start_runner):
     import threading
     import time
 
-    # a cell that blocks forever in a receive
-    forms, _ = runner.session.compile("match receive():\n    case 1:\n        'one'\n    case _:\n        0\n")
+    blocking = (
+        "match receive():\n"
+        "    case 1:\n"
+        "        'one'\n"
+        "    case _:\n"
+        "        0\n"
+    )
+    nb = _notebook(tmp_path, ("a", blocking), ("b", "40 + 2"))
+    runner = start_runner(nb)
     result = {}
 
     def evaluate():
-        result["reply"] = runner.repl.eval_forms(forms)
+        result["reply"] = run_cell(runner, nb, "a")
 
     thread = threading.Thread(target=evaluate)
     thread.start()
@@ -165,15 +319,18 @@ def test_interrupt_kills_the_cell_but_not_the_session(runner):
     runner.repl.interrupt()          # like the kernel's SIGINT handler: write, no drain
     thread.join(30)
     assert not thread.is_alive()
-    assert result["reply"] == ("error", "interrupted")
+    assert result["reply"][0] == "error"
+    assert "interrupted" in result["reply"][2]
     # the session survived: a fresh cell still evaluates
-    assert runner.run("40 + 2")[2] == "42"
+    run_ok(runner, nb, "b", "42")
 
 
 @needs_erl
-def test_interrupt_with_no_cell_running_is_harmless(runner):
+def test_interrupt_with_no_cell_running_is_harmless(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 + 1"))
+    runner = start_runner(nb)
     runner.repl.interrupt()          # the reply is drained by the next evaluation
-    assert runner.run("1 + 1")[2] == "2"
+    run_ok(runner, nb, "a", "2")
 
 
 def test_install_kernel_into_an_environment_puts_it_where_that_environment_reads(tmp_path):
@@ -210,11 +367,21 @@ def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
 
     from platform_support import ROOT
 
+    blocking = (
+        "match receive():\n"
+        "    case 1:\n"
+        "        'one'\n"
+        "    case _:\n"
+        "        0\n"
+    )
+    nb = _notebook(tmp_path, ("a", blocking), ("b", "21 * 2"))
+
     monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "jupyter"))
     from eel.kernel import install_kernelspec
 
     install_kernelspec()
-    environ = dict(os.environ, PYTHONPATH=str(ROOT))
+    environ = dict(os.environ, PYTHONPATH=str(ROOT), EEL_NOTEBOOK=str(nb.path))
+    environ.pop("JPY_SESSION_NAME", None)
     km = KernelManager(kernel_name="eel")
     km.start_kernel(env=environ)
     kc = km.client()
@@ -241,7 +408,7 @@ def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
         return messages
 
     try:
-        msg_id = kc.execute("match receive():\n    case 1:\n        'one'\n    case _:\n        0\n")
+        msg_id = kc.execute(blocking)
         time.sleep(1.0)
         os.kill(km.provisioner.process.pid, signal.SIGINT)
         messages = drain(msg_id)

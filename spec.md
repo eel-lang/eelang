@@ -445,16 +445,15 @@
     milestone (см. `eel build`);
   - контракт CLI для плагина: stdout — ровно один ETF-терм, stderr — диагностика
     `eel: path:line: text`, exit code != 0 при ошибке.
-- Структура `new_era/`:
+- Структура репозитория:
 
 ```
-new_era/
-  pyproject.toml
-  eel/                  # Python-компилятор и CLI
-  tests/
-  examples/
-  rebar3_eel/           # Erlang rebar3-плагин (позже)
-  eel_rt/               # OTP-приложение рантайма
+pyproject.toml
+eel/                  # Python-компилятор и CLI
+tests/
+examples/
+rebar3_eel/           # Erlang rebar3-плагин (позже)
+eel_rt/               # OTP-приложение рантайма
 ```
 
 ## 8. Сборка через rebar3 (не фокус следующего milestone)
@@ -482,7 +481,7 @@ new_era/
   `{eel, [{python, "python"}, {compiler, "..."}]}`; без неявных env-переменных.
 - Проект — стандартный rebar3: `rebar.config`, `src/<app>.app.src`, `src/*.eel`.
   `.app.src` и `rebar.config` пишет пользователь; eel-плагин их не генерирует.
-- Пример `new_era/examples/hello`; проверка `rebar3 compile` + `erl` — на этапе
+- Пример `examples/hello`; проверка `rebar3 compile` + `erl` — на этапе
   интеграции.
 - rebar3: OTP 29; локально `Saved Games/rebar3-main/rebar3-main/rebar3.cmd` с PATH на
   Erlang (проверено).
@@ -529,7 +528,7 @@ new_era/
   f-строки, slices, comparison chains, set comprehension, `assert`, early return,
   нелитеральные ключи dict-паттерна, `*` в tuple-паттерне, цель comprehension со
   связанным именем, аннотация без значения, walrus.
-- `new_era/tests` — pytest; интеграционные фикстуры — rebar3-проекты (позже).
+- `tests` — pytest; интеграционные фикстуры — rebar3-проекты (позже).
 
 ## 10. Второй этап
 

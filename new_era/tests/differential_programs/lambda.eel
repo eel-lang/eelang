@@ -1,3 +1,0 @@
-def main():
-    f = lambda x: x + 1
-    print(f(41))

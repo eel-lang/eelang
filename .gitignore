@@ -5,11 +5,10 @@ build/
 erl_crash.dump
 *.beam
 *.erl
-!eel/runtime/*.erl
+!eel_rt/src/*.erl
 !tests/runtime/*.erl
-!new_era/eel_rt/src/*.erl
-!new_era/tests/runtime/*.erl
 *.abstr
 .idea/
 gleam/
 *.egg-info/
+_build/

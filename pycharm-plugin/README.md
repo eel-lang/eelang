@@ -3,7 +3,7 @@
 Language support for [eel](https://github.com/eel-lang/eelang) — Python syntax with Erlang
 semantics on the BEAM — in PyCharm and in IntelliJ IDEA with the Python plugin.
 
-The plugin targets the **new-era** compiler in `new_era/` (`new_era/spec.md`). Eel is a dialect of
+The plugin targets the eel compiler in this repository (`spec.md`). Eel is a dialect of
 Python, so the plugin does not parse anything itself: the Python plugin's parser, highlighter,
 navigation and formatter work on eel unchanged. What the plugin adds is what eel reads
 differently, and what eel does not have:
@@ -38,7 +38,7 @@ differently, and what eel does not have:
 - decorators on top-level and local `def`s; a decorator is a name (including a local
   variable, parameter or nested `def`), `Module.function` or a call of them, checked for
   arity/existence where it is known;
-- Jupyter notebooks run by the eel kernel follow [cells-spec.md](../new_era/cells-spec.md):
+- Jupyter notebooks run by the eel kernel follow [cells-spec.md](../cells-spec.md):
   the successfully executed cells in the runtime are the source of truth, so a cell sees
   every successfully executed cell regardless of position and unexecuted cells of the
   document do not matter. With a cell id the executed code is used without reading the
@@ -62,7 +62,7 @@ differently, and what eel does not have:
 Not implemented yet: exact diagnostics from the running compiler itself (`ExternalAnnotator`)
 and arity-aware completion of overloaded functions.
 
-`EelCorpusTest` runs the annotator over `new_era/tests/differential_programs/*.eel` — programs
+`EelCorpusTest` runs the annotator over `tests/differential_programs/*.eel` — programs
 the eel suite compiles and runs — and asserts it says nothing: a rule stricter than the compiler
 fails there first.
 
@@ -105,7 +105,7 @@ export JAVA_HOME='...'
 ```
 
 `runIde` opens a sandbox IDE in which this repository can be opened: `examples.ipynb` (an eel
-notebook) and `new_era/tests/differential_programs/*.eel` are the files to look at. To use the plugin in
+notebook) and `tests/differential_programs/*.eel` are the files to look at. To use the plugin in
 the real PyCharm: **Settings → Plugins → ⚙ → Install Plugin from Disk…** and pick the zip from
 `build/distributions`.
 

@@ -24,7 +24,7 @@ internal object EelNames {
     /** Defined by the runtime and resolved by name like any other, so nothing in a file points at them. */
     val BUILTINS = BUILTIN_FUNCTIONS + RECEIVE
 
-    /** The names the compiler reserves in every role: `RESERVED_NAMES` in `new_era/eel/frontend.py`. */
+    /** The names the compiler reserves in every role: `RESERVED_NAMES` in `eel/frontend.py`. */
     val RESERVED_NAMES = setOf(
         RECEIVE, TIMEOUT, "eel_rt", "eel_on_load", MATCH_MARKER, ATOM_KEY_MARKER,
     )

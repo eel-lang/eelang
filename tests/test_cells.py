@@ -1,229 +1,1147 @@
-"""Notebook cells through the real `Runner`.
+"""Notebook cells through the real `Runner` (new era).
 
-A cell is the body of a function that the next cells continue: the names it reads come in
-as parameters, the names it assigns go out as `{Name, Value}` pairs, and a branch that is
-the last statement of the cell keeps its bindings exactly like any other. A cell that
-dies at runtime leaves the session as it was.
+The runtime's successfully executed cells are the source of truth; a cell sees every
+successfully executed cell regardless of position; declarations are fresh; a new cell
+cannot declare a name held by another executed cell; re-executing the owning cell
+replaces its record only after success.  See `cells-spec.md`.
 """
 
 from __future__ import annotations
 
+import json
+import pathlib
+
 import pytest
 
-from eel.term import Atom
+from platform_support import needs_erl
+from notebook_support import Notebook, repl_has_binding, run_cell, run_ok
 
-ERL = __import__("shutil").which("erl")
+pytestmark = needs_erl
 
-pytestmark = pytest.mark.skipif(not ERL, reason="erl is not in PATH")
+
+@pytest.fixture(autouse=True)
+def _no_ambient_notebook(monkeypatch):
+    monkeypatch.delenv("EEL_NOTEBOOK", raising=False)
+    monkeypatch.delenv("JPY_SESSION_NAME", raising=False)
 
 
 @pytest.fixture
-def runner():
-    from eel.kernel import Runner
+def start_runner():
+    opened = []
 
-    r = Runner()
-    try:
-        yield r
-    finally:
-        r.close()
+    def start(notebook=None):
+        from eel.kernel import Runner
 
+        if notebook is None:
+            runner = Runner()
+        elif hasattr(notebook, "path"):
+            runner = Runner(notebook=str(notebook.path))
+        else:
+            runner = Runner(notebook=str(notebook))
+        opened.append(runner)
+        return runner
 
-def _cells(runner, *cells: str) -> list[tuple[str, str, str]]:
-    """Run the cells in order; every one of them must come back without an error."""
-    results = [runner.run(cell) for cell in cells]
-    for cell, (status, _, value) in zip(cells, results):
-        assert status == "ok", (cell, value)
-    return results
-
-
-# --- a binding made in the last branch of a cell survives it ---
-
-
-def test_a_trailing_branch_keeps_its_binding(runner):
-    assert _cells(runner, "x = 1", "if True:\n    x = 2")[1][2] == "2"
-    assert runner.run("x") == ("ok", "", "2")            # the next cell sees the new value
+    yield start
+    for runner in opened:
+        runner.close()
 
 
-def test_a_trailing_elif_keeps_its_binding(runner):
-    cells = ["y = 0",
-             "if False:\n    y = 1\nelif True:\n    y = 2\nelse:\n    y = 3",
-             "if False:\n    y = 10\nelif False:\n    y = 20\nelse:\n    y = 30"]
-    assert [r[2] for r in _cells(runner, *cells)] == ["0", "2", "30"]
-    assert runner.run("y")[2] == "30"
+def _notebook(tmp_path, *cells):
+    name = f"nb{len(list(tmp_path.iterdir()))}.ipynb"
+    return Notebook(tmp_path / name, cells)
 
 
-def test_a_trailing_nested_if_keeps_its_binding(runner):
-    a, b = "a = True", "b = False"
-    _cells(runner, a, b)
-    _cells(runner, "if a:\n    if b:\n        r = 1\n    else:\n        r = 2\nelse:\n    r = 3")
-    assert runner.run("r")[2] == "2"
+def _error(result, *fragments):
+    status, _printed, value = result
+    assert status == "error", result
+    for fragment in fragments:
+        assert fragment in value, (fragment, value)
+    return value
 
 
-def test_a_trailing_match_keeps_its_binding(runner):
-    _cells(runner, "match 5:\n    case 1:\n        r = 'one'\n    case _:\n        r = 'other'")
-    assert runner.run("r") == ("ok", "", '<<"other">>')
-    _cells(runner, "match (Error, 4):\n    case (Ok, n):\n        r = n\n"
-                   "    case (Error, n) if n > 3:\n        r = n * 10")
-    assert runner.run("r")[2] == "40"
+# --- 1. no position: the executed workspace is the whole notebook ---------------------------
 
 
-def test_a_name_bound_before_keeps_the_old_value_on_the_untouched_path(runner):
-    _cells(runner, "x = 5", "if False:\n    x = 1")
-    assert runner.run("x")[2] == "5"
-    _cells(runner, "if True:\n    x = 1")
-    assert runner.run("x")[2] == "1"
+def test_position_does_not_matter(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x + 1"))
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+
+    nb.move("b", 0)
+    run_ok(runner, nb, "b", "2")
+
+    # a fresh kernel on the moved document also works: order is not semantic
+    runner2 = start_runner(nb)
+    _error(run_cell(runner2, nb, "b"), "name 'x' is not defined")
+    run_ok(runner2, nb, "a", "1")
+    run_ok(runner2, nb, "b", "2")
 
 
-def test_the_value_of_a_trailing_branch_is_the_branchs_value(runner):
-    assert runner.run("if True:\n    10\nelse:\n    20") == ("ok", "", "10")
-    assert runner.run("if False:\n    10\nelse:\n    20") == ("ok", "", "20")
-    assert runner.run("match 2:\n    case 1:\n        'one'\n    case _:\n        'other'") == (
-        "ok", "", '<<"other">>')
+# --- 2. no automatic execution of dependencies -----------------------------------------------
 
 
-# --- reading after a branch in a cell ---
+def test_no_autoexecution_of_the_owner(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
 
 
-def test_a_name_read_through_an_index_after_a_branch(runner):
-    _cells(runner, "xs = [1, 5]", "if True:\n    xs = [2, 7]")
-    assert runner.run("xs[1]")[2] == "7"
-    assert _cells(runner, "if False:\n    xs = [0, 0]", "xs[1]")[1][2] == "7"
+# --- 3. unexecuted cells do not take part in ownership --------------------------------------
 
 
-def test_a_closure_reassigned_in_a_cell_is_the_new_one(runner):
-    _cells(runner, "f = lambda n: n", "if True:\n    f = lambda n: n + 1")
-    assert runner.run("f(1)")[2] == "2"
+def test_unexecuted_declarations_do_not_conflict(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x = 2"), ("c", "1 + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "c", "2")
+    # b is the first to declare x, so it owns the name
+    run_ok(runner, nb, "b", "2")
+    message = _error(run_cell(runner, nb, "a"), "name 'x'", "already defined",
+                     "cell 2", "id b")
+    assert "declared in" not in message
 
 
-def test_an_elif_inside_a_def_in_a_cell(runner):
-    _cells(runner, "def sign(n):\n    if n > 0:\n        r = 1\n"
-                   "    elif n < 0:\n        r = -1\n    else:\n        r = 0\n    (r, 3)")
-    assert [runner.run(f"sign({n})")[2] for n in (5, -5, 0)] == ["{1,3}", "{-1,3}", "{0,3}"]
+def test_first_executed_cell_owns_the_name(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x = 2"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "name 'x'", "already defined in cell 1", "id a")
+    # editing the new cell to use another name works without touching a
+    nb.put("b", "y = 2")
+    run_ok(runner, nb, "b", "2")
 
 
-def test_a_join_in_the_middle_of_a_cell(runner):
-    _cells(runner, "c = True", "if c:\n    v = 1\nelse:\n    v = 2\nv * 10")
-    assert runner.run("v")[2] == "1"
+def test_conflicting_imports_are_resolved_by_executing_the_owner(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "from Lists import map"),
+        ("b", "from Lists import map"),
+        ("c", "1 + 1"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "c", "2")
+    run_ok(runner, nb, "a", "")
+    _error(run_cell(runner, nb, "b"), "name 'map'", "already defined in cell 2", "id a")
+
+    # freeing the alias means re-executing a without the import, then b again
+    nb.put("a", "x = 1")
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "")
 
 
-def test_a_name_assigned_in_some_branches_only_is_refused(runner):
-    status, _, value = runner.run("if False:\n    w = 1")
-    assert status == "error"
-    assert value == "eel: 1: 'w' is assigned only in some branches and may be unbound after"
-    assert runner.run("w")[0] == "error"                   # nothing was bound
-    assert runner.run("40 + 2")[2] == "42"                 # the session is alive
+def test_new_cell_cannot_define_a_live_function_or_variable(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "f = 1"), ("b", "def f(x):\n    x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "name 'f'", "already defined in cell 1", "id a")
 
 
-# --- the cell protocol: what comes in, what goes out ---
+# --- 4. only definitely-bound names are declarations -----------------------------------------
 
 
-def _cell_form(runner, code: str):
-    forms, _ = runner.session.compile(code)
-    return forms[0]
+def test_only_definitely_bound_names_are_declared(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "if flag:\n    x = 1"), ("b", "x = 2"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "b", "2")  # D(a) is empty, so b owns x
+    _error(run_cell(runner, nb, "a"), "name 'flag' is not defined")
+
+    nb.put("a", "if flag:\n    x = 1\nelse:\n    x = 2")
+    _error(run_cell(runner, nb, "a"), "name 'x'", "already defined in cell 1", "id b")
 
 
-def test_a_cell_reads_only_the_names_it_uses(runner):
-    _cells(runner, "a = 1", "b = 2")
-    current = runner.session.scope.vars
-    fun = _cell_form(runner, "a + 1")
-    params = fun[2][2][1][0][2]                              # the fun's parameters
-    assert params == [(Atom("var"), 1, current["a"])]
-    assert fun[3] == params                                  # applied to the same versions
-    assert _cell_form(runner, "7")[3] == []
+def test_branch_binding_is_not_exported_but_all_branch_binding_is():
+    from eel.notebook import scan_declarations
+
+    assert scan_declarations("if flag:\n    x = 1").names == frozenset()
+    assert scan_declarations(
+        "if flag:\n    x = 1\nelse:\n    x = 2"
+    ).names == frozenset({"x"})
+    assert scan_declarations(
+        "match 1:\n    case 1:\n        x = 1\n    case _:\n        x = 2"
+    ).names == frozenset({"x"})
 
 
-def test_a_cell_hands_on_exactly_the_names_it_assigns(runner):
-    _cells(runner, "a = 1", "b = 2")
-    versions = dict(runner.session.scope.vars)
-    _cells(runner, "a = 10")                                 # b is untouched
-    assert set(runner.session.scope.vars) == {"a", "b"}
-    assert runner.session.scope.vars["a"] != versions["a"]
-    assert runner.session.scope.vars["b"] == versions["b"]
-    _cells(runner, "c = a + b")
-    assert set(runner.session.scope.vars) == {"a", "b", "c"}
-    assert runner.run("c")[2] == "12"
+def test_constructs_outside_the_language_contribute_no_declarations():
+    from eel.notebook import scan_declarations
+
+    assert scan_declarations("for x in [1]:\n    y = x").names == frozenset()
+    assert scan_declarations("x = 1\nfor y in [1]:\n    z = y").names == frozenset({"x"})
+    assert scan_declarations("f = [y for y in [1]]").names == frozenset({"f"})
+    assert scan_declarations("x = y = 1").names == frozenset()
+    # an as-pattern is outside the language: its name is not a declaration, so `b` is
+    # bound in one branch only
+    assert scan_declarations(
+        "match p:\n    case [q] as b:\n        0\n    case _:\n        b = 0"
+    ).names == frozenset()
 
 
-def test_a_cell_ending_in_a_branch_hands_on_its_own_version(runner):
-    """After a trailing branch every path carries its own version, so the value travels
-    through a fresh temp — and the session's version of the name is the pair's name."""
-    _cells(runner, "x = 1")
-    before = runner.session.scope.vars["x"]
-    form = _cell_form(runner, "if True:\n    x = 2")
-    cell = form[2][2][1][0][4][-1]                          # {eel_cell, Value, Pairs}
-    assert cell[2][0][2] == Atom("eel_cell")
-    pair, rest = cell[2][2][2], cell[2][2][3]                # one pair, then the end of the list
-    assert rest[0] == Atom("nil")
-    assert pair[0] == Atom("tuple")
-    name = pair[2][0][2]
-    assert str(name).startswith("X@") and name != before
-    assert str(pair[2][1][2]).startswith("_eel@x")           # the temp is not a user's name
-    runner.run("if True:\n    x = 2")
-    assert runner.session.scope.vars["x"] == name
+def test_a_stray_reserved_marker_hides_only_its_own_statement(tmp_path, start_runner):
+    """A user call of the compiler's marker is a language error of that statement; the
+    declarations of the cell's other statements still count for the scan."""
+    from eel.notebook import scan_declarations
+
+    assert scan_declarations("x = 1\ny = 2\n__eel_match__(1)").names == frozenset({"x", "y"})
+
+    nb = _notebook(tmp_path, ("a", "x = 1\n__eel_match__(1)"), ("b", "x"))
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "a"), "reserved by the compiler")
+    # the cell failed: nothing of it became a runtime binding
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    nb.put("c", "x = 9")
+    run_ok(runner, nb, "c", "9")
+    run_ok(runner, nb, "b", "9")
 
 
-# --- errors: the session is exactly as it was ---
+# --- 5/6. re-executing an owner is fresh; old value is not readable --------------------------
 
 
-def test_a_runtime_error_rolls_the_cell_back(runner):
-    _cells(runner, "x = 1")
-    status, _, value = runner.run("x = 2\n1 / 0")
-    assert status == "error" and "eel runtime error" in value
-    assert runner.run("x") == ("ok", "", "1")
-    assert runner.run("len(range(5))")[2] == "5"             # the REPL is alive
+def test_redeclaring_owner_is_fresh_and_replaces_other_cells_view(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
+    nb.put("a", "x = 2")
+    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "b", "2")
 
 
-def test_a_compile_error_changes_nothing(runner):
-    _cells(runner, "x = 1")
-    assert runner.run("x = (1")[0] == "error"
-    assert runner.run("y = z")[0] == "error"
-    assert runner.run("x")[2] == "1"
-    assert runner.run("y")[0] == "error"
+def test_owner_cannot_read_its_old_value(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", "x = x + 1")
+    _error(run_cell(runner, nb, "a"),
+           "name 'x' cannot be read in the cell that declares it")
+    # the failed execution leaves the old live binding in place
+    run_ok(runner, nb, "b", "1")
 
 
-def test_definitions_and_imports_are_kept(runner):
-    status, printed, value = runner.run("def twice(n):\n    n * 2")
-    assert (status, printed, value) == ("ok", "", "")
-    assert runner.run("twice(21)")[2] == "42"
-    assert runner.run("from lists import reverse")[2] == ""
-    assert runner.run("reverse([1, 2])")[2] == "[2,1]"
-    assert runner.run("twice(1)")[2] == "2"                  # both survive later cells
+def test_owner_cannot_read_a_name_it_no_longer_declares(tmp_path, start_runner):
+    """Re-executing a cell removes its old names from its own inputs too."""
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", "x")  # no longer a declaration of a
+    _error(run_cell(runner, nb, "a"), "name 'x' is not defined")
+    run_ok(runner, nb, "b", "1")  # the failed run kept the old binding
 
 
-def test_a_definition_below_its_use_in_the_same_cell_is_pointed_at(runner):
-    status, _, value = runner.run("f(1)\ndef f(x):\n    x")
-    assert status == "error" and "defined below in this cell — move it up" in value
+def test_owner_does_not_read_builtin_it_declares(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", 'print("x")\nprint = 5'), ("b", "1 + 1")
+    )
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "a"),
+           "name 'print' cannot be read in the cell that declares it")
+    run_ok(runner, nb, "b", "2")
 
 
-def test_a_cell_nested_too_deeply_is_an_error_and_changes_nothing(runner):
-    """A nesting of about a thousand levels exhausts the compiler's own recursion: an
-    error of the cell, like any other — the session goes on."""
-    _cells(runner, "x = 1")
-    chain = "v = 0\n" + "".join(
-        f"{'if' if i == 0 else 'elif'} x > {i}:\n    v = v + {i}\n" for i in range(1500))
-    chain += "else:\n    v = 0\n"
-    status, _, value = runner.run(chain)
-    assert status == "error" and value == "eel: 1: the code is nested too deeply"
-    assert runner.run("x")[2] == "1"
+def test_a_guard_reads_a_declared_name_only_after_its_binding(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "match 1:\n    case n if x > 0:\n        n\n    case _:\n        0\nx = 1"),
+    )
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "a"),
+           "name 'x' cannot be read in the cell that declares it")
 
 
-def test_an_empty_cell_and_a_pass_do_nothing(runner):
-    _cells(runner, "x = 1")
-    assert runner.run("") == ("ok", "", "")
-    assert runner.run("pass") == ("ok", "", "")
-    assert runner.run("x")[2] == "1"
+# --- 7. an edit without execution leaves the live binding alone -------------------------------
 
 
-def test_the_value_of_a_cell_is_the_value_of_its_last_statement(runner):
-    assert runner.run("y = 5")[2] == "5"
-    assert runner.run('{"k": z} = {"k": 7}')[2] == '#{<<"k">> => 7}'
-    assert runner.run("z")[2] == "7"
-    assert runner.run("print(z)")[1:] == ("7\n", "")
+def test_edit_without_execution_keeps_the_old_value(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", "x = 2")  # saved, not executed
+    run_ok(runner, nb, "b", "1")
+    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "b", "2")
 
 
-def test_lazy_operators_in_cells(runner):
-    _cells(runner, "boom = lambda: 1 / 0")
-    assert runner.run("1 or boom()") == ("ok", "", "1")
-    assert runner.run("0 and boom()")[2] == "0"
-    assert runner.run("0 or boom()")[0] == "error"
-    assert runner.run("True and False or None")[2] == ""     # the operand: None, and None is not shown
+# --- 8. removing a declaration removes the live binding only after execution -----------------
+
+
+def test_removing_a_declaration_without_execution_keeps_it(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
+
+    nb.put("a", "y = 1")  # x disappeared from the code, a was not executed
+    run_ok(runner, nb, "b", "1")  # x is still live: runtime is the source of truth
+    assert repl_has_binding(runner.repl, "x")
+
+    run_ok(runner, nb, "a", "1")  # a succeeds and replaces its record
+    assert not repl_has_binding(runner.repl, "x")
+    assert repl_has_binding(runner.repl, "y")
+    nb.put("c", "x")
+    _error(run_cell(runner, nb, "c"), "name 'x' is not defined")
+
+
+def test_deleting_the_owner_keeps_its_names_until_reexecution(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.delete("a")
+    run_ok(runner, nb, "b", "1")
+    assert repl_has_binding(runner.repl, "x")
+
+    nb.put("c", "x = 5")
+    _error(run_cell(runner, nb, "c"), "name 'x'", "already defined in cell 1", "id a")
+
+
+def test_reexecution_removes_old_names_new_code_does_not_declare(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", "x = 1\ny = 2"), ("b", "x"), ("c", "y")
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "2")
+    nb.put("a", "y = 3")
+    run_ok(runner, nb, "a", "3")
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    run_ok(runner, nb, "c", "3")
+
+
+def test_an_empty_execution_clears_all_names_of_the_cell(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", "")
+    assert run_cell(runner, nb, "a") == ("ok", "", "")
+    assert not repl_has_binding(runner.repl, "x")
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+
+
+def test_old_value_is_removed_when_its_name_becomes_a_builtin_again(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "print = 5"), ("b", 'print(7)'))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "5")
+    assert repl_has_binding(runner.repl, "print")
+    nb.put("a", 'print("hi")')  # no longer declares print: the builtin is back
+    status, printed, value = run_cell(runner, nb, "a")
+    assert (status, printed, value) == ("ok", "hi\n", "")
+    assert not repl_has_binding(runner.repl, "print")
+    assert run_cell(runner, nb, "b") == ("ok", "7\n", "")
+
+
+# --- 9. changing the owner does not inherit the old value ------------------------------------
+
+
+def test_a_new_owner_starts_from_scratch(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    # a new cell cannot take x while a's record is live
+    nb.put("c", "x = 5")
+    _error(run_cell(runner, nb, "c"), "name 'x'", "already defined in cell 1", "id a")
+    # restarting the kernel clears the record; the new cell may own x
+    restarted = start_runner(nb)
+    _error(run_cell(restarted, nb, "b"), "name 'x' is not defined")
+    run_ok(restarted, nb, "c", "5")
+    run_ok(restarted, nb, "b", "5")
+    nb.put("c", "x = x + 1")
+    _error(run_cell(restarted, nb, "c"),
+           "name 'x' cannot be read in the cell that declares it")
+
+
+# --- 10. imports ------------------------------------------------------------------------------
+
+
+def test_imports_are_fixed_only_after_successful_execution(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "from Lists import map"),
+        ("b", "map(lambda x: x + 1, [1, 2])"),
+    )
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "[2,3]")
+
+
+def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "from Lists import map"),
+        ("b", "map(lambda x: x + 1, [1, 2])"),
+        ("c", "map([1, 2, 3])"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "[2,3]")
+
+    # same alias, new target; a is saved but not executed
+    nb.put("a", "from Lists import reverse as map")
+    run_ok(runner, nb, "b", "[2,3]")
+
+    # executing a fixes the new target: map is now lists:reverse/1
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "c", "[3,2,1]")
+
+
+def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "from Lists import map"),
+        ("b", "map(lambda x: x + 1, [1, 2])"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "[2,3]")
+    nb.put("a", "x = 1")  # the alias declaration is gone, a was not executed
+    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
+
+
+def test_reexecution_replaces_a_value_with_an_import_alias_and_back(
+    tmp_path, start_runner
+):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1"),
+        ("b", "x"),
+        ("c", "x(lambda y: y + 1, [1, 2])"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
+
+    nb.put("a", "from Lists import map as x")
+    run_ok(runner, nb, "a", "")
+    assert not repl_has_binding(runner.repl, "x")  # the old value binding is gone
+    run_ok(runner, nb, "c", "[2,3]")
+
+    nb.put("a", "x = 5")
+    run_ok(runner, nb, "a", "5")
+    run_ok(runner, nb, "b", "5")
+
+
+# --- 11. functions ----------------------------------------------------------------------------
+
+
+def test_functions_own_the_whole_name(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", "def f(x):\n    x"), ("b", "def f(x, y):\n    x + y"),
+        ("c", "1 + 1"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    _error(run_cell(runner, nb, "b"), "name 'f'", "already defined in cell 1", "id a")
+    run_ok(runner, nb, "c", "2")
+
+
+def test_two_defs_of_one_name_in_a_cell_are_a_compile_error(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x\ndef f(y):\n    y"),
+        ("b", "1 + 1"),
+    )
+    runner = start_runner(nb)
+    _error(run_cell(runner, nb, "a"), "already defined in this cell")
+    run_ok(runner, nb, "b", "2")
+
+
+def test_function_arity_is_replaced_only_by_successful_execution(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x"),
+        ("b", "f/1"),
+        ("c", "f(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b")  # f/1 is a function value
+    run_ok(runner, nb, "c", "1")
+
+    # change the arity in the saved document but do not run it
+    nb.put("a", "def f(x, y):\n    x + y")
+    run_ok(runner, nb, "b")  # old arity stays live
+    run_ok(runner, nb, "c", "1")
+
+    run_ok(runner, nb, "a", "")
+    _error(run_cell(runner, nb, "b"), "function f/1 is not defined")
+    _error(run_cell(runner, nb, "c"), "badarity")
+
+
+def test_executing_cell_does_not_read_the_old_function(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x"),
+        ("b", "f(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "1")
+    nb.put("a", "f(1)\ndef f(x):\n    x + 1")
+    _error(run_cell(runner, nb, "a"), "name 'f' cannot be read")
+    run_ok(runner, nb, "b", "1")  # old f is still live
+
+
+def test_deleting_a_function_owner_keeps_its_arities_until_reexecution(
+    tmp_path, start_runner
+):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x"),
+        ("b", "f(1)"),
+        ("c", "f/1"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "1")
+    nb.delete("a")
+    run_ok(runner, nb, "b", "1")
+    run_ok(runner, nb, "c")
+    # replacing the same cell id removes the old name
+    nb.put("a", "x = 1")
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "name 'f' is not defined")
+    _error(run_cell(runner, nb, "c"), "function f/1 is not defined")
+
+
+# --- 12. builtins -----------------------------------------------------------------------------
+
+
+def test_builtin_is_shadowed_only_after_execution(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def print(x):\n    x * 2"),
+        ("b", "print(3)"),
+    )
+    runner = start_runner(nb)
+    assert run_cell(runner, nb, "b") == ("ok", "3\n", "")
+    run_ok(runner, nb, "a", "")
+    assert run_cell(runner, nb, "b") == ("ok", "", "6")
+
+    nb.put("a", "x = 1")  # the declaration of print disappeared, a not executed
+    assert run_cell(runner, nb, "b") == ("ok", "", "6")
+    run_ok(runner, nb, "a", "1")
+    assert run_cell(runner, nb, "b") == ("ok", "3\n", "")
+
+
+# --- 13. stale values -------------------------------------------------------------------------
+
+
+def test_stale_values_are_not_invalidated(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1"),
+        ("b", "y = x + 1"),
+        ("c", "y"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    run_ok(runner, nb, "c", "2")
+
+    nb.put("a", "x = 2")
+    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "c", "2")
+    run_ok(runner, nb, "b", "3")
+    run_ok(runner, nb, "c", "3")
+
+    nb.put("a", "z = 1")
+    run_ok(runner, nb, "a", "1")  # x is gone, y is untouched
+    run_ok(runner, nb, "c", "3")
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+
+
+# --- 14. execution errors fix nothing ---------------------------------------------------------
+
+
+def test_runtime_error_fixes_no_declarations_and_keeps_old_ones(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1"),
+        ("b", "y = 2"),
+        ("c", "x"),
+        ("d", "y"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    run_ok(runner, nb, "c", "1")
+    run_ok(runner, nb, "d", "2")
+
+    nb.put("a", "x = 2\nz = 3\n1 / 0")  # keeps x, adds z, fails
+    _error(run_cell(runner, nb, "a"), "badarith")
+    run_ok(runner, nb, "c", "1")       # old x stays
+    nb.put("c", "z")
+    _error(run_cell(runner, nb, "c"), "name 'z' is not defined")
+
+    nb.put("b", "w = 1")               # y disappeared from b, b is not run
+    run_ok(runner, nb, "d", "2")       # y is still live
+    run_ok(runner, nb, "b", "1")       # now b replaces y with w
+    _error(run_cell(runner, nb, "d"), "name 'y' is not defined")
+
+
+# --- 15. processes keep their snapshot and code version --------------------------------------
+
+
+def test_process_keeps_old_values_and_code(tmp_path, start_runner):
+    process_cell = (
+        "x = 1\n"
+        "def worker():\n"
+        "    match receive():\n"
+        '        case (who, "get"):\n'
+        "            send(who, (Ok, x))\n"
+        "            worker()\n"
+        "        case _:\n"
+        "            worker()\n"
+        "pid = spawn(worker)\n"
+        "pid"
+    )
+    receive_cell = (
+        "send(saved, (self(), \"get\"))\n"
+        "match receive():\n"
+        "    case (Ok, n):\n"
+        "        n"
+    )
+    nb = _notebook(
+        tmp_path,
+        ("a", process_cell),
+        ("b", "saved = pid"),
+        ("c", receive_cell),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b")
+    run_ok(runner, nb, "c", "1")
+
+    nb.put("a", process_cell.replace("x = 1", "x = 2"))
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "c", "1")  # the old process still has x = 1
+
+    nb.delete("a")
+    run_ok(runner, nb, "c", "1")  # deleting the cell did not kill the process
+
+
+# --- 16. functions as values keep their code version ------------------------------------------
+
+
+def test_function_value_keeps_its_old_code_version(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1\ndef f(y):\n    x + y"),
+        ("b", "saved = f"),
+        ("c", "saved(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b")
+    run_ok(runner, nb, "c", "2")
+
+    nb.put("a", "x = 10\ndef f(y):\n    x * y")
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "c", "2")
+    nb.put("d", "f(1)")
+    run_ok(runner, nb, "d", "10")
+
+
+# --- 17. target identification and the saved document -----------------------------------------
+
+
+def test_missing_notebook_path_is_needed_only_for_code_identification(
+    monkeypatch, start_runner
+):
+    runner = start_runner(None)
+    _error(runner.run("1 + 1"), "notebook path is not configured")
+    # with an explicit cell id the saved notebook is not consulted at all
+    assert runner.run("x = 1", cell_id="a") == ("ok", "", "1")
+    assert runner.run("x", cell_id="b") == ("ok", "", "1")
+
+
+def test_notebook_path_sources_and_priority(tmp_path, monkeypatch, start_runner):
+    first = _notebook(tmp_path, ("a", "x = 1"))
+    second = _notebook(tmp_path, ("a", "x = 2"))
+
+    monkeypatch.setenv("EEL_NOTEBOOK", str(first.path))
+    runner = start_runner(second)  # EEL_NOTEBOOK has priority over explicit config
+    assert runner.run("x = 1") == ("ok", "", "1")
+    _error(runner.run("x = 2"), "cannot identify")
+
+    monkeypatch.delenv("EEL_NOTEBOOK")
+    monkeypatch.setenv("JPY_SESSION_NAME", str(second.path))
+    runner2 = start_runner(None)
+    assert runner2.run("x = 2") == ("ok", "", "2")
+
+    monkeypatch.delenv("JPY_SESSION_NAME")
+    runner3 = start_runner(second)
+    assert runner3.run("x = 2") == ("ok", "", "2")
+
+
+def test_document_errors(tmp_path, start_runner):
+    missing = tmp_path / "missing.ipynb"
+    _error(start_runner(missing).run("1 + 1"), "cannot read notebook")
+
+    invalid = tmp_path / "invalid.ipynb"
+    invalid.write_text("{not json", encoding="utf-8")
+    _error(start_runner(invalid).run("1 + 1"), "invalid notebook")
+
+    empty = tmp_path / "empty.ipynb"
+    empty.write_text(
+        json.dumps({"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}),
+        encoding="utf-8",
+    )
+    _error(start_runner(empty).run("1 + 1"), "no code cells")
+
+    # a notebook an editor saved in a single-byte encoding: an error, like any other
+    # unreadable file (an exception here would leave the front-end without a reply)
+    legacy = tmp_path / "legacy.ipynb"
+    legacy.write_bytes(json.dumps(
+        {"cells": [{"cell_type": "code", "id": "a", "source": "1 + 1", "metadata": {}}],
+         "metadata": {"tags": ["примечание"]}, "nbformat": 4, "nbformat_minor": 5},
+        ensure_ascii=False,
+    ).encode("cp1251"))
+    _error(start_runner(legacy).run("1 + 1"), "cannot read notebook", "not UTF-8")
+
+
+def test_code_cell_id_is_required_only_for_fallback_identification(tmp_path, start_runner):
+    path = tmp_path / "no-id.ipynb"
+    path.write_text(
+        json.dumps({
+            "cells": [{"cell_type": "code", "source": "x = 1", "metadata": {}}],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }),
+        encoding="utf-8",
+    )
+    _error(start_runner(path).run("x = 1"), "has no id")
+    # with the frontend's cellId there is nothing to identify
+    assert start_runner(path).run("x = 1", cell_id="a") == ("ok", "", "1")
+
+
+def test_duplicate_ids_in_the_document_do_not_block_execution(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("dup", "1 + 1"), ("dup", "2 + 2"))
+    runner = start_runner(nb)
+    assert runner.run("1 + 1") == ("ok", "", "2")
+    assert runner.run("2 + 2", cell_id="dup") == ("ok", "", "4")
+
+
+def test_source_may_be_a_string_list_and_newlines_are_normalized(tmp_path, start_runner):
+    path = tmp_path / "list.ipynb"
+    path.write_text(
+        json.dumps({
+            "cells": [
+                {
+                    "cell_type": "code", "id": "a",
+                    "source": ["x = 1\r\n", "x + 1"],
+                    "metadata": {},
+                },
+                {"cell_type": "markdown", "source": "# title", "metadata": {}},
+            ],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }),
+        encoding="utf-8",
+    )
+    runner = start_runner(path)
+    assert runner.run("x = 1\nx + 1", cell_id="a") == ("ok", "", "2")
+
+
+def test_unsaved_edits_execute_with_a_cell_id_and_fallback_still_needs_a_match(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "x = 1\n"), ("b", "y = 2\n"))
+    runner = start_runner(nb)
+    # trailing newline is not a difference for the code-based fallback
+    assert runner.run("x = 1") == ("ok", "", "1")
+    # with cellId the executed code wins over the saved text, even if unsaved
+    assert runner.run("x = 9", cell_id="a") == ("ok", "", "9")
+    # without cellId the saved document is still the only way to know the identity
+    _error(runner.run("y = 1"), "cannot identify")
+    # a cell id that is not in the saved notebook is accepted too
+    assert runner.run("z = 3", cell_id="not-in-doc") == ("ok", "", "3")
+    assert runner.run("z", cell_id="reader") == ("ok", "", "3")
+
+
+def test_ambiguous_code_without_cell_id_and_cell_id_overrides(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 + 1"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    _error(runner.run("1 + 1"), "cannot identify", "cell 1", "cell 2")
+    assert runner.run("1 + 1", cell_id="a") == ("ok", "", "2")
+    # the id need not be in the document when the code is not saved
+    assert runner.run("2 + 2", cell_id="new-cell") == ("ok", "", "4")
+
+    two_empty = _notebook(tmp_path, ("e1", ""), ("e2", ""))
+    runner2 = start_runner(two_empty)
+    _error(runner2.run(""), "cannot identify")
+    assert runner2.run("", cell_id="e1") == ("ok", "", "")
+
+
+# --- 18. insertion/deletion while the kernel runs ---------------------------------------------
+
+
+def test_insertion_does_not_reserve_names_before_execution(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("c", "y = 5")  # inserted, not executed
+    _error(run_cell(runner, nb, "b"), "name 'y' is not defined")
+    run_ok(runner, nb, "c", "5")
+    run_ok(runner, nb, "b", "5")
+
+    # a conflicting insertion does not invalidate anything until it is executed
+    nb.put("d", "x = 3")
+    run_ok(runner, nb, "b", "5")
+    _error(run_cell(runner, nb, "d"), "name 'x'", "already defined in cell 1", "id a")
+
+
+# --- 19. numbering and restart ----------------------------------------------------------------
+
+
+def test_saved_execution_count_and_restart_do_not_change_semantics(tmp_path, start_runner):
+    path = tmp_path / "counts.ipynb"
+    path.write_text(
+        json.dumps({
+            "cells": [
+                {"cell_type": "code", "id": "a", "source": "x = 1",
+                 "metadata": {}, "execution_count": 7, "outputs": []},
+            ],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }),
+        encoding="utf-8",
+    )
+    runner = start_runner(path)
+    assert runner.run("x = 1", cell_id="a") == ("ok", "", "1")
+    runner.close()
+
+    restarted = start_runner(path)
+    assert restarted.run("x = 1", cell_id="a") == ("ok", "", "1")
+
+
+def test_owner_diagnostics_use_the_last_execution_number(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")           # execution 1
+    nb.put("a", "x = 2")
+    run_ok(runner, nb, "a", "2")           # execution 2 replaces the binding
+    run_ok(runner, nb, "b", "2")           # execution 3
+
+    nb.put("c", "x = 3")
+    _error(run_cell(runner, nb, "c"), "name 'x'", "already defined in cell 2", "id a")
+    # execution 5 failed, but the cell keeps its Jupyter number; its old bindings stay
+    nb.put("a", "x = 2\n1 / 0")
+    _error(run_cell(runner, nb, "a"), "badarith")
+    nb.put("d", "x = 4")
+    _error(run_cell(runner, nb, "d"), "name 'x'", "already defined in cell 5", "id a")
+
+
+def test_restart_clears_the_runtime_but_keeps_cell_ids(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
+
+    restarted = start_runner(nb)
+    _error(run_cell(restarted, nb, "b"), "name 'x' is not defined")
+    run_ok(restarted, nb, "a", "1")
+    run_ok(restarted, nb, "b", "1")
+
+
+# --- 20. empty and definitions-only cells -----------------------------------------------------
+
+
+def test_empty_and_definition_only_cells(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("empty", ""),
+        ("a", "def f(x):\n    x"),
+        ("b", "f(1)"),
+    )
+    runner = start_runner(nb)
+    assert runner.run("", cell_id="empty") == ("ok", "", "")
+    _error(run_cell(runner, nb, "b"), "name 'f' is not defined")
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "1")
+
+
+# --- 21/22/23. syntax and language errors ----------------------------------------------------
+
+
+def test_syntax_error_in_another_cell_does_not_block(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "y = 1"),
+        ("b", "z = 1"),
+        ("c", "y"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "c", "1")
+    nb.put("b", "z = (")
+    run_ok(runner, nb, "c", "1")
+    _error(run_cell(runner, nb, "b"), "was never closed")
+    nb.put("b", "z = 2")
+    run_ok(runner, nb, "c", "1")
+
+
+def test_language_error_in_another_cell_does_not_block(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "y = 1"),
+        ("b", "x + 1"),
+        ("c", "for i in [1]:\n    i"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    _error(run_cell(runner, nb, "c"), "loop For is forbidden")
+    run_ok(runner, nb, "a", "1")
+
+
+def test_language_error_in_target_keeps_its_old_bindings(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1"),
+        ("b", "y = 1"),
+        ("c", "x"),
+        ("d", "y"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "1")
+    nb.put("b", "for i in [1]:\n    i")
+    _error(run_cell(runner, nb, "b"), "loop For is forbidden")
+    run_ok(runner, nb, "d", "1")
+    run_ok(runner, nb, "c", "1")
+
+
+# --- 24/25. interrupts and failed cells -------------------------------------------------------
+
+
+def test_interrupt_does_not_fix_declarations(tmp_path, start_runner):
+    import threading
+    import time
+
+    blocking = (
+        "x = 2\n"
+        "match receive():\n"
+        "    case 1:\n"
+        "        1\n"
+        "    case _:\n"
+        "        0"
+    )
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", blocking)
+
+    result = {}
+
+    def evaluate():
+        result["reply"] = run_cell(runner, nb, "a")
+
+    thread = threading.Thread(target=evaluate)
+    thread.start()
+    time.sleep(0.5)
+    runner.repl.interrupt()
+    thread.join(30)
+    assert not thread.is_alive()
+    assert result["reply"][0] == "error"
+    assert "interrupted" in result["reply"][2]
+    run_ok(runner, nb, "b", "1")
+
+
+def test_process_started_by_a_failed_cell_keeps_running(tmp_path, start_runner):
+    broker_cell = (
+        "def broker(n):\n"
+        "    match receive():\n"
+        '        case (who, "report"):\n'
+        "            send(who, (Ok, n))\n"
+        "            broker(n)\n"
+        '        case (Ok, "child-alive"):\n'
+        "            broker(n + 1)\n"
+        "        case _:\n"
+        "            broker(n)\n"
+        "broker_pid = spawn(lambda: broker(0))\n"
+        "broker_pid"
+    )
+    failing_cell = (
+        "def child():\n"
+        '    send(broker_pid, (Ok, "child-alive"))\n'
+        "    0\n"
+        "spawn(child)\n"
+        "1 / 0"
+    )
+    query_cell = (
+        "match receive():\n"
+        "    case Timeout(100):\n"
+        "        0\n"
+        'send(broker_pid, (self(), "report"))\n'
+        "match receive():\n"
+        "    case (Ok, n):\n"
+        "        n"
+    )
+    nb = _notebook(
+        tmp_path,
+        ("broker", broker_cell),
+        ("failing", failing_cell),
+        ("query", query_cell),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "broker")
+    _error(run_cell(runner, nb, "failing"), "badarith")
+    nb.put("check", "child")
+    _error(run_cell(runner, nb, "check"), "name 'child' is not defined")
+    # the child process started before the error is still alive
+    run_ok(runner, nb, "query", "1")
+
+
+# --- 26. def in a branch at a live name -------------------------------------------------------
+
+
+def test_def_in_a_branch_cannot_replace_a_live_function(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x"),
+        ("b", "if True:\n    def f(x):\n        x + 1"),
+        ("c", "f(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    _error(run_cell(runner, nb, "b"),
+           "already defined — only a top-level def can replace it")
+    run_ok(runner, nb, "c", "1")
+
+
+# --- 27. cellId and code fallback -------------------------------------------------------------
+
+
+def test_cell_id_beats_code_fallback(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 + 1"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    assert runner.run("1 + 1", cell_id="b") == ("ok", "", "2")
+    _error(runner.run("1 + 1"), "cannot identify")
+
+
+# --- 28. decorators and local definitions -----------------------------------------------------
+
+
+def test_decorated_cell_def_works_and_owns_the_name(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("d", "def dec(f):\n    lambda x: f(x) + 1"),
+        ("a", "@dec\ndef g(x):\n    x * 2"),
+        ("b", "g(2)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "d", "")
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "5")
+
+    nb.put("c", "g = 1")
+    _error(run_cell(runner, nb, "c"), "name 'g'", "already defined in cell 2", "id a")
+
+
+def test_decorated_cell_def_is_replaced_and_a_failed_decorator_rolls_back(
+    tmp_path, start_runner
+):
+    nb = _notebook(
+        tmp_path,
+        ("d", "def dec(f):\n    lambda x: f(x) + 1"),
+        ("a", "@dec\ndef g(x):\n    x * 2"),
+        ("b", "g(2)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "d")
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b", "5")
+
+    nb.put("a", "@dec\ndef g(x):\n    x * 3")
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b", "7")
+
+    nb.put("d", "bad = lambda a, b: a")
+    nb.put("a", "@bad\ndef g(x):\n    x")
+    run_ok(runner, nb, "d")
+    _error(run_cell(runner, nb, "a"), "badarity")
+    # the cell's earlier live binding of g stays in place after the failed run
+    run_ok(runner, nb, "b", "7")
+
+    nb.put("e", "@bad\ndef h(x):\n    x")
+    nb.put("f", "h(1)")
+    _error(run_cell(runner, nb, "e"), "badarity")
+    _error(run_cell(runner, nb, "f"), "name 'h'")
+
+
+# --- 29. diagnostics --------------------------------------------------------------------------
+
+
+def test_conflict_diagnostics_include_owner_number_and_id(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("first", "x = 1"),
+        ("second", "y = 2"),
+        ("third", "x = 3\ny = 4"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "first", "1")   # execution 1
+    run_ok(runner, nb, "second", "2")  # execution 2
+    message = _error(run_cell(runner, nb, "third"),
+                     "name 'x'", "cell 1 (id first)",
+                     "name 'y'", "cell 2 (id second)")
+    assert "declared in" not in message
+
+
+# --- 30. repeated executions get fresh code versions ------------------------------------------
+
+
+def test_repeated_execution_gets_a_fresh_code_version(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1\ndef f(y):\n    x + y"),
+        ("b", "saved = f"),
+        ("c", "saved(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b")
+    run_ok(runner, nb, "a")  # the same code again: a new module/version
+    run_ok(runner, nb, "c", "2")
+
+
+def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner):
+    class FakeBridge:
+        def __init__(self):
+            self.paths = []
+            self.retargets = []
+
+        def retarget_source(self, old_path, new_path):
+            self.retargets.append((old_path, new_path))
+
+        def apply_breakpoints(self, path):
+            self.paths.append(path)
+
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1\ndef f(y):\n    x + y"),
+        ("b", "saved = f"),
+        ("c", "saved(1)"),
+    )
+    runner = start_runner(nb)
+    bridge = FakeBridge()
+    source_path = str(tmp_path / "eel_cell_1.eel")
+
+    def debug_run(cell_id):
+        return runner.run_debug(
+            nb.code(cell_id), (0, "eel_cell_1.eel", source_path), bridge,
+            cell_id=cell_id,
+        )
+
+    assert debug_run("a")[0] == "ok"
+    assert debug_run("b")[0] == "ok"
+    nb.put("a", "x = 10\ndef f(y):\n    x * y")
+    assert debug_run("a")[0] == "ok"
+    assert run_cell(runner, nb, "c") == ("ok", "", "2")
+    versions = ["eel_cell_1.eel", "eel_cell_2.eel", "eel_cell_3.eel"]
+    assert [pathlib.Path(path).name for path in bridge.paths] == versions
+    # the IDE's breakpoints live on the stable path; each version gets its own
+    assert [(old, pathlib.Path(new).name) for old, new in bridge.retargets] == [
+        (source_path, name) for name in versions
+    ]

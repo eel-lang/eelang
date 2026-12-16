@@ -103,3 +103,10 @@ display_test_() ->
         ?_assertEqual(<<"(1, 2)">>, iolist_to_binary(eel_rt:str({1, 2}))),
         ?_assertEqual(<<"[1, a]">>, iolist_to_binary(eel_rt:str([1, <<"a">>])))
     ].
+
+count_test_() ->
+    [
+        ?_assertEqual(2, eel_rt:count([1, 2, 1], 1)),
+        ?_assertEqual(0, eel_rt:count([1.0], 1)),
+        ?_assertEqual(1, eel_rt:count({a, b, a}, b))
+    ].

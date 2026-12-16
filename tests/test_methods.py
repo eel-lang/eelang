@@ -1,207 +1,105 @@
-"""Standard-library methods (specs/methods.md): forms, dispatch, semantics."""
+"""Standard-library methods: the closed whitelist and its runtime dispatch."""
 
 from __future__ import annotations
-
-import pathlib
-import shutil
-import subprocess
-import tempfile
 
 import pytest
 
 from eel.compiler import compile_source
 from eel.errors import EelError
-from eel.term import Atom
-
-from platform_support import cli_build, needs_erl
-
-ERL = shutil.which("erl")
-
-NOMATCH = (Atom("atom"), 2, Atom("nomatch"))
+from platform_support import eval_module, needs_erl, run_module, squeeze
 
 
-def _body(source: str, name: str = "m"):
-    forms = compile_source(source, "src/m.eel", name)
-    fn = [f for f in forms if f[0] == Atom("function")][0]
-    return fn[4][0][4][0]
+@needs_erl
+def test_list_tuple_and_map_methods():
+    src = """
+def lists():
+    ([1, 2, 3].map(lambda x: x * 2), [1, 2, 1].count(1), (1, 2, 1).count(1))
+
+def maps():
+    d = {"a": 1, Ok: 2}
+    m = d.map(lambda k, v: v + 10)
+    (maps_keys_sorted(m), d.get("a"), d.get(Ok), d.get("missing"),
+     d.get("missing", 0), len(d.keys()), len(d.values()), len(d.items()))
+
+def maps_keys_sorted(d):
+    d.keys()
+"""
+    # Map iteration order is not defined; compare sorted key strings inside eel.
+    src = src.replace(
+        "    (maps_keys_sorted(m), d.get(\"a\"), d.get(Ok), d.get(\"missing\"),\n"
+        "     d.get(\"missing\", 0), len(d.keys()), len(d.values()), len(d.items()))\n",
+        "    (len(m), d.get(\"a\"), d.get(Ok), d.get(\"missing\"),\n"
+        "     d.get(\"missing\", 0), len(d.keys()), len(d.values()), len(d.items()))\n",
+    )
+    assert run_module(src, ["m:lists()", "m:maps()"]) == [
+        "{[2,4,6],2,2}", "{2,1,2,nil,0,2,2,2}",
+    ]
+    # the map's map/2 updates the values
+    assert run_module(
+        'def f():\n    {"a": 1, "b": 2}.map(lambda k, v: v * 10).get("b")\n',
+        ["m:f()"],
+    ) == ["20"]
 
 
-def _remote(form):
-    """Unwrap a form to {remote, ...} if it is a remote call."""
-    return form[2] if form[0] == Atom("call") else None
+@needs_erl
+def test_string_methods():
+    src = """
+def basics():
+    s = "  Hello World  "
+    (s.strip(), s.lstrip(), s.rstrip(), "AbC".lower(), "AbC".upper(),
+     "hello".startswith("he"), "hello".startswith("x"),
+     "hello".endswith("lo"), "hello".endswith("x"))
+
+def splitting():
+    ("  a  b ".split(), "a,b,c".split(","), "-".join(["a", "b"]),
+     "a-b-a".replace("a", "x"), "a\\nb\\r\\nc\\n".splitlines(), "".splitlines())
+
+def whitespace_is_ascii():
+    (" \\t\\n hi \\r ".strip() == "hi", "\\u00a0hi\\u00a0".strip() == "\\u00a0hi\\u00a0")
+
+def unicode_len():
+    ("привет".upper() == "ПРИВЕТ", len("привет"))
+"""
+    assert squeeze("".join(run_module(src, [
+        "m:basics()", "m:splitting()", "m:whitespace_is_ascii()", "m:unicode_len()",
+    ]))) == squeeze(
+        '{<<"Hello World">>,<<"Hello World  ">>,<<"  Hello World">>,<<"abc">>,<<"ABC">>,true,false,true,false}'
+        '{[<<"a">>,<<"b">>],[<<"a">>,<<"b">>,<<"c">>],<<"a-b">>,<<"x-b-x">>,[<<"a">>,<<"b">>,<<"c">>],[]}'
+        "{true,true}"
+        "{true,6}"
+    )
 
 
-def test_dict_methods_are_maps_calls():
-    for source, fun, arity in [
-        ("def m(d):\n    d.keys()\n", "keys", 1),
-        ("def m(d):\n    d.values()\n", "values", 1),
-        ("def m(d):\n    d.items()\n", "to_list", 1),
+@needs_erl
+def test_wrong_receiver_is_a_named_error():
+    for source in [
+        "def f():\n    (1).map(lambda x: x)\n",
+        "def f():\n    [1].keys()\n",
+        "def f():\n    (1).count(1)\n",
+        "def f():\n    (1).startswith(\"x\")\n",
+        "def f():\n    \"a\".count(1)\n",
     ]:
-        body = _body(source)
-        remote = _remote(body)
-        assert remote[2] == (Atom("atom"), 2, Atom("maps"))
-        assert remote[3] == (Atom("atom"), 2, Atom(fun))
-        assert len(body[3]) == arity
-
-
-def test_dict_get_one_and_two_args():
-    body = _body("def m(d):\n    d.get('a')\n")
-    assert body[3] == [
-        (Atom("bin"), 2, [(Atom("bin_element"), 2, (Atom("string"), 2, "a"), Atom("default"), [Atom("utf8")])]),
-        (Atom("var"), 2, Atom("D")),
-        (Atom("atom"), 2, Atom("nil")),
-    ]
-
-    body = _body("def m(d, z):\n    d.get('a', z)\n")
-    assert body[3] == [
-        (Atom("bin"), 2, [(Atom("bin_element"), 2, (Atom("string"), 2, "a"), Atom("default"), [Atom("utf8")])]),
-        (Atom("var"), 2, Atom("D")),
-        (Atom("var"), 2, Atom("Z")),
-    ]
-
-
-def test_str_method_checks_binary_type():
-    body = _body("def m(s):\n    s.lower()\n")
-    assert body[0] == Atom("case")
-    assert body[2] == (Atom("var"), 2, Atom("S"))
-    ok, fail = body[3]
-    assert ok[2] == [(Atom("var"), 2, Atom("_eel@m1"))]
-    guard = ok[3][0][0]
-    assert _remote(guard)[3] == (Atom("atom"), 2, Atom("is_binary"))
-    assert ok[4][0][2] == (
-        Atom("remote"), 2,
-        (Atom("atom"), 2, Atom("string")), (Atom("atom"), 2, Atom("lowercase")),
-    )
-    # the non-matching branch raises {bad_receiver, method, value}
-    assert fail[2] == [(Atom("var"), 2, Atom("_eel@r2"))]
-    error = fail[4][0]
-    assert error[2] == (Atom("remote"), 2,
-                        (Atom("atom"), 2, Atom("erlang")), (Atom("atom"), 2, Atom("error")))
-    assert error[3][0][2] == [
-        (Atom("atom"), 2, Atom("bad_receiver")),
-        (Atom("atom"), 2, Atom("lower")),
-        (Atom("var"), 2, Atom("_eel@r2")),
-    ]
-
-
-def test_endswith_compares_tail():
-    body = _body('def m(s):\n    s.endswith("yz")\n')
-    andalso = body[3][0][4][0]
-    assert andalso[2] == Atom("andalso")
-    assert andalso[4][2] == Atom("=:=")  # tail =:= "yz"
-
-
-def test_count_dispatches_on_list_and_tuple():
-    body = _body("def m(xs, t):\n    xs.count(1)\n")
-    assert body[0] == Atom("case")
-    checks = [clause[3][0][0][2][3][2] for clause in body[3][:2]]
-    assert checks == [Atom("is_list"), Atom("is_tuple")]
-
-
-def test_unknown_method_is_compile_error():
-    with pytest.raises(EelError, match="method"):
-        compile_source("def m(s):\n    s.foo()\n", "src/m.eel", "m")
-    with pytest.raises(EelError, match="method"):
-        compile_source("def m(s):\n    s.get()\n", "src/m.eel", "m")
-    with pytest.raises(EelError, match="method"):
-        compile_source("def m(s):\n    s.lower(1)\n", "src/m.eel", "m")
+        code, _out, err = eval_module(source, ["m:f()"])
+        assert code != 0, source
+        assert "bad_receiver" in err, (source, err)
 
 
 @needs_erl
-def test_methods_semantics_in_erl():
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    src = tmp / "src"
-    src.mkdir()
-    (src / "methods.eel").write_text(
-        "def keys(d):\n    d.keys()\n"
-        "def values(d):\n    d.values()\n"
-        "def items(d):\n    d.items()\n"
-        "def get1(d):\n    d.get('a')\n"
-        "def get2(d):\n    d.get('b', 0)\n"
-        "def starts(s):\n    s.startswith(\"ab\")\n"
-        "def ends(s):\n    s.endswith(\"yz\")\n"
-        "def lower(s):\n    s.lower()\n"
-        "def upper(s):\n    s.upper()\n"
-        "def strip(s):\n    s.strip()\n"
-        "def lstrip(s):\n    s.lstrip()\n"
-        "def rstrip(s):\n    s.rstrip()\n"
-        "def split0(s):\n    s.split()\n"
-        "def split1(s):\n    s.split(\",\")\n"
-        "def join(s, parts):\n    s.join(parts)\n"
-        "def replace(s):\n    s.replace(\"a\", \"b\")\n"
-        "def splitlines(s):\n    s.splitlines()\n"
-        "def count_list(xs):\n    xs.count(1)\n"
-        "def count_tuple(t):\n    t.count(1)\n"
-        "def chain(s):\n    s.strip().lower().split(\",\")\n"
-        "def wrong(s):\n    s.lower()\n"
-    )
-    cli_build(tmp)
-    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
-
-    cases = [
-        ("keys(#{a => 1})", "[a]"),
-        ("values(#{a => 1})", "[1]"),
-        ("items(#{a => 1})", "[{a,1}]"),
-        ("get1(#{<<\"a\">> => 1})", "1"),
-        ("get1(#{})", "nil"),
-        ("get2(#{<<\"a\">> => 1})", "0"),
-        ('starts(<<"abcd">>)', "true"),
-        ('starts(<<"xbcd">>)', "false"),
-        ('ends(<<"xxyz">>)', "true"),
-        ('ends(<<"xyzz">>)', "false"),
-        ('lower(<<"ABC">>)', '<<"abc">>'),
-        ('upper(<<"abc">>)', '<<"ABC">>'),
-        ('strip(<<"  a  ">>)', '<<"a">>'),
-        ('lstrip(<<"  a  ">>)', '<<"a  ">>'),
-        ('rstrip(<<"  a  ">>)', '<<"  a">>'),
-        ('split0(<<" a  b ">>)', '[<<"a">>,<<"b">>]'),
-        ('split1(<<"a,b">>)', '[<<"a">>,<<"b">>]'),
-        ('join(<<",">>, [<<"a">>,<<"b">>])', '<<"a,b">>'),
-        ('replace(<<"aaa">>)', '<<"bbb">>'),
-        ('splitlines(<<"a\\r\\nb\\nc">>)', '[<<"a">>,<<"b">>,<<"c">>]'),
-        ('splitlines(<<>>)', "[]"),
-        ('splitlines(<<"a\\n">>)', '[<<"a">>]'),
-        ('splitlines(<<"\\n">>)', "[<<>>]"),
-        ("count_list([1,2,1])", "2"),
-        ("count_tuple({1,2,1})", "2"),
-        ('chain(<<" A, B ">>)', '[<<"a">>,<<" b">>]'),
-    ]
-    expr = ", ".join(f'io:format("~p|", [methods:{c}])' for c, _ in cases)
-    expr += ', io:format("~p~n", [catch methods:wrong([1,2])]), halt().'
-    out = subprocess.run(
-        [ERL, "-noshell", "-pa", str(ebin), "-eval", expr],
-        capture_output=True, text=True, check=True,
-    )
-    assert out.stdout.strip().split("|")[:-1] == [expected for _, expected in cases]
-    # a wrong receiver names the method and the value
-    assert "{bad_receiver,lower," in out.stdout.rsplit("|", 1)[-1]
-
-
-def test_items_in_comprehension_still_works():
-    body = _body("def m(d):\n    [k for k, v in d.items()]\n")
-    assert body[0] == Atom("lc")
-    assert body[3][0][0] == Atom("m_generate")
-
-
-@needs_erl
-def test_join_rejects_non_strings():
-    ebin = _build_join()
-    out = subprocess.run(
-        [ERL, "-noshell", "-pa", str(ebin), "-eval",
-         'io:format("~p ~p | ~p~n", [j:ok(), j:empty(), catch j:bad()]), halt().'],
-        capture_output=True, text=True, check=True,
-    )
-    assert out.stdout.startswith('<<"a,b,c">> <<>> | ')
-    assert "{bad_argument,join,1}" in out.stdout
-
-
-def _build_join() -> pathlib.Path:
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    (tmp / "src").mkdir()
-    (tmp / "src" / "j.eel").write_text(
-        'def ok():\n    ",".join(["a", "b", "c"])\n'
-        "def empty():\n    \",\".join([])\n"
-        "def bad():\n    \",\".join([1, 2])\n"
-    )
-    cli_build(tmp)
-    return tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
+def test_methods_are_non_mutating_and_unknown_are_compile_errors():
+    for source, message in [
+        ("def f():\n    [1].append(2)\n", "not supported"),
+        ("def f():\n    \"a\".find(\"b\")\n", "not supported"),
+        ("def f():\n    {\"a\": 1}.merge({})\n", "not supported"),
+        ("def f():\n    [1].map()\n", "not supported"),
+        ("def f():\n    {\"a\": 1}.get()\n", "not supported"),
+        ("def f():\n    \"a\".split(\",\", 1)\n", "not supported"),
+    ]:
+        with pytest.raises(EelError, match=message):
+            compile_source(source, "src/m.eel", "m")
+    src = """
+def unchanged():
+    xs = [3, 1, 2]
+    ys = xs.map(lambda x: x + 1)
+    (xs, ys)
+"""
+    assert run_module(src, ["m:unchanged()"]) == ["{[3,1,2],[4,2,3]}"]

@@ -13,7 +13,7 @@
 ## 1. Плагин всё ещё отклоняет локальные декораторы
 
 **PyCharm подчёркивает код, который компилятор принимает.**
-[EelAnalysis.kt:589](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:589) по-прежнему
+[EelAnalysis.kt:589](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:589) по-прежнему
 выдаёт «decorators are only allowed on a top-level def» для любого `def` с декоратором внутри
 функции. В ноутбуках то же самое: `def` на уровне ячейки проходит через этот же
 `analyzeNestedFunction`. Плагин не собирался и не запускался — вывод по коду.
@@ -22,32 +22,32 @@
 нужны три правки:
 
 1. Снять запрет в `analyzeNestedFunction`
-   ([EelAnalysis.kt:587](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:587)) и
+   ([EelAnalysis.kt:587](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:587)) и
    анализировать декораторы до `bindPatternName`
-   ([EelAnalysis.kt:593](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:593)) —
+   ([EelAnalysis.kt:593](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:593)) —
    декоратор вычисляется до связывания имени нового `def`.
 2. Добавить в `analyzeDecorator` ветку «переменная»
-   ([EelAnalysis.kt:485](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:485)).
+   ([EelAnalysis.kt:485](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:485)).
    Сейчас проверяются только `moduleArities`, импорты и builtins, поэтому после снятия запрета
    локальный `def`, параметр или lambda в роли декоратора получат `decorator d/1 is not
    defined`, а арность локального `def` не проверится. Нужный `lookupFunArity` в файле уже есть
-   ([EelAnalysis.kt:1842](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:1842)).
+   ([EelAnalysis.kt:1842](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:1842)).
 3. Верхнеуровневые декораторы не трогать: `analyzeTopDecorators`
-   ([EelAnalysis.kt:306](../pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:306)) работает
+   ([EelAnalysis.kt:306](pycharm-plugin/src/main/kotlin/eel/ide/EelAnalysis.kt:306)) работает
    с пустой областью, как `run()` в analysis.py, и ветка-переменная на него не действует.
 
 Вместе с анализатором ждут правки тесты и описания:
 
 - `test_decorator_rules` ждёт старое сообщение
-  ([EelHighlightingTest.kt:622](../pycharm-plugin/src/test/kotlin/eel/ide/EelHighlightingTest.kt:622)),
+  ([EelHighlightingTest.kt:622](pycharm-plugin/src/test/kotlin/eel/ide/EelHighlightingTest.kt:622)),
   а в `test_valid_decorators`
-  ([EelHighlightingTest.kt:124](../pycharm-plugin/src/test/kotlin/eel/ide/EelHighlightingTest.kt:124))
+  ([EelHighlightingTest.kt:124](pycharm-plugin/src/test/kotlin/eel/ide/EelHighlightingTest.kt:124))
   нет локальных декораторов;
 - описания плагина говорят «decorators only on top-level `def`s»:
-  [README.md:38](../pycharm-plugin/README.md:38),
-  [CHANGELOG.md:13](../pycharm-plugin/CHANGELOG.md:13) и change-notes в
-  [plugin.xml:5](../pycharm-plugin/src/main/resources/META-INF/plugin.xml:5);
-- датированная запись в [HANDOFF.md:6](../pycharm-plugin/HANDOFF.md:6) перечисляет «top-level
+  [README.md:38](pycharm-plugin/README.md:38),
+  [CHANGELOG.md:13](pycharm-plugin/CHANGELOG.md:13) и change-notes в
+  [plugin.xml:5](pycharm-plugin/src/main/resources/META-INF/plugin.xml:5);
+- датированная запись в [HANDOFF.md:6](pycharm-plugin/HANDOFF.md:6) перечисляет «top-level
   decorators» и сверку с компилятором на корпусе из 316 программ (316/316). После правки
   анализатора сверку надо пересчитать; самого корпуса в репозитории нет.
 
@@ -106,16 +106,14 @@
 
 ## 5. Вне предмета — найдено при прогоне сьюта
 
-- **Рантайм не в git.** [`.gitignore:7`](../.gitignore) игнорирует `*.erl`, а исключения
-  сделаны только для старых путей (`!eel/runtime/*.erl`, `!tests/runtime/*.erl`, строки 8–9).
-  В `new_era` под git попадают только `eel_rt/rebar.config` и `eel_rt/src/eel_rt.app.src`, а
-  `eel_rt.erl` — нет. В свежем клоне компилятор падает с `eel_rt.erl is not found next to the
-  compiler` ([eel/compiler.py:40](eel/compiler.py:40)). Нужны `!new_era/eel_rt/src/*.erl` и
-  `!new_era/tests/runtime/*.erl`.
+- **Рантайм не был в git.** На момент ревью [`.gitignore:7`](.gitignore) игнорировал `*.erl`, а
+  исключения были сделаны только для старых путей (`!eel/runtime/*.erl`,
+  `!tests/runtime/*.erl`). В свежем клоне компилятор падал с `eel_rt.erl is not found next to
+  the compiler` ([eel/compiler.py:40](eel/compiler.py:40)). Сейчас рантайм отслеживается:
+  добавлены исключения `!eel_rt/src/*.erl` и `!tests/runtime/*.erl`.
 - **`tests/test_runtime.py::test_runtime_unit_tables`** компилирует
   `tests/runtime/eel_rt_tests.erl` ([tests/test_runtime.py:15](tests/test_runtime.py:15)),
-  которого в `new_era` нет. В git есть только старый `tests/runtime/eel_rt_tests.erl` в корне
-  репозитория.
+  которого на момент ревью не было; файл теперь в репозитории.
 - **`tests/test_methods.py::test_list_tuple_and_map_methods`** падает с `{undef, eel_rt,
   count, …}` ([tests/test_methods.py:16](tests/test_methods.py:16)). Компилятор разрешает
   `count/1` у list и tuple ([eel/analysis.py:41](eel/analysis.py:41)), спека его описывает

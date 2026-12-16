@@ -1,4 +1,0 @@
-def main():
-    x = Ok
-    print(x)
-    print((Ok, 1))
