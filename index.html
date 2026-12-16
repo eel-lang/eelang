@@ -184,6 +184,31 @@
             <pre>[10,20,30]</pre>
           </div>
         </div>
+        <div class="jp-cell">
+          <div class="jp-input">
+            <span class="jp-in" aria-hidden="true">In [4]</span>
+            <pre>xs = [<span class="n">1</span>, <span class="n">2</span>, <span class="n">3</span>, <span class="n">4</span>]
+xs.map(<span class="k">lambda</span> x: x * x)</pre>
+          </div>
+          <div class="jp-output">
+            <span class="jp-out" aria-hidden="true">Out[4]</span>
+            <pre>[1,4,9,16]</pre>
+          </div>
+        </div>
+        <div class="jp-cell">
+          <div class="jp-input">
+            <span class="jp-in" aria-hidden="true">In [5]</span>
+            <pre><span class="k">match</span> (Ok, <span class="n">21</span>):
+    <span class="k">case</span> (Ok, n):
+        n * <span class="n">2</span>
+    <span class="k">case</span> _:
+        <span class="n">0</span></pre>
+          </div>
+          <div class="jp-output">
+            <span class="jp-out" aria-hidden="true">Out[5]</span>
+            <pre>42</pre>
+          </div>
+        </div>
         </div>
         <p class="jp-caption">Cells are compiled and run on demand; the saved notebook is never the source of truth.</p>
       </div>

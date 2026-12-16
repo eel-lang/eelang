@@ -125,6 +125,19 @@ greet("Jupyter")
 ---
 [1, 2, 3].map(lambda x: x * 10)
 => [10,20,30]
+
+---
+xs = [1, 2, 3, 4]
+xs.map(lambda x: x * x)
+=> [1,4,9,16]
+
+---
+match (Ok, 21):
+    case (Ok, n):
+        n * 2
+    case _:
+        0
+=> 42
 ```
 
 _Cells are compiled and run on demand; the saved notebook is never the source of truth._
