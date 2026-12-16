@@ -1,4 +1,4 @@
-/* squeal — landing page (bun.com design system: hairline frame, Archivo + Martian Mono, hot pink) */
+/* Eel — landing page (hairline frame, Archivo + Martian Mono, hot pink) */
 
 @font-face{
   font-family:'Archivo';
@@ -165,13 +165,13 @@ h2{margin:0;font-family:var(--display);font-stretch:93%;font-weight:800;letter-s
 h2 .muted{color:var(--faint)}
 .big-head p{margin:0;color:var(--muted);font-size:.9rem;line-height:1.6;max-width:40ch;justify-self:end}
 
-/* ---------- six squares ---------- */
-.squares{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line)}
+/* ---------- trait squares ---------- */
+.squares{display:grid;grid-template-columns:repeat(2,1fr);border-top:1px solid var(--line)}
 .square{position:relative;padding:22px 24px;display:flex;flex-direction:column;
   border-right:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--canvas);
   transition:background .16s}
-.square:nth-child(3n){border-right:0}
-.square:nth-last-child(-n+3){border-bottom:0}
+.square:nth-child(2n){border-right:0}
+.square:nth-last-child(-n+2){border-bottom:0}
 .square:hover{background:#fffdfe}
 .idx{font-family:var(--mono);font-stretch:88%;font-size:.62rem;letter-spacing:.1em;color:var(--pink-strong)}
 .square h3{margin:16px 0 4px;font-family:var(--display);font-weight:700;font-size:1.16rem;letter-spacing:-.025em;
@@ -220,6 +220,50 @@ h2 .muted{color:var(--faint)}
 .std-block li:hover{background:var(--paper)}
 .std-block code{font-size:.66rem;color:var(--pink-strong)}
 .std-block span{font-size:.78rem;color:var(--muted);line-height:1.45}
+
+/* ---------- jupyter integration ---------- */
+.jupyter{padding:0 0 4px}
+.jp{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);border-top:1px solid var(--line)}
+.jp-demo{min-width:0;padding:26px 32px 30px;border-right:1px solid var(--line);display:flex;
+  flex-direction:column;justify-content:center;grid-column:1;grid-row:1}
+.jp-window{border:1px solid var(--line-warm);border-radius:5px;overflow:hidden;background:#fff}
+.jp-bar{display:flex;align-items:center;gap:9px;padding:9px 14px;border-bottom:1px solid var(--line-warm);
+  background:var(--subtle);font-family:var(--mono);font-stretch:88%;font-size:.56rem;letter-spacing:.08em;
+  text-transform:uppercase;color:var(--faint)}
+.jp-dots{display:flex;gap:4px;margin-right:3px}
+.jp-dots i{display:block;width:6px;height:6px;border-radius:50%;background:var(--line)}
+.jp-file{color:var(--ink-2);text-transform:none;letter-spacing:.02em}
+.jp-kernel{margin-left:auto;color:var(--pink-strong);font-size:.51rem;letter-spacing:.11em}
+.jp-cell{padding:15px 16px 16px;border-bottom:1px solid var(--line-warm)}
+.jp-cell:last-child{border-bottom:0}
+.jp-input,.jp-output{display:flex;align-items:flex-start;gap:10px;min-width:0}
+.jp-output{margin-top:9px;padding-top:9px;border-top:1px dashed var(--line-warm)}
+.jp-in,.jp-out{flex:none;width:3.25rem;padding-top:3px;font-family:var(--mono);font-stretch:88%;
+  font-size:.52rem;letter-spacing:.01em;color:var(--faint);white-space:nowrap}
+.jp-out{color:var(--pink-strong)}
+.jp-input pre,.jp-output pre{flex:1;min-width:0;padding:0;background:transparent;font-size:.65rem;
+  line-height:1.8;white-space:pre;overflow-x:auto}
+.jp-output pre{color:var(--ink-2)}
+.jp-caption{margin:14px 2px 0;font-family:var(--mono);font-stretch:88%;font-size:.52rem;letter-spacing:.07em;
+  line-height:1.6;text-transform:uppercase;color:var(--faint)}
+.jp-notes{display:contents}
+.jp-note{min-width:0;padding:22px 26px 24px}
+.jp-note:nth-child(1){grid-column:2;grid-row:1}
+.jp-note:nth-child(2){grid-column:1;grid-row:2;border-top:1px solid var(--line);
+  border-right:1px solid var(--line);padding-left:32px}
+.jp-note:nth-child(3){grid-column:2;grid-row:2;border-top:1px solid var(--line)}
+.jp-note h3{margin:10px 0 4px;font-family:var(--display);font-weight:700;font-size:1.07rem;
+  letter-spacing:-.025em;font-stretch:95%}
+.jp-note .sub{margin:0 0 9px;font-family:var(--mono);font-stretch:88%;font-size:.52rem;letter-spacing:.08em;
+  text-transform:uppercase;color:var(--faint)}
+.jp-note .desc{margin:0;color:var(--muted);font-size:.81rem;line-height:1.55}
+.jp-note .desc + .desc{margin-top:8px}
+.jp-note code{background:var(--paper);border:1px solid var(--line-warm);border-radius:2px;padding:0 3px;
+  font-size:.88em;color:var(--ink)}
+.jp-note ul{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:6px}
+.jp-note li{position:relative;padding-left:13px;color:var(--muted);font-size:.79rem;line-height:1.5}
+.jp-note li::before{content:"";position:absolute;left:0;top:.58em;width:5px;height:5px;border-radius:50%;
+  background:var(--pink);opacity:.65}
 
 /* ---------- syntax overview ---------- */
 .syntax{display:grid;grid-template-columns:minmax(0,272px) minmax(0,1fr);gap:26px;
@@ -270,16 +314,19 @@ footer nav a:hover{color:var(--pink-strong)}
   .hero-left{padding:30px 24px 32px}
   .big-head{grid-template-columns:1fr;align-items:start;padding:32px 24px 22px}
   .big-head p{justify-self:start}
-  .squares{grid-template-columns:1fr 1fr}
-  .square{border-right:1px solid var(--line)}
-  .square:nth-child(3n){border-right:1px solid var(--line)}
-  .square:nth-child(2n){border-right:0}
-  .square:nth-last-child(-n+3){border-bottom:1px solid var(--line)}
-  .square:nth-last-child(-n+2){border-bottom:0}
   .std-head{padding:32px 24px 22px;align-items:flex-start}
   .std-grid{grid-template-columns:1fr}
   .std-block{border-right:0}
   .std-block:last-child{border-bottom:0}
+  .jp{display:block}
+  .jp-demo{grid-column:auto;grid-row:auto;border-right:0;border-bottom:1px solid var(--line);padding:24px}
+  .jp-notes{display:flex;flex-direction:column}
+  .jp-note,
+  .jp-note:nth-child(1),
+  .jp-note:nth-child(2),
+  .jp-note:nth-child(3){grid-column:auto;grid-row:auto;border-top:1px solid var(--line);
+    border-right:0;padding:20px 24px 22px}
+  .jp-note:first-child{border-top:0}
   .tradeoffs{grid-template-columns:1fr}
   .tradeoff.plus{border-right:0;border-bottom:1px solid var(--line)}
   .tradeoff{padding-inline:24px}
@@ -301,6 +348,10 @@ footer nav a:hover{color:var(--pink-strong)}
   .square:nth-child(2n){border-right:0}
   .square:nth-last-child(-n+2){border-bottom:1px solid var(--line)}
   .square:last-child{border-bottom:0}
+  .jp-demo{padding:18px}
+  .jp-cell{padding:12px}
+  .jp-in,.jp-out{width:2.8rem;font-size:.48rem}
+  .jp-input pre,.jp-output pre{font-size:.59rem}
   .hero-meta{gap:6px 12px;margin-top:24px}
   .mark-item{font-size:.88rem}
 }

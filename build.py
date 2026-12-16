@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Render site/index.md into site/index.html.
+"""Render index.md into index.html.
 
 The Markdown is the source of truth for the page content; this script turns it into
 the static HTML that style.css and script.js already style. Run it after editing the
 Markdown:
 
-    python3 site/build.py
+    python3 build.py
 
 Conventions used in the Markdown (also documented at the top of index.md):
 
 - `_text_` inside a heading (H1/H2) is rendered as the grey highlight.
 - `<br>` in a heading forces a line break.
-- `###` blocks fill the current section: a square, a syntax tab, a stdlib tile or a
-  plus/minus item, depending on which H2 they follow.
+- `###` blocks fill the current section: a trait square, a syntax tab, a stdlib tile,
+  a Jupyter card or a plus/minus item, depending on which H2 they follow.
 - The first line after a `###` block, when italic, is its caption.
+- A ```notebook block is a sequence of cells split on `---`; lines after `=>` are the
+  cell's output.
 """
 
 from __future__ import annotations
@@ -27,8 +29,20 @@ ROOT = pathlib.Path(__file__).resolve().parent
 SOURCE = ROOT / "index.md"
 TARGET = ROOT / "index.html"
 
-SECTION_IDS = {"squares": "goals", "syntax": "syntax", "stdlib": "stdlib", "tradeoffs": "alpha"}
-FOOTER_LABELS = {"squares": "Goals", "syntax": "Syntax", "stdlib": "Stdlib", "tradeoffs": "Alpha"}
+SECTION_IDS = {
+    "traits": "traits",
+    "syntax": "syntax",
+    "stdlib": "stdlib",
+    "jupyter": "jupyter",
+    "tradeoffs": "alpha",
+}
+FOOTER_LABELS = {
+    "traits": "Traits",
+    "syntax": "Syntax",
+    "stdlib": "Stdlib",
+    "jupyter": "Jupyter",
+    "tradeoffs": "Alpha",
+}
 
 PY_KEYWORDS = (
     "def|match|case|class|for|in|from|import|as|lambda|return|not|and|or|if|else|"
@@ -326,8 +340,8 @@ def render_squares(title: str, blocks) -> str:
         <p class="desc">{inline(desc)}</p>{chip_html}
       </article>"""
         )
-    return f"""  <!-- SQUARES -->
-  <section id="{SECTION_IDS['squares']}">
+    return f"""  <!-- TRAITS -->
+  <section id="{SECTION_IDS['traits']}">
     <div class="big-head">
       <h2>{heading(title)}</h2>
       <p>{inline(intro)}</p>
@@ -398,8 +412,10 @@ def render_stdlib(title: str, blocks) -> str:
             if not item:
                 continue
             code, _, desc = item.partition(" — ")
-            rows.append(f"          <li><code>{inline(code)}</code><span>{inline(desc)}</span></li>")
-        rows = [row.replace("<code><code>", "<code>").replace("</code></code>", "</code>") for row in rows]
+            rows.append(
+                f'          <li><span class="std-code">{inline(code)}</span>'
+                f"<span>{inline(desc)}</span></li>"
+            )
         tiles.append(
             f"""      <div class="std-block">
         <h3 class="std-label">{html.escape(name)}</h3>
@@ -417,6 +433,130 @@ def render_stdlib(title: str, blocks) -> str:
 
     <div class="std-grid">
 {"\n".join(tiles)}
+    </div>
+  </section>
+"""
+
+
+def render_notebook(code: str) -> str:
+    """Render the ```notebook example as a small, static Jupyter session."""
+    cells = re.split(r"(?m)^---[ \t]*$", code.strip("\n"))
+    rendered = []
+    for index, raw in enumerate(cells, start=1):
+        lines = raw.strip("\n").splitlines()
+        code_lines: list[str] = []
+        output_lines: list[str] = []
+        in_output = False
+        for line in lines:
+            if not in_output and line.startswith("=>"):
+                in_output = True
+                remainder = line[2:]
+                if remainder.startswith(" "):
+                    remainder = remainder[1:]
+                if remainder:
+                    output_lines.append(remainder)
+            elif in_output:
+                output_lines.append(line)
+            else:
+                code_lines.append(line)
+        code_text = "\n".join(code_lines).strip("\n")
+        output_text = "\n".join(output_lines).strip("\n")
+        output_html = ""
+        if output_text:
+            output_html = (
+                f"""
+          <div class="jp-output">
+            <span class="jp-out" aria-hidden="true">Out[{index}]</span>
+            <pre>{html.escape(output_text)}</pre>
+          </div>"""
+            )
+        rendered.append(
+            f"""        <div class="jp-cell">
+          <div class="jp-input">
+            <span class="jp-in" aria-hidden="true">In [{index}]</span>
+            <pre>{code_html(code_text, "python")}</pre>
+          </div>{output_html}
+        </div>"""
+        )
+    return f"""        <div class="jp-window" role="group" aria-label="Example Eel notebook">
+          <div class="jp-bar">
+            <span class="jp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="jp-file">session.ipynb</span>
+            <span class="jp-kernel">Eel kernel</span>
+          </div>
+{chr(10).join(rendered)}
+        </div>"""
+
+
+def render_jupyter(title: str, blocks) -> str:
+    preamble, chunks = split_blocks(blocks)
+    intro = next((b[1] for b in preamble if b[0] == "p"), "")
+    notebook = next(
+        (b[1] for b in preamble if b[0] == "code" and b[2] == "notebook"), None
+    )
+    caption = next(
+        (
+            b[1][1:-1]
+            for b in preamble
+            if b[0] == "p" and b[1].startswith("_") and b[1].endswith("_")
+        ),
+        "",
+    )
+    if notebook is None:
+        raise SystemExit("the Jupyter section needs a ```notebook block")
+
+    notes = []
+    for position, (name, body) in enumerate(chunks, start=1):
+        sub = next(
+            (
+                b[1][1:-1]
+                for b in body
+                if b[0] == "p" and b[1].startswith("_") and b[1].endswith("_")
+            ),
+            "",
+        )
+        paragraphs = [
+            b[1]
+            for b in body
+            if b[0] == "p" and not (b[1].startswith("_") and b[1].endswith("_"))
+        ]
+        points = next((b[1] for b in body if b[0] == "list"), "")
+        sub_html = f'\n          <p class="sub">{inline(sub)}</p>' if sub else ""
+        paragraphs_html = "".join(
+            f'\n          <p class="desc">{inline(paragraph)}</p>'
+            for paragraph in paragraphs
+        )
+        list_html = ""
+        if points:
+            items = "".join(
+                f"\n            <li>{inline(item)}</li>"
+                for item in points.split("\n")
+                if item
+            )
+            list_html = f"\n          <ul>{items}\n          </ul>"
+        notes.append(
+            f"""      <article class="jp-note">
+        <span class="idx">{position:02d}</span>
+        <h3>{html.escape(name)}</h3>{sub_html}{paragraphs_html}{list_html}
+      </article>"""
+        )
+
+    caption_html = f'\n        <p class="jp-caption">{inline(caption)}</p>' if caption else ""
+    return f"""  <!-- JUPYTER -->
+  <section class="jupyter" id="{SECTION_IDS['jupyter']}">
+    <div class="big-head">
+      <h2>{heading(title)}</h2>
+      <p>{inline(intro)}</p>
+    </div>
+
+    <div class="jp">
+      <div class="jp-demo">
+{render_notebook(notebook)}{caption_html}
+      </div>
+
+      <div class="jp-notes">
+{chr(10).join(notes)}
+      </div>
     </div>
   </section>
 """
@@ -484,7 +624,13 @@ def render_footer(meta) -> str:
 
 
 def render(meta, hero, sections) -> str:
-    renderers = [render_squares, render_syntax, render_stdlib, render_tradeoffs]
+    renderers = [
+        render_squares,
+        render_syntax,
+        render_stdlib,
+        render_jupyter,
+        render_tradeoffs,
+    ]
     if len(sections) != len(renderers):
         raise SystemExit(f"expected {len(renderers)} H2 sections, found {len(sections)}")
 

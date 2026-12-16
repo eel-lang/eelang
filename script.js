@@ -1,4 +1,4 @@
-/* squeal landing — tabs, copy, scroll spy, reveal. No dependencies. */
+/* Eel landing — tabs, copy, scroll spy, reveal. No dependencies. */
 
 (function () {
   'use strict';
@@ -94,7 +94,7 @@
   /* ---------- reveal on scroll ---------- */
   if (!reduced && 'IntersectionObserver' in window) {
     var candidates = document.querySelectorAll(
-      '.big-head, .syntax, .stdlib, .tradeoffs, .square, .strip, .viewer'
+      '.big-head, .syntax, .stdlib, .jp, .tradeoffs, .square, .strip, .viewer'
     );
     var observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
