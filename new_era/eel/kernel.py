@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import pathlib
 import threading
 
 from . import __version__
@@ -19,60 +20,100 @@ from .errors import EelError
 
 
 class Runner:
-    """A notebook session: cells compiled by eel and evaluated in one persistent REPL.
+    """A notebook session: the saved `.ipynb` plus one persistent Erlang REPL.
 
-    One `Runner` holds the state between cells (`Session`: the name versions and imports)
-    and the Erlang process (`ErlangRepl`). A cell returns (status, printed, value):
-    status is "ok" or "error"; `printed` is what the cell printed; `value` is the cell's
-    value in eel display form ("" when there is nothing to show).
+    One `Runner` holds the notebook's document/runtime state (`NotebookSession`) and
+    the Erlang process (`ErlangRepl`). A cell returns (status, printed, value): status
+    is "ok" or "error"; `printed` is what the cell printed; `value` is the cell's value
+    in eel display form ("" when there is nothing to show).
+
+    `notebook` is the launcher's explicit path; `EEL_NOTEBOOK` has priority over it and
+    `JPY_SESSION_NAME` is the fallback (see `cells-spec.md` §3.1).
     """
 
-    def __init__(self):
+    def __init__(self, notebook: str | None = None):
+        from .notebook import NotebookSession
         from .repl import ErlangRepl
-        from .session import Session
 
-        self.session = Session()
+        self.session = NotebookSession(notebook)
         self.repl = ErlangRepl()
 
-    def run(self, code: str) -> tuple[str, str, str]:
-        if not code.strip():
-            # an empty cell is not a repeat of the previous one
-            return "ok", "", ""
-        try:
-            forms, only_definitions = self.session.compile(code)
-        except EelError as exc:
-            from .session import error_text
+    def run(self, code: str, cell_id: str | None = None) -> tuple[str, str, str]:
+        return self._run(code, cell_id, debug=None)
 
+    def run_debug(
+        self, code: str, cell, bridge, cell_id: str | None = None
+    ) -> tuple[str, str, str]:
+        """The debug path: compile the cell into a fresh module (its module loads),
+        apply the breakpoint the debugger recorded for it, then run it."""
+        return self._run(code, cell_id, debug=(cell, bridge))
+
+    def _run(self, code: str, cell_id: str | None, debug) -> tuple[str, str, str]:
+        from .session import error_text
+
+        try:
+            prepared = self.session.prepare(code, cell_id)
+        except EelError as exc:
             return "error", "", error_text(exc)
         except SyntaxError as exc:
             return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
-        if not forms:
-            self.session.commit()
-            return "ok", "", ""
-        return self._eval(lambda: self.repl.eval_forms(forms), only_definitions)
 
-    def run_debug(self, code: str, cell, bridge) -> tuple[str, str, str]:
-        """The debug path: compile the cell (its module loads), apply the breakpoint the
-        debugger recorded for it, then run it — the node is running again by this point."""
-        n, source_path, full_source_path = cell
+        # Synchronization removals are part of the document sync: they stay in force
+        # even if compilation or execution of the target then fails.
+        if prepared.removals:
+            try:
+                self.repl.drop_bindings(prepared.removals)
+            except (EelError, RuntimeError) as exc:
+                return "error", "", f"eel runtime error: {exc}"
         try:
-            forms, only_definitions = self.session.compile(code)
+            compiled = self.session.compile(prepared)
         except EelError as exc:
-            from .session import error_text
-
             return "error", "", error_text(exc)
         except SyntaxError as exc:
             return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
-        if not forms:
-            self.session.commit()
-            return "ok", "", ""
-        # absolute path: edb reports the source path as-is (a relative {source, ...}
-        # would be joined with the REPL's process cwd, not the cells dir).
-        self.repl.compile_cell(forms, n, full_source_path)
-        bridge.apply_breakpoints(full_source_path)
-        return self._eval(lambda: self.repl.run_cell(n), only_definitions)
 
-    def _eval(self, evaluate, only_definitions: bool) -> tuple[str, str, str]:
+        if not compiled.forms:
+            # empty cell or imports only: nothing to run, but its imports are fixed
+            self.session.commit(prepared, compiled)
+            return "ok", "", ""
+
+        if debug is None:
+            status, printed, value = self._eval(
+                lambda: self.repl.eval_forms(compiled.forms)
+            )
+        else:
+            cell, bridge = debug
+            # Every execution gets a fresh module (a fresh Erlang code version): old
+            # processes and function values keep using the module they were created in.
+            n = self.repl.reserve_cell()
+            old_source_path = cell[2]
+            # edb maps a breakpoint path to the module named after the path's basename,
+            # so the new module's source path must carry the new module number too.
+            source_path = str(
+                pathlib.Path(old_source_path).with_name(f"eel_cell_{n}.eel")
+            )
+            retarget = getattr(bridge, "retarget_source", None)
+            if retarget is not None:
+                retarget(old_source_path, source_path)
+            try:
+                self.repl.compile_cell(compiled.forms, n, source_path)
+            except EelError as exc:
+                return "error", "", error_text(exc)
+            # absolute path: edb reports the source path as-is (a relative {source, ...}
+            # would be joined with the REPL's process cwd, not the cells dir).
+            bridge.apply_breakpoints(source_path)
+            status, printed, value = self._eval(lambda: self.repl.run_cell(n))
+
+        if status == "error":
+            # nothing is fixed; the REPL also kept its old bindings, and the
+            # synchronization removals already made in `prepare` stay in force
+            return status, printed, value
+        self.session.commit(prepared, compiled)
+        if compiled.only_definitions or value == "nil":
+            value = ""
+        return "ok", printed, value
+
+    def _eval(self, evaluate) -> tuple[str, str, str]:
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -81,18 +122,12 @@ class Runner:
             # the signal itself never reaches the REPL (the kernel's default handler
             # raises here instead): kill the running cell and drain its reply
             self.repl.interrupt(drain=True)
-            self.session.failed()
             return "error", "", "eel runtime error: interrupted"
         # Erlang's io:format turns a newline into CRLF on Windows; a stream
         # message carries a plain newline
         printed = out.getvalue().replace("\r\n", "\n")
         if status == "error":
-            # the cell's process died: the REPL kept its old bindings, and so does the session
-            self.session.failed()
             return "error", printed, f"eel runtime error: {value}"
-        self.session.commit()
-        if only_definitions or value == "nil":
-            return "ok", printed, ""
         return "ok", printed, value
 
     def close(self) -> None:
@@ -150,19 +185,19 @@ def _kernel_class():
             return s in ("pass", "import debugpy\ndebugpy.debug_this_thread()")
 
         def do_execute(self, code, silent, store_history=True,
-                       user_expressions=None, allow_stdin=False):
+                       user_expressions=None, allow_stdin=False,
+                       *, cell_meta=None, cell_id=None):
             if self._is_silent_debug_cell(code):
                 return {"status": "ok", "execution_count": self.execution_count,
                         "payload": [], "user_expressions": {}}
-            cell = self.debug_bridge.cell_for(code)
-            self.debug_bridge._log(
-                f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
-                f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
-            )
-            if cell is not None:
-                status, printed, value = self.runner.run_debug(code, cell, self.debug_bridge)
-            else:
-                status, printed, value = self.runner.run(code)
+            try:
+                status, printed, value = self._run_cell(code, cell_id)
+            except Exception as exc:  # the front-end must always get a reply
+                # A reply is the only way the front-end learns that the cell is over: an
+                # exception escaping `do_execute` leaves it waiting on a kernel that is
+                # in fact idle (it gets the `idle` status, but no `execute_reply`).
+                self.log.exception("eel: the cell failed with an internal error")
+                status, printed, value = "error", "", f"eel: internal error: {exc!r}"
             if printed and not silent:
                 self.send_response(self.iopub_socket, "stream",
                                    {"name": "stdout", "text": printed})
@@ -185,6 +220,19 @@ def _kernel_class():
                 })
             return {"status": "ok", "execution_count": self.execution_count,
                     "payload": [], "user_expressions": {}}
+
+        def _run_cell(self, code, cell_id):
+            """The cell's (status, printed, value), by the plain or the debug path."""
+            cell = self.debug_bridge.cell_for(code)
+            self.debug_bridge._log(
+                f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
+                f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
+            )
+            if cell is not None:
+                return self.runner.run_debug(
+                    code, cell, self.debug_bridge, cell_id=cell_id
+                )
+            return self.runner.run(code, cell_id=cell_id)
 
         async def do_debug_request(self, msg):
             """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.

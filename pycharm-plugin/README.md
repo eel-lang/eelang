@@ -35,11 +35,16 @@ differently, and what eel does not have:
   `**` and unary `+` are errors;
 - stdlib methods are a closed whitelist (`list`/`tuple`/`dict`/`str` methods such as `map`,
   `count`, `keys`, `get`, `split`, `replace`); unknown methods and wrong arities are errors;
-- decorators only on top-level `def`s; a decorator is a name, `Module.function` or a call of
-  them, checked for arity/existence;
-- Jupyter notebooks run by the eel kernel follow the new-era cell session: cell-level imports
-  are compile-time aliases, only definitely-bound names leave a cell, and a top-level `def`
-  in a later cell replaces the earlier binding (a `def` inside a branch cannot);
+- decorators on top-level and local `def`s; a decorator is a name (including a local
+  variable, parameter or nested `def`), `Module.function` or a call of them, checked for
+  arity/existence where it is known;
+- Jupyter notebooks run by the eel kernel follow [cells-spec.md](../new_era/cells-spec.md):
+  the kernel reads the saved `.ipynb` (save the notebook before running a cell), a cell sees
+  every successfully executed cell regardless of position, and declarations (definitely-bound
+  names, `def`s, import aliases) are unique among the current cells; a cell cannot read the
+  old value of a name it declares (`x = x + 1` is a compile error), so a `def` in another cell
+  is an ownership conflict rather than a replacement (and a `def` inside a branch cannot
+  replace a binding either);
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
   builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;

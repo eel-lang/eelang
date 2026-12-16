@@ -260,13 +260,220 @@ def test_decorator_errors():
         )
     with pytest.raises(EelError, match="not defined"):
         compile_source("@nope\ndef f():\n    1\n", "src/m.eel", "m")
-    with pytest.raises(EelError, match="top-level"):
+    with pytest.raises(EelError, match="1 argument"):
         compile_source(
-            "def f():\n    @d\n    def g():\n        1\n    g()\ndef d(x):\n    x\n",
+            "def outer():\n"
+            "    def d(a, b):\n"
+            "        a\n"
+            "    @d\n"
+            "    def g():\n"
+            "        1\n"
+            "    g()\n",
+            "src/m.eel", "m",
+        )
+    with pytest.raises(EelError, match="not defined"):
+        compile_source(
+            "def outer():\n"
+            "    @nope\n"
+            "    def g():\n"
+            "        1\n"
+            "    g()\n",
             "src/m.eel", "m",
         )
     with pytest.raises(EelError):
         compile_source("@print\ndef f():\n    1\n", "src/m.eel", "m")
+
+
+@needs_erl
+def test_local_decorators_apply_when_the_def_executes():
+    src = """
+def plus1(f):
+    def wrapped(x):
+        f(x) + 1
+    wrapped
+
+def outer(n):
+    def twice(f):
+        lambda x: f(f(x))
+
+    def factory(k):
+        def deco(f):
+            def wrapped(x):
+                f(x) + k
+            wrapped
+        deco
+
+    @twice
+    @factory(n)
+    def g(x):
+        x * 10
+
+    @plus1
+    def h(x):
+        x
+
+    dec = lambda f: lambda x: f(x) * 2
+
+    @dec
+    def k(x):
+        x + 1
+
+    (g(1), h(1), k(1))
+
+def recursive():
+    def wrappers(f):
+        def wrapped(x):
+            f(x) + 1
+        wrapped
+
+    @wrappers
+    def fact(n):
+        if n > 0:
+            n * fact(n - 1)
+        else:
+            1
+
+    fact(3)
+"""
+    # Decorators are applied bottom-up when outer() runs: g = twice(factory(10)(g));
+    # k uses a local variable as the decorator.
+    assert run_module(src, ["m:outer(10)", "m:recursive()"]) == [
+        "{210,2,4}",
+        "7",
+    ]
+
+    forms = compile_source(src, "src/m.eel", "m")
+    names = [f[2] for f in forms if f[0] == Atom("function")]
+    assert Atom("eel_on_load") not in names
+    on_load = [f for f in forms if f[0] == Atom("attribute") and f[2] == Atom("on_load")]
+    assert not on_load
+
+
+@needs_erl
+def test_local_decorators_use_enclosing_scope_names():
+    src = """
+def outer():
+    def twice(fn):
+        def wrapped(x):
+            fn(fn(x))
+        wrapped
+
+    def inner():
+        @twice
+        def inc(x):
+            x + 1
+        inc(1)
+
+    def with_parameter(dec):
+        @dec
+        def g(x):
+            x + 2
+        g(1)
+
+    (inner(), with_parameter(lambda f: lambda x: f(x) * 2))
+"""
+    assert run_module(src, ["m:outer()"]) == ["{3,6}"]
+
+
+@needs_erl
+def test_local_decorators_in_branches():
+    src = """
+def branch(c):
+    def dec(f):
+        lambda x: f(x) + 1
+    if c:
+        @dec
+        def g(x):
+            x * 2
+        g(1)
+    else:
+        @dec
+        def g(x):
+            x * 3
+        g(1)
+
+def via_match(v):
+    def dec(f):
+        lambda x: f(x) + 1
+    match v:
+        case 1:
+            @dec
+            def g(x):
+                x + 1
+            g(1)
+        case _:
+            0
+"""
+    assert run_module(src, [
+        "m:branch(true)", "m:branch(false)", "m:via_match(1)", "m:via_match(0)",
+    ]) == ["3", "4", "3", "0"]
+
+
+@needs_erl
+def test_local_def_shadows_its_module_decorator_and_fun_reference_is_decorated():
+    src = """
+def g(f):
+    def wrapped(x):
+        f(x) + 1
+    wrapped
+
+def outer():
+    @g
+    def g(x):
+        x * 2
+    h = g/1
+    h(2)
+"""
+    assert run_module(src, ["m:outer()"]) == ["5"]
+
+
+def test_local_decorator_scope_errors():
+    with pytest.raises(EelError, match="1 argument"):
+        compile_source(
+            "def outer():\n"
+            "    def d(a, b):\n"
+            "        a\n"
+            "    def inner():\n"
+            "        @d\n"
+            "        def g():\n"
+            "            1\n"
+            "        g()\n"
+            "    inner()\n",
+            "src/m.eel", "m",
+        )
+    with pytest.raises(EelError, match="unsafe variable 'd'"):
+        compile_source(
+            "def outer(c):\n"
+            "    if c:\n"
+            "        def d(f):\n"
+            "            f\n"
+            "    @d\n"
+            "    def g():\n"
+            "        1\n"
+            "    g()\n",
+            "src/m.eel", "m",
+        )
+
+
+@needs_erl
+def test_local_decorator_factories_evaluate_top_down():
+    src = """
+def f1(n):
+    print("eval f1")
+    lambda f: lambda x: f(x) + n
+
+def f2(n):
+    print("eval f2")
+    lambda f: lambda x: f(x) * n
+
+def outer():
+    @f2(2)
+    @f1(1)
+    def g(x):
+        x
+    g(3)
+"""
+    assert run_module(src, ["m:outer()"]) == ["eval f2", "eval f1", "8"]
 
 
 @needs_erl

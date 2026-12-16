@@ -9,6 +9,11 @@ PyCharm-specific adjustments (see specs/architecture.md and HANDOFF-DEBUGGING.md
   (`{"config": {"node", "cookie", "cwd"}}`).
 * `dumpCell` is answered here: it maps a cell's code to a stable `sourcePath` (whose
   basename is the module the cell will compile to).
+* every execution of that cell is a fresh module version (cells-spec.md §9: old
+  processes and function values keep the code they were created with), so it has a
+  source path of its own; breakpoints are carried over to it and the sources the IDE
+  sees — stack frames above all — are reported on the stable `dumpCell` path, the only
+  one the IDE resolves (REVIEW-DEBUGGING.md §6).
 * `setBreakpoints` is recorded here, not forwarded: `edb` freezes the whole REPL node
   after `attach`, so the cell's module only exists once the cell *runs*. The breakpoint
   is applied — to the then-loaded module — from `do_execute`, via `apply_breakpoints`.
@@ -63,6 +68,8 @@ class EelDebugBridge:
         self._code_to_cell: dict[str, tuple[int, str, str]] = {}  # code -> (n, rel, full)
         self._pending_breakpoints: dict[str, list] = {}  # source path -> breakpoints
         self._bp_ids: dict[str, dict[int, int]] = {}  # source path -> {line: breakpoint id}
+        # A module version's source path -> the stable `dumpCell` path of its cell.
+        self._stable_sources: dict[str, str] = {}
         self._next_bp_id = 0
         self._stopped_thread = None
         self._closed = False
@@ -97,11 +104,26 @@ class EelDebugBridge:
             self._log(f"ENSURE stale edb (exit={exited}) -> restart")
             self.proc = None
         edb = find_edb()
-        escript = find_escript()
-        if escript is None:
-            raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
+        # The official edb install ships a shell launcher (a symlink to a bash wrapper
+        # that picks the bundled escript); running that path through `escript` fails.
+        # Only an actual escript file goes through `escript`, everything else (the
+        # launcher) is executed directly.
+        try:
+            with open(edb, "rb") as stream:
+                first_line = stream.readline(200)
+        except OSError:
+            first_line = b""
+        if b"escript" in first_line:
+            escript = find_escript()
+            if escript is None:
+                raise EelError(
+                    "escript is not found — install Erlang/OTP or add its bin to PATH"
+                )
+            command = [escript, edb, "dap"]
+        else:
+            command = [edb, "dap"]
         self.proc = subprocess.Popen(
-            [escript, edb, "dap"],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -152,6 +174,7 @@ class EelDebugBridge:
         self._code_to_cell.clear()
         self._pending_breakpoints.clear()
         self._bp_ids.clear()
+        self._stable_sources.clear()
         self._stopped_thread = None
         self._attached = False
         self._config_done = False
@@ -200,6 +223,7 @@ class EelDebugBridge:
             self._debugger_paused = True
             body.pop("hitBreakpointIds", None)  # PyCharm auto-continues on unmatched ids
             msg = dict(msg, body=body)
+        self._to_stable_sources(msg)
         self.kernel._publish_debug_event(msg)
 
     def _request(self, command: str, arguments, timeout: float = 30.0) -> dict:
@@ -244,6 +268,11 @@ class EelDebugBridge:
     # --- request handling ---
 
     def process_request(self, msg) -> dict:
+        reply = self._process_request(msg)
+        self._to_stable_sources(reply)
+        return reply
+
+    def _process_request(self, msg) -> dict:
         command = msg.get("command")
         self._log(f"REQ {command} {json.dumps(msg.get('arguments') or {}, default=str)[:300]}")
         if command == "dumpCell":
@@ -447,6 +476,52 @@ class EelDebugBridge:
     def cell_for(self, code: str) -> tuple[int, str, str] | None:
         """The (module number, source path, full source path) a dumped cell will compile to."""
         return self._code_to_cell.get(code)
+
+    def retarget_source(self, old_path: str, new_path: str) -> None:
+        """Carry the recorded breakpoints to a new module version's source path.
+
+        edb maps a breakpoint's path to the module named after the path basename, so each
+        execution compiles a fresh `eel_cell_<N>` module with the matching
+        `eel_cell_<N>.eel` source path.  The IDE keeps its breakpoints on the stable path
+        that `dumpCell` returned; copy them to the new path before applying.  The new
+        path is also remembered, so that the sources reported for this version go back
+        to the stable one.
+        """
+        self._stable_sources[new_path] = old_path
+        if old_path == new_path:
+            return
+        breakpoints = self._pending_breakpoints.get(old_path)
+        if breakpoints is not None:
+            self._pending_breakpoints[new_path] = breakpoints
+        ids = self._bp_ids.get(old_path)
+        if ids is not None:
+            self._bp_ids[new_path] = dict(ids)
+
+    def _to_stable_sources(self, message) -> None:
+        """Report every source of a debug message on its cell's stable path (in place).
+
+        The IDE resolves a stack frame by the exact path against the paths `dumpCell`
+        returned and looks for a file on disk otherwise; a version's own path is in
+        neither, so a stop would be shown nowhere.  A DAP `Source` is the only object
+        here that has both a name and a path.
+        """
+        stable = self._stable_sources
+        if not stable:
+            return
+
+        def restore(node) -> None:
+            if isinstance(node, dict):
+                path = node.get("path")
+                if isinstance(path, str) and "name" in node and path in stable:
+                    node["path"] = stable[path]
+                    node["name"] = pathlib.Path(stable[path]).name
+                for value in node.values():
+                    restore(value)
+            elif isinstance(node, list):
+                for item in node:
+                    restore(item)
+
+        restore(message)
 
     def apply_breakpoints(self, full_source_path: str) -> None:
         """Set the recorded breakpoints on the now-loaded module (called from do_execute,

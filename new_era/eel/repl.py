@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import os
 import pathlib
 import secrets
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from .emit import variable_name
 from .errors import EelError
 from .term import Atom, term_to_erlang
 from .toolchain import erlang_bin, find_escript  # noqa: F401 — the one place that looks for Erlang
@@ -22,6 +24,8 @@ _RUNTIME_CANDIDATES = (
 )
 RUNTIME = next((p for p in _RUNTIME_CANDIDATES if p.exists()), _RUNTIME_CANDIDATES[0])
 
+_NODE_SEQ = itertools.count(1)
+
 
 class ErlangRepl:
     """The REPL node: it starts with `+D` and a distributed name (for the `edb` debugger)
@@ -31,7 +35,11 @@ class ErlangRepl:
         escript = find_escript()
         if escript is None:
             raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
-        self.node_name = node_name or f"eel-{os.getpid()}@127.0.0.1"
+        # Several REPLs may live in one Python process (tests, restarts): a pid-only
+        # name would collide, so the process id gets a per-process sequence number.
+        self.node_name = node_name or (
+            f"eel-{os.getpid()}-{next(_NODE_SEQ)}@127.0.0.1"
+        )
         # A per-kernel random cookie: the debugger attaches over Erlang distribution, and
         # a fixed, well-known cookie would let any process on the machine run code on the
         # node via rpc (see REVIEW-DEBUGGING.md, §1). Loopback-only distribution below is
@@ -113,6 +121,19 @@ class ErlangRepl:
         """Run the previously compiled module `eel_cell_<n>`."""
         line = self._send((Atom("run_cell"), n))
         return self._parse_reply(line)
+
+    def drop_bindings(self, names) -> None:
+        """Delete variable bindings by name from the session (document sync).
+
+        A binding is stored under its Erlang variable name (`x` is `X`, as in the cell
+        forms that export it), so that is the name to remove.
+        """
+        variables = [variable_name(name) for name in names]
+        if not variables:
+            return
+        line = self._send((Atom("$drop"), variables))
+        if not line.startswith("OK"):
+            raise EelError(f"cannot drop bindings: {line!r}")
 
     def interrupt(self, drain: bool = False) -> None:
         """Kill the running cell (its process dies, the bindings stay at the pre-cell

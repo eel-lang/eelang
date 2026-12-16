@@ -144,6 +144,24 @@ class EelHighlightingTest : BasePlatformTestCase() {
         @Lists.reverse
         def k(x):
             x
+
+        def outer(parameter):
+            def local_dec(f):
+                f
+
+            @local_dec
+            @parameter
+            @dec
+            def g(x):
+                x
+
+            d = lambda f: f
+
+            @d
+            def h(x):
+                x
+
+            (g(1), h(1))
         """,
     )
 
@@ -621,8 +639,20 @@ class EelHighlightingTest : BasePlatformTestCase() {
 
     fun test_decorator_rules() {
         assertMessage(
-            "decorators are only allowed on a top-level def",
-            "def d(x):\n    x\ndef f():\n    @d\n    def g():\n        1\n    g()",
+            "decorator d must take 1 argument (defined as d/2)",
+            "def outer():\n    def d(a, b):\n        a\n    @d\n    def g():\n        1\n    g()",
+        )
+        assertMessage(
+            "decorator d must take 1 argument (defined as d/2)",
+            "def outer():\n    def d(a, b):\n        a\n    def inner():\n        @d\n        def g():\n            1\n        g()\n    inner()",
+        )
+        assertMessage(
+            "decorator nope/1 is not defined",
+            "def outer():\n    @nope\n    def g():\n        1\n    g()",
+        )
+        assertMessage(
+            "unsafe variable 'd'",
+            "def outer(c):\n    if c:\n        def d(f):\n            f\n    @d\n    def g():\n        1\n    g()",
         )
         assertMessage(
             "decorator d must take 1 argument (defined as d/2)",

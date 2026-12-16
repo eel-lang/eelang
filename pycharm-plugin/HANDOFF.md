@@ -3,11 +3,13 @@
 > **New-era update (2026-12-15):** the plugin now targets `new_era/spec.md`. The analyzer was
 > rewritten in `EelAnalysis.kt` (flat CapWords modules, `from Lists import map`, function
 > references `f/N`, all-paths `unsafe variable`, comprehension targets, method whitelist,
-> top-level decorators, the new single-branch `match` rule, and the compiler's messages). A
+> top-level and local decorators, the new single-branch `match` rule, and the compiler's
+> messages). A
 > corpus of 316 programs covering both the old and new rules is compared with the new compiler:
 > 316/316 verdicts agree (0 false positives, 0 false negatives). Sections below that describe
 > the old language rules (`import a.b`, `|=`, rewriting after a closure, closure-call arity) are
-> historical; see `README.md` for the current feature list.
+> historical; see `README.md` for the current feature list. Local decorators were added after
+> that corpus check and are not in it yet.
 
 State of the work in `pycharm-plugin/`, for the session that continues it. Everything below was
 verified on this machine unless marked "unverified".

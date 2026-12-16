@@ -57,9 +57,10 @@ class Scope:
         self.bound = set(bound or ())
         self.maybe = set(maybe or ())
         self.parent = parent
-        # Names freshly bound by a nested `def`: name -> arity.  Used only by the
-        # `f/N` function-reference syntax; ordinary variables (parameters, lambda
-        # assignments) stay ordinary division operands.
+        # Names freshly bound by a nested `def`: name -> arity.  Used by the
+        # `f/N` function-reference syntax and by decorators (arity check where it is
+        # known); ordinary variables (parameters, lambda assignments) stay ordinary
+        # division operands.
         self.fun_arities: dict[str, int] = {}
 
     def copy(self) -> "Scope":
@@ -164,6 +165,18 @@ class Analyzer:
             s = s.parent
         return None
 
+    def check_declared_unbound(self, name: str, line: int) -> None:
+        """A name the current cell declares is a fresh binding, not its old value.
+
+        Names declared by the cell are available only after their binding; the
+        builtin/runtime/import fallbacks must not resolve them before that.
+        """
+        declarations = getattr(self.module, "cell_declarations", None)
+        if declarations and name in declarations and name not in self.imports:
+            raise EelError(
+                f"name {name!r} cannot be read in the cell that declares it", line
+            )
+
     def merge_paths(self, scope: Scope, paths: list[Scope]) -> None:
         common = set(paths[0].bound)
         names = set()
@@ -189,7 +202,7 @@ class Analyzer:
         for dec in function.decorator_list:
             self.analyze_decorator(dec, module_scope)
 
-    def analyze_decorator(self, dec: ast.AST, module_scope: Scope) -> None:
+    def analyze_decorator(self, dec: ast.AST, scope: Scope) -> None:
         line = dec.lineno
         if isinstance(dec, ast.Name):
             name = dec.id
@@ -201,6 +214,18 @@ class Analyzer:
                 raise EelError("decorator name '_' is reserved", line)
             if name in RESERVED_BINDINGS:
                 raise EelError(f"name {name!r} is reserved by the compiler", line)
+            status = self.lookup_var(scope, name, line)
+            if status is not None:
+                nested_arity = self.lookup_fun_arity(scope, name)
+                if nested_arity is not None and nested_arity != 1:
+                    raise EelError(
+                        f"decorator {name} must take 1 argument "
+                        f"(defined as {name}/{nested_arity})",
+                        line,
+                    )
+                dec._eel_decorator = ("var", name)
+                return
+            self.check_declared_unbound(name, line)
             if name in self.module_arities:
                 arities = self.module_arities[name]
                 if 1 not in arities:
@@ -228,7 +253,7 @@ class Analyzer:
             dec._eel_decorator = ("remote", module_atom, dec.attr, 1)
             return
         if isinstance(dec, ast.Call):
-            self.analyze_call(dec, module_scope)
+            self.analyze_call(dec, scope)
             return
         raise EelError(
             "decorator must be a name, Module.function or a call of them", line
@@ -284,9 +309,6 @@ class Analyzer:
         own_name: str | None = None,
     ) -> None:
         line = node.lineno
-        if top and node.decorator_list:
-            # decorators were analyzed at module level; nested decorators are rejected
-            pass
         params = self.validate_params(node.args, line)
         if own_name is not None and own_name in params:
             raise EelError(
@@ -330,13 +352,11 @@ class Analyzer:
                 )
             if name in RESERVED_NAMES:
                 raise EelError(f"name {name!r} is reserved by the compiler", line)
-            if node.decorator_list:
-                raise EelError(
-                    "decorators are only allowed on a top-level def",
-                    node.decorator_list[0].lineno,
-                )
             if name in self.imports:
                 raise EelError(f"defining imported function {name!r}", line)
+            # Decorators are evaluated before the new name is bound, as in Python.
+            for dec in node.decorator_list:
+                self.analyze_decorator(dec, scope)
             fresh = self.bind_pattern_name(name, scope, line)
             if fresh:
                 scope.fun_arities[name] = len(node.args.posonlyargs) + len(node.args.args)
@@ -878,6 +898,7 @@ class Analyzer:
             status = self.lookup_var(scope, name, line)
             if status is not None:
                 return
+            self.check_declared_unbound(name, line)
             if name in self.module_arities:
                 raise EelError(
                     f"function {name!r} is not a value — use {name}/N", line
@@ -1073,6 +1094,7 @@ class Analyzer:
                         self.analyze_expr(left, scope)
                         self.analyze_expr(right, scope)
                         return
+                    self.check_declared_unbound(name, line)
                     if name in self.module_arities:
                         arities = self.module_arities[name]
                         if right.value not in arities:
@@ -1171,6 +1193,7 @@ class Analyzer:
                     self.analyze_expr(arg, scope)
                 node._eel_call = ("var", name)
                 return
+            self.check_declared_unbound(name, line)
             if name in self.module_arities:
                 arities = self.module_arities[name]
                 if len(node.args) not in arities:
@@ -1299,6 +1322,7 @@ class Analyzer:
             if name in RESERVED_BINDINGS:
                 raise EelError(f"name {name!r} is reserved by the compiler", line)
             if self.lookup_var(scope, name, line) is None:
+                self.check_declared_unbound(name, line)
                 raise EelError(f"name {name!r} is not defined", line)
             return
         if isinstance(expr, (ast.Tuple, ast.List)):

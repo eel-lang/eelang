@@ -24,6 +24,8 @@
 %%                                    `OK eel_cell_N` / `ERR …` (for the debugger, which
 %%                                    needs the module loaded before `setBreakpoints`).
 %%   {run_cell, N}.                 → run the previously compiled module `eel_cell_N`.
+%%   {'$drop', Names}.              → delete the given variable bindings (synchronization
+%%                                    with the notebook document); `OK drop`.
 %%   {'$pp', Form}.                 → PP <base64> (erl_pp of the form).
 %%   '$interrupt'.                  → kill the running cell (INT).
 
@@ -65,6 +67,12 @@ session(Self, Bindings, Reader, Worker, CellModules) ->
                     Source = unicode:characters_to_binary(erl_pp:expr(Form)),
                     io:put_chars("PP " ++ binary_to_list(base64:encode(Source)) ++ "\n"),
                     session(Self, Bindings, Reader, none, CellModules);
+                {ok, {'$drop', Names}} when is_list(Names) ->
+                    NewBindings = lists:foldl(
+                        fun(Name, Acc) -> erl_eval:del_binding(Name, Acc) end,
+                        Bindings, Names),
+                    io:put_chars("OK drop\n"),
+                    session(Self, NewBindings, Reader, none, CellModules);
                 {ok, '$interrupt'} ->
                     io:put_chars("INT no cell running\n"),
                     session(Self, Bindings, Reader, none, CellModules);

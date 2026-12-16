@@ -159,7 +159,16 @@ class Emitter:
             return local_fun(dec.lineno, ref[1], ref[2])
         if kind == "remote":
             return remote_fun(dec.lineno, ref[1], ref[2], ref[3])
+        if kind == "var":
+            return var(dec.lineno, variable_name(ref[1]))
         raise CompilerBug(f"unknown decorator kind {kind!r}")
+
+    def apply_decorators(self, value: tuple, decorators: list, line: int | None = None) -> tuple:
+        """Apply decorators bottom-up; ``line`` overrides each decorator's own line."""
+        for dec in reversed(decorators):
+            at = dec.lineno if line is None else line
+            value = call_(at, self.decorator_form(dec), [value])
+        return value
 
     def on_load_form(self, decorated: list) -> tuple:
         self.temp = 0
@@ -168,8 +177,7 @@ class Emitter:
         for fn, impl in decorated:
             arity = len(fn.args.args)
             value = local_fun(line, str(impl), arity)
-            for dec in reversed(fn.decorator_list):
-                value = call_(line, self.decorator_form(dec), [value])
+            value = self.apply_decorators(value, fn.decorator_list, line)
             puts.append(remote_call(
                 line, "persistent_term", "put",
                 [key_form(line, self.module.atom, fn.name, arity), value],
@@ -237,6 +245,9 @@ class Emitter:
         params = [var(line, variable_name(arg.arg)) for arg in node.args.args]
         body = self.emit_block(node.body)
         fun = named_fun(line, name, [clause(line, params, [], body)])
+        # Decorators run when the def executes, bottom-up, over the named fun value.
+        # Recursion inside the body goes through the named fun itself, not its wrapper.
+        fun = self.apply_decorators(fun, node.decorator_list)
         return match_(line, var(line, name), fun)
 
     def emit_if(self, node: ast.If) -> tuple:

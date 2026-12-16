@@ -10,7 +10,7 @@
 - flat modules with canonical CapWords names: `from Lists import map`, `Lists.map(...)`; `import`,
   hierarchical and relative imports are errors, module names and import aliases are validated
 - function values only with explicit arity (`f/N`, `Lists.map/N`, `map/N`); module functions
-  overload by arity; decorators only on top-level `def`s and checked for arity and existence
+  overload by arity; decorators on top-level and local `def`s, checked for arity and existence
 - single-binding names and all-paths checking (`unsafe variable`), pattern rules, comprehension
   target freshness, reserved names, and imported-name collisions
 - `match`/`case`: a single plain branch needs `=`, type and or-patterns are allowed, duplicate

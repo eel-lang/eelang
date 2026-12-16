@@ -482,15 +482,32 @@ private class EelAnalyzer(private val file: PyFile) {
                 name == "_" -> report(decorator, "decorator name '_' is reserved")
                 name in EelNames.RESERVED_BINDINGS ->
                     report(decorator, "name '$name' is reserved by the compiler")
-                name in moduleArities -> {
-                    val arities = moduleArities[name]!!
-                    if (1 !in arities) {
-                        report(decorator, "decorator $name must take 1 argument (defined as ${listing(name, arities)})")
+                else -> {
+                    if (lookupVar(scope, name, decorator) != null) {
+                        val nestedArity = lookupFunArity(scope, name)
+                        if (nestedArity != null && nestedArity != 1) {
+                            report(
+                                decorator,
+                                "decorator $name must take 1 argument (defined as $name/$nestedArity)",
+                            )
+                        }
+                        return
+                    }
+                    when {
+                        name in moduleArities -> {
+                            val arities = moduleArities[name]!!
+                            if (1 !in arities) {
+                                report(
+                                    decorator,
+                                    "decorator $name must take 1 argument (defined as ${listing(name, arities)})",
+                                )
+                            }
+                        }
+                        name in imports -> Unit
+                        name in EelNames.BUILTINS -> report(decorator, "builtin '$name' is not a decorator")
+                        else -> report(decorator, "decorator $name/1 is not defined")
                     }
                 }
-                name in imports -> Unit
-                name in EelNames.BUILTINS -> report(decorator, "builtin '$name' is not a decorator")
-                else -> report(decorator, "decorator $name/1 is not defined")
             }
             return
         }
@@ -584,10 +601,10 @@ private class EelAnalyzer(private val file: PyFile) {
                 }
             }
         }
+        // Decorators are evaluated before the new name is bound, as in the compiler.
         val decorators = function.decoratorList?.decorators
         if (!decorators.isNullOrEmpty()) {
-            report(decorators[0], "decorators are only allowed on a top-level def")
-            validName = false
+            for (decorator in decorators) analyzeDecorator(decorator, scope)
         }
         if (name != null && validName) {
             val fresh = bindPatternName(name, scope, target)

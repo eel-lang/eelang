@@ -1,4 +1,5 @@
-"""Cells and the REPL: a cell → one callable expression for the persistent Erlang REPL.
+"""The notebook-less shell session (`eel shell`): a cell → one callable expression for
+the persistent Erlang REPL.
 
 A cell is the body of a function whose parameters are the session names it mentions and
 whose successful result is ``{eel_cell, Value, [{Name, Value}, …]}``.  Only the names the
@@ -8,15 +9,19 @@ top-level ``def`` in a cell always creates a fresh binding: if the name is alrea
 of the session, the old value is not passed into the cell and the new function replaces
 it when the cell succeeds.  Imports are compile-time aliases and are merged into the
 session.
+
+The notebook kernel and its document/ownership model are in ``notebook.py`` (see
+``cells-spec.md``); this module is kept as the separate shell mode, unchanged by that
+model.
 """
 
 from __future__ import annotations
 
 import ast
 
-from . import analysis, checks, emit, frontend
+from . import analysis, checks, frontend
+from .cell import cell_defs, cell_form, mentioned_names, parse_cell, synthetic_function
 from .errors import EelError, nesting_limit
-from .forms import atom, call_, clause, fun_, list_, match_, tuple_, var
 
 
 class Session:
@@ -41,7 +46,7 @@ class Session:
         saved_functions = dict(self.functions)
         try:
             with nesting_limit("1"):
-                tree, chars = _parse_cell(source)
+                tree, chars = parse_cell(source)
             first_line = tree.body[0].lineno if tree.body else 1
             with nesting_limit(str(first_line)):
                 forms, only_definitions = self._compile_tree(tree, chars)
@@ -54,7 +59,7 @@ class Session:
         self._pending = (saved_names, saved_functions)
         return forms, only_definitions
 
-    def _compile_tree(self, tree: ast.Module, chars: "frontend._SourceChars") -> tuple[list, bool]:
+    def _compile_tree(self, tree: ast.Module, chars: frontend._SourceChars) -> tuple[list, bool]:
         imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
         remaining = [
             node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))
@@ -92,9 +97,9 @@ class Session:
         if not remaining:
             return [], True
 
-        cell_defs = _cell_defs(remaining)
+        defs_of_cell = cell_defs(remaining)
         defs: dict[str, tuple[int, int]] = {}
-        for name, line, arity, top_level in cell_defs:
+        for name, line, arity, top_level in defs_of_cell:
             if name in defs:
                 raise EelError(f"name {name!r} is already defined in this cell", line)
             if name in self.names and not top_level:
@@ -107,12 +112,12 @@ class Session:
         # A top-level def that replaces a session binding is a fresh variable in this cell:
         # the old value must not be passed in as a parameter, or the def would become a
         # match against it instead of a binding.
-        top_defs = {name for name, _, _, top in cell_defs if top}
-        mentioned = _mentioned_names(remaining)
+        top_defs = {name for name, _, _, top in defs_of_cell if top}
+        mentioned = mentioned_names(remaining)
         params = sorted(
             name for name in self.names if name in mentioned and name not in top_defs
         )
-        fn = _synthetic_function(remaining, params)
+        fn = synthetic_function(remaining, params)
         module = frontend.ParsedModule(
             atom="cell",
             canonical="Cell",
@@ -133,39 +138,12 @@ class Session:
         bound = set(analyzer.last_scope.bound) if analyzer.last_scope is not None else set()
         exported = sorted(name for name in bound if name not in set(params))
 
-        emitter = emit.Emitter(module)
-        emitter.temp = 0
-        body = emitter.emit_block(fn.body)
-        last_line = remaining[-1].lineno
-        result = emitter.fresh("cell")
-        pairs = [
-            tuple_(
-                last_line,
-                [atom(last_line, emit.variable_name(name)), var(last_line, emit.variable_name(name))],
-            )
-            for name in exported
-        ]
-        wrapped = body[:-1] + [
-            match_(last_line, var(last_line, result), body[-1]),
-            tuple_(
-                last_line,
-                [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs)],
-            ),
-        ]
-        first_line = remaining[0].lineno
-        param_vars = [var(first_line, emit.variable_name(name)) for name in params]
-        cell_form = call_(
-            first_line,
-            fun_(first_line, [clause(first_line, param_vars, [], wrapped)]),
-            param_vars,
-        )
-
         self.names.update(exported)
         for name in exported:
             if name in defs:
                 self.functions[name] = defs[name][1]
         only_definitions = all(isinstance(node, ast.FunctionDef) for node in remaining)
-        return [cell_form], only_definitions
+        return cell_form(remaining, fn, module, params, exported), only_definitions
 
     def failed(self) -> None:
         """The last cell died at runtime: the REPL kept its old bindings, so roll back."""
@@ -190,85 +168,3 @@ def error_text(exc: EelError) -> str:
     if exc.line is not None:
         return f"eel: {exc.line}: {exc.message}"
     return f"eel: {exc.message}"
-
-
-# ---- parsing and small AST helpers ---------------------------------------------------------
-
-
-def _parse_cell(source: str) -> tuple[ast.Module, "frontend._SourceChars"]:
-    """The cell's AST with the same eel rewrites the module frontend performs."""
-    frontend._check_reserved_markers(source)
-    source, timeouts = frontend.rewrite_timeout_expressions(source, "cell")
-    source = frontend.rewrite_pattern_assignments(source)
-    source = frontend.rewrite_positive_pattern_numbers(source)
-    source = frontend.rewrite_case_atom_keys(source)
-    chars = frontend._SourceChars(source)
-    try:
-        tree = ast.parse(source)
-    except SyntaxError as exc:
-        raise EelError(exc.msg, exc.lineno or 1) from exc
-    tree = frontend._MarkerToAssign().visit(tree)
-    ast.fix_missing_locations(tree)
-    frontend._attach_timeout_exprs(tree, timeouts)
-    return tree, chars
-
-
-def _synthetic_function(body: list[ast.stmt], params: list[str]) -> ast.FunctionDef:
-    """A function with a name no user code can write (so it never shadows a cell name)."""
-    fn = ast.FunctionDef(
-        name="@cell",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg=name) for name in params],
-            vararg=None,
-            kwonlyargs=[],
-            kw_defaults=[],
-            kwarg=None,
-            defaults=[],
-        ),
-        body=body,
-        decorator_list=[],
-        returns=None,
-        type_comment=None,
-        type_params=[],
-    )
-    fn.lineno = body[0].lineno if body else 1
-    fn.col_offset = 0
-    ast.fix_missing_locations(fn)
-    return fn
-
-
-def _mentioned_names(body: list[ast.stmt]) -> set[str]:
-    names: set[str] = set()
-    for node in body:
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name):
-                names.add(child.id)
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                names.add(child.name)
-    return names
-
-
-def _cell_defs(body: list[ast.stmt]) -> list[tuple[str, int, int, bool]]:
-    """The defs that execute in the cell's own scope (not inside a def/lambda/comprehension).
-
-    The last element says whether the def is a direct statement of the cell: only those
-    can replace a binding from an earlier cell.
-    """
-    found: list[tuple[str, int, int, bool]] = []
-
-    def walk(statements, top_level: bool) -> None:
-        for node in statements:
-            if isinstance(node, ast.FunctionDef):
-                arity = len(node.args.posonlyargs) + len(node.args.args)
-                found.append((node.name, node.lineno, arity, top_level))
-                continue
-            if isinstance(node, ast.If):
-                walk(node.body, False)
-                walk(node.orelse, False)
-            elif isinstance(node, ast.Match):
-                for case in node.cases:
-                    walk(case.body, False)
-
-    walk(body, True)
-    return found

@@ -233,6 +233,53 @@ def test_pause_finds_the_cell_thread_and_puts_it_first(bridge, monkeypatch):
     assert bridge._stopped_thread == 3
 
 
+# --- module versions: everything the IDE sees is on the stable dumpCell path -----
+
+
+def test_retarget_source_carries_breakpoints_and_remembers_the_version(bridge):
+    stable = "/tmp/eel-cells-x/eel_cell_1.eel"
+    version = "/tmp/eel-cells-x/eel_cell_2.eel"
+    bridge._pending_breakpoints[stable] = [{"line": 3}]
+    bridge._bp_ids[stable] = {3: 7}
+
+    bridge.retarget_source(stable, version)
+
+    assert bridge._pending_breakpoints[version] == [{"line": 3}]
+    assert bridge._bp_ids[version] == {3: 7}
+    # the IDE's path stays where its breakpoints are recorded
+    assert bridge._pending_breakpoints[stable] == [{"line": 3}]
+
+
+def test_sources_are_reported_on_the_dump_cell_path(bridge, monkeypatch):
+    """Every execution is a new module version with a source path of its own; the IDE
+    resolves a frame by the exact path `dumpCell` gave it and finds nothing otherwise
+    (REVIEW-DEBUGGING.md §6)."""
+    stable = bridge.process_request(_msg("dumpCell", {"code": "x = 1"}))["body"]["sourcePath"]
+    version = str(pathlib.Path(stable).with_name("eel_cell_2.eel"))
+    bridge.retarget_source(stable, version)
+
+    def edb(cmd, args=None, **kw):
+        assert cmd == "stackTrace"
+        return {"success": True, "body": {"stackFrames": [
+            {"id": 1, "line": 2, "name": "eel_cell_2:run/0",
+             "source": {"name": "eel_cell_2.eel", "path": version}},
+            {"id": 2, "line": 9, "name": "repl:run_loaded/4"},  # the REPL itself: no source
+        ]}}
+
+    monkeypatch.setattr(bridge, "_request", edb)
+    bridge.proc = object()
+    frames = bridge.process_request(_msg("stackTrace", {"threadId": 3}))["body"]["stackFrames"]
+    assert frames[0]["source"] == {"name": "eel_cell_1.eel", "path": stable}
+    assert (frames[0]["line"], frames[0]["name"]) == (2, "eel_cell_2:run/0")
+    assert "source" not in frames[1]
+
+    # events take the same road
+    bridge._handle_event({"type": "event", "event": "output", "seq": 1, "body": {
+        "category": "stdout", "output": "hi",
+        "source": {"name": "eel_cell_2.eel", "path": version}}})
+    assert bridge.kernel.events[-1]["body"]["source"]["path"] == stable
+
+
 # --- the honest-verified correction event ----------------------------------
 
 
@@ -274,6 +321,7 @@ def test_terminate_clears_state_and_removes_cells_dir(bridge):
     bridge._code_to_cell["x = 1"] = (1, "eel_cell_1.eel", "/tmp/eel_cell_1.eel")
     bridge._pending_breakpoints["/tmp/eel_cell_1.eel"] = [{"line": 3}]
     bridge._bp_ids["/tmp/eel_cell_1.eel"] = {3: 1}
+    bridge._stable_sources["/tmp/eel_cell_2.eel"] = "/tmp/eel_cell_1.eel"
     bridge._attached = True
     bridge._debugger_paused = True
     cells_dir = bridge.cells_dir
@@ -281,6 +329,7 @@ def test_terminate_clears_state_and_removes_cells_dir(bridge):
     assert bridge._code_to_cell == {}
     assert bridge._pending_breakpoints == {}
     assert bridge._bp_ids == {}
+    assert bridge._stable_sources == {}
     assert bridge._attached is False
     assert bridge._config_done is False
     assert bridge._debugger_paused is False
@@ -337,45 +386,93 @@ class _EventKernel:
                 self._cond.wait(left)
 
 
-@pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
-def test_debug_smoke_happy_path():
-    from eel.kernel import Runner
+class _DebugCellSession:
+    """A real bridge and edb attached to a REPL, with a breakpoint on one line of a cell."""
 
-    kernel = _EventKernel()
-    runner = Runner()
-    bridge = EelDebugBridge(kernel, runner, runner.repl.node_name, runner.repl.cookie)
-    code = "x = 20\ny = 3\nprint(x + y)\nx * y\n"
+    def __init__(self, tmp_path, code: str, *, line: int):
+        from notebook_support import Notebook
+        from eel.kernel import Runner
 
-    def request(command, arguments=None):
-        return bridge.process_request(_msg(command, arguments))
+        self.kernel = _EventKernel()
+        self.code = code
+        notebook = Notebook(tmp_path / "debug.ipynb", [("cell", code)])
+        self.runner = Runner(notebook=str(notebook.path))
+        self.bridge = EelDebugBridge(
+            self.kernel, self.runner, self.runner.repl.node_name, self.runner.repl.cookie
+        )
+        self.request("initialize", {"adapterID": "JupyterPythonDap", "pathFormat": "path"})
+        self.request("attach", {"justMyCode": True, "request": "attach"})
+        assert self.kernel.wait_event("initialized") is not None
+        # the stable path the IDE resolves the cell's frames by
+        self.path = self.request("dumpCell", {"code": code})["body"]["sourcePath"]
+        self.request("setBreakpoints", {
+            "source": {"name": "eel_cell.eel", "path": self.path},
+            "breakpoints": [{"line": line}],
+        })
+        self.request("configurationDone")
 
-    try:
-        request("initialize", {"adapterID": "JupyterPythonDap", "pathFormat": "path"})
-        request("attach", {"justMyCode": True, "request": "attach"})
-        assert kernel.wait_event("initialized") is not None
-        path = request("dumpCell", {"code": code})["body"]["sourcePath"]
-        request("setBreakpoints", {"source": {"name": "eel_cell.eel", "path": path},
-                                   "breakpoints": [{"line": 3}]})
-        request("configurationDone")
+    def request(self, command, arguments=None):
+        return self.bridge.process_request(_msg(command, arguments))
 
+    def run_to_the_breakpoint(self):
+        """Start the cell on a thread; answer (thread, result, stopped) once it stopped."""
         result = {}
-        cell = bridge.cell_for(code)
 
         def run():
             try:
-                result["value"] = runner.run_debug(code, cell, bridge)
-            except BaseException as exc:  # noqa: BLE001 — propagate to the test
+                result["value"] = self.runner.run_debug(
+                    self.code, self.bridge.cell_for(self.code), self.bridge, cell_id="cell"
+                )
+            except BaseException as exc:  # noqa: BLE001 — propagate it to the test
                 result["error"] = exc
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        stopped = kernel.wait_event("stopped")
+        return thread, result, self.kernel.wait_event("stopped")
+
+    def close(self) -> None:
+        self.bridge.terminate()
+        self.runner.close()
+
+
+@pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
+def test_debug_smoke_happy_path(tmp_path):
+    session = _DebugCellSession(tmp_path, "x = 20\ny = 3\nprint(x + y)\nx * y\n", line=3)
+    try:
+        thread, result, stopped = session.run_to_the_breakpoint()
         assert stopped is not None, "the cell did not stop on the breakpoint"
         assert stopped["body"]["reason"] == "breakpoint"
-        request("continue", {"threadId": stopped["body"]["threadId"]})
+        session.request("continue", {"threadId": stopped["body"]["threadId"]})
         thread.join(30)
         assert not thread.is_alive(), "the cell did not finish after continue"
         assert result["value"][0] == "ok"
+        assert result["value"][2] == "60"
     finally:
-        bridge.terminate()
-        runner.close()
+        session.close()
+
+
+@pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
+def test_debug_frames_stay_on_the_dump_cell_path_across_executions(tmp_path):
+    """Every execution is a new module version (cells-spec.md §9), but the frame the IDE
+    resolves stays on the path `dumpCell` returned (REVIEW-DEBUGGING.md §6)."""
+    code = "x = 20\ny = 3\nprint(x + y)\nx * y\n"
+    session = _DebugCellSession(tmp_path, code, line=3)
+    try:
+        versions = []
+        for _ in range(2):
+            thread, result, stopped = session.run_to_the_breakpoint()
+            assert stopped is not None, "the cell did not stop on the breakpoint"
+            assert stopped["body"]["reason"] == "breakpoint"
+            (top, *_rest) = session.request(
+                "stackTrace", {"threadId": stopped["body"]["threadId"]}
+            )["body"]["stackFrames"]
+            versions.append(top["name"].split(":")[0])  # the module version that runs
+            assert top["line"] == 3
+            assert top["source"]["path"] == session.path
+            session.request("continue", {"threadId": stopped["body"]["threadId"]})
+            thread.join(30)
+            assert not thread.is_alive(), "the cell did not finish after continue"
+            assert result["value"][0] == "ok"
+        assert len(set(versions)) == 2  # the same code twice: two versions, one path
+    finally:
+        session.close()
