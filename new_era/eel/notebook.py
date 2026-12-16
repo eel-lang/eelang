@@ -1,18 +1,22 @@
-"""Notebook cells: the saved `.ipynb` is the source of truth.
+"""Notebook cells: the executed cells in the runtime are the source of truth.
 
 This module implements the model of `cells-spec.md`:
 
-* a document is the list of code cells of the saved notebook (`id` and source);
+* the kernel keeps a record of every executed cell: its `cell_id`, the names its last
+  successful execution declared (variables, functions, import aliases) and the Jupyter
+  execution number of its last run (for diagnostics);
+* cells of the saved `.ipynb` that were not executed do not participate in ownership or
+  in any other check.  The document is read only to identify a target cell when the
+  frontend did not send a `cellId`;
 * `D(C)` — the names a cell definitely exports on every path — is computed by a
-  binding-only pass that does not resolve names or run the language checks, so a
-  language error in one cell does not block the others;
-* every declaration has exactly one owner among the current cells, and runtime
-  bindings (values, function arities, import aliases) carry the `cell_id` they came
-  from; a binding is live only while its cell still owns the name (and, for an import
-  alias, while the cell still declares it as an import);
-* before every execution the runtime is synchronized with the document: names that
-  lost their owner (or change between value and import) are removed, and only then is
-  the target cell compiled and executed.
+  binding-only pass that does not resolve names or run the language checks;
+* declarations are fresh bindings: a cell never reads the old value of a name it
+  declares.  A new cell cannot declare a name that another executed cell already owns;
+  re-executing the owning cell is allowed and replaces its record as a whole;
+* a successful execution removes the owning cell's old names that its new code no
+  longer declares and adds the new ones.  A failed or interrupted execution leaves the
+  runtime exactly as it was.  Deleting a cell from the notebook does not remove its
+  names: only re-executing the owning cell (or restarting the kernel) does.
 
 The language itself (syntax, values, scopes, branches, functions, imports) is in
 `spec.md`; cells only add the ownership and freshness rules on top of it.
@@ -77,6 +81,13 @@ class Cell:
 
 
 def read_cells(path: str | None) -> tuple[Cell, ...]:
+    """The code cells of the saved notebook.
+
+    Cells that were never executed are not semantically important, so this check is
+    deliberately weak: it only requires a readable notebook with a code-cell list.
+    Missing or duplicate ids are a problem only for a cell that actually has to be
+    identified by its code (see `NotebookSession._target_id`).
+    """
     if not path:
         raise EelError("notebook path is not configured")
     try:
@@ -109,37 +120,14 @@ def read_cells(path: str | None) -> tuple[Cell, ...]:
     if not cells:
         raise EelError("notebook has no code cells")
 
-    missing = [cell.ordinal for cell in cells if not cell.id]
-    duplicates: dict[str, list[int]] = {}
-    for cell in cells:
-        if cell.id:
-            duplicates.setdefault(cell.id, []).append(cell.ordinal)
-    duplicate_descriptions = [
-        f"duplicate cell id {cell_id!r} in cells {_ordinals(ordinals)}"
-        for cell_id, ordinals in duplicates.items()
-        if len(ordinals) > 1
-    ]
-    problems = []
-    if missing:
-        plural = "cells" if len(missing) > 1 else "cell"
-        problems.append(f"code {plural} {_ordinals(missing)} have no id" if len(missing) > 1
-                        else f"code cell {missing[0]} has no id")
-    problems.extend(duplicate_descriptions)
-    if problems:
-        raise EelError("invalid notebook: " + "; ".join(problems))
     return tuple(cells)
 
 
-def _ordinals(ordinals: list[int]) -> str:
-    if len(ordinals) <= 1:
-        return str(ordinals[0]) if ordinals else ""
-    if len(ordinals) == 2:
-        return f"{ordinals[0]} and {ordinals[1]}"
-    return ", ".join(str(n) for n in ordinals[:-1]) + f" and {ordinals[-1]}"
-
-
 def _cell_list(cells) -> str:
-    parts = [f"cell {cell.ordinal} (id {cell.id})" for cell in cells]
+    parts = [
+        f"cell {cell.ordinal} (id {cell.id})" if cell.id else f"cell {cell.ordinal} (no id)"
+        for cell in cells
+    ]
     if len(parts) <= 1:
         return parts[0] if parts else ""
     if len(parts) == 2:
@@ -291,7 +279,7 @@ def _parse_for_scan(source: str) -> ast.Module:
         text, timeouts = frontend.rewrite_timeout_expressions(text, "cell")
     except EelError:
         # an invalid Timeout expression is a language error of that cell, not a
-        # syntax error of the document
+        # syntax error for the binding-only scan
         timeouts = {}
     text = frontend.rewrite_pattern_assignments(text)
     text = frontend.rewrite_positive_pattern_numbers(text)
@@ -315,25 +303,7 @@ def scan_declarations(source: str) -> DeclarationScan:
     return DeclarationScan(frozenset(bound), frozenset(imports))
 
 
-# ---- document state and runtime state ----------------------------------------------
-
-
-class Document:
-    def __init__(self, cells: tuple[Cell, ...], scans: dict[str, DeclarationScan],
-                 owners: dict[str, str]):
-        self.cells = cells
-        self.scans = scans
-        self.owners = owners
-
-    def is_import(self, cell_id: str, name: str) -> bool:
-        scan = self.scans.get(cell_id)
-        return scan is not None and name in scan.imports
-
-    def cell_by_id(self, cell_id: str) -> Cell | None:
-        for cell in self.cells:
-            if cell.id == cell_id:
-                return cell
-        return None
+# ---- runtime state -----------------------------------------------------------------
 
 
 class RuntimeBinding:
@@ -362,17 +332,25 @@ class CompiledCell:
 
 
 class PreparedCell:
-    __slots__ = ("document", "removals", "target")
+    __slots__ = ("declarations", "removals", "source", "target")
 
-    def __init__(self, document: Document, target: Cell, removals: list[str]):
-        self.document = document
+    def __init__(self, target: str, source: str, scan: DeclarationScan,
+                 removals: list[str]):
         self.target = target
-        #: Value bindings the synchronization removed; the REPL must drop them too.
+        self.source = source
+        self.declarations = scan.names
+        #: Old value bindings of the target that its new code no longer declares as
+        #: values.  The REPL drops them only after the execution succeeds.
         self.removals = removals
 
 
 class NotebookSession:
-    """The document and runtime state of one notebook kernel."""
+    """The runtime state of one notebook kernel.
+
+    The document is used only to resolve a target `cell_id` when the frontend did not
+    send one.  Everything about names, owners and their values is kept here and is
+    changed only by successful executions.
+    """
 
     def __init__(self, notebook: str | None = None):
         self.notebook = notebook
@@ -380,6 +358,9 @@ class NotebookSession:
         self.values: dict[str, RuntimeBinding] = {}
         #: name -> RuntimeBinding for import aliases.
         self.imports: dict[str, RuntimeBinding] = {}
+        #: cell_id -> execution_count of its last run (successful or not).  This is the
+        #: user-facing cell number in diagnostics, like Jupyter's In [n].
+        self.numbers: dict[str, int] = {}
         self._scan_cache: dict[str, DeclarationScan | EelError] = {}
 
     @property
@@ -412,138 +393,103 @@ class NotebookSession:
     def _read_cells(self) -> tuple[Cell, ...]:
         return read_cells(self.notebook_path())
 
-    def _scan(self, cell: Cell) -> DeclarationScan:
-        cached = self._scan_cache.get(cell.source)
+    def _scan(self, source: str) -> DeclarationScan:
+        cached = self._scan_cache.get(source)
         if isinstance(cached, DeclarationScan):
             return cached
         if isinstance(cached, EelError):
-            raise EelError(
-                f"in cell {cell.ordinal} (id {cell.id}): {cached.message}", cached.line
-            )
+            raise cached
         try:
             with nesting_limit("cell"):
-                scan = scan_declarations(cell.source)
+                scan = scan_declarations(source)
         except EelError as exc:
-            self._scan_cache[cell.source] = exc
-            raise EelError(
-                f"in cell {cell.ordinal} (id {cell.id}): {exc.message}", exc.line
-            ) from exc
-        self._scan_cache[cell.source] = scan
+            self._scan_cache[source] = exc
+            raise
+        self._scan_cache[source] = scan
         return scan
 
-    def _document(self) -> Document:
+    def _target_id(self, code: str, cell_id: str | None) -> str:
+        if cell_id is not None:
+            # The frontend knows the cell identity; the saved document is irrelevant
+            # (the cell may be unsaved, edited or even no longer in the notebook).
+            return cell_id
         cells = self._read_cells()
-        scans: dict[str, DeclarationScan] = {}
-        for cell in cells:
-            scans[cell.id] = self._scan(cell)
+        matches = [cell for cell in cells if same_code(cell.source, code)]
+        if not matches:
+            raise EelError(
+                "cannot identify the executed cell: no code cell has the executed "
+                "source; pass the cell id or save the notebook"
+            )
+        if len(matches) > 1:
+            raise EelError(
+                f"cannot identify the executed cell: {_cell_list(matches)} have the "
+                "same source"
+            )
+        target = matches[0]
+        if not target.id:
+            raise EelError(
+                f"executed cell (code cell {target.ordinal}) has no id"
+            )
+        return target.id
 
-        by_name: dict[str, list[Cell]] = {}
-        for cell in cells:
-            for name in scans[cell.id].names:
-                by_name.setdefault(name, []).append(cell)
-        conflicts = [
-            (name, group) for name, group in sorted(by_name.items()) if len(group) > 1
-        ]
+    # --- the checks before an execution ---
+
+    def prepare(self, code: str, cell_id: str | None,
+                execution_count: int) -> PreparedCell:
+        target = self._target_id(code, cell_id)
+        self.numbers[target] = execution_count
+        scan = self._scan(code)
+        conflicts = []
+        for name in sorted(scan.names):
+            binding = self.values.get(name) or self.imports.get(name)
+            if binding is not None and binding.origin != target:
+                conflicts.append((name, binding))
         if conflicts:
-            messages = [
-                f"name {name!r} is declared in {_cell_list(group)}"
-                for name, group in conflicts
-            ]
-            raise EelError("; ".join(messages))
-        owners = {
-            name: group[0].id for name, group in by_name.items()
+            raise EelError("; ".join(
+                f"name {name!r} is already defined in cell "
+                f"{self.numbers.get(binding.origin, 0)} "
+                f"(id {binding.origin})"
+                for name, binding in conflicts
+            ))
+        old_values = {
+            name for name, binding in self.values.items() if binding.origin == target
         }
-        return Document(cells, scans, owners)
-
-    # --- the synchronization steps before an execution ---
-
-    def prepare(self, code: str, cell_id: str | None) -> PreparedCell:
-        document = self._document()
-        target = _identify(document, code, cell_id)
-        removals = self._prune(document)
-        return PreparedCell(document, target, removals)
-
-    def _prune(self, document: Document) -> list[str]:
-        removed_values: list[str] = []
-        for name, binding in list(self.values.items()):
-            owner = document.owners.get(name)
-            if (
-                owner is None
-                or owner != binding.origin
-                or document.is_import(owner, name)
-            ):
-                del self.values[name]
-                removed_values.append(name)
-        for name, binding in list(self.imports.items()):
-            owner = document.owners.get(name)
-            if (
-                owner is None
-                or owner != binding.origin
-                or not document.is_import(owner, name)
-            ):
-                del self.imports[name]
-        return sorted(removed_values)
+        new_values = scan.names - scan.imports
+        removals = sorted(name for name in old_values if name not in new_values)
+        return PreparedCell(target, code, scan, removals)
 
     # --- compilation and commit ---
 
     def compile(self, prepared: PreparedCell) -> CompiledCell:
         target = prepared.target
-        declarations = prepared.document.scans[target.id].names
         live_values = {
             name: binding for name, binding in self.values.items()
-            if name not in declarations
+            if binding.origin != target
         }
         live_imports = {
             name: binding.entry for name, binding in self.imports.items()
-            if name not in declarations and binding.entry is not None
+            if binding.origin != target and binding.entry is not None
         }
         return compile_cell(
-            target.source, declarations, live_values, live_imports
+            prepared.source, prepared.declarations, live_values, live_imports
         )
 
     def commit(self, prepared: PreparedCell, compiled: CompiledCell) -> None:
-        origin = prepared.target.id
+        origin = prepared.target
+        for name, binding in list(self.values.items()):
+            if binding.origin == origin:
+                del self.values[name]
+        for name, binding in list(self.imports.items()):
+            if binding.origin == origin:
+                del self.imports[name]
         for name in compiled.declarations:
             own_import = compiled.imports.get(name)
             if own_import is not None:
-                self.values.pop(name, None)
                 self.imports[name] = RuntimeBinding(origin, entry=own_import)
             else:
-                self.imports.pop(name, None)
                 self.values[name] = RuntimeBinding(
                     origin, arity=compiled.fun_arities.get(name)
                 )
-
-
-def _identify(document: Document, code: str, cell_id: str | None) -> Cell:
-    # The kernel reads the saved notebook only: an edited or new cell that was not saved
-    # yet is the everyday case of both errors (cells-spec.md §1.1).
-    save_first = "; save the notebook before running the cell"
-    if cell_id is not None:
-        target = document.cell_by_id(cell_id)
-        if target is None:
-            raise EelError(
-                f"executed cell is not in the saved notebook (cell id {cell_id!r})"
-                + save_first
-            )
-        if not same_code(target.source, code):
-            raise EelError(
-                f"executed cell is not in the saved notebook: the saved source of "
-                f"cell {target.ordinal} (id {target.id}) does not match the executed code"
-                + save_first
-            )
-        return target
-    matches = [cell for cell in document.cells if same_code(cell.source, code)]
-    if not matches:
-        raise EelError(
-            "cannot identify the executed cell: no code cell has the executed source"
-            + save_first
-        )
-    if len(matches) > 1:
-        raise EelError(
-            f"cannot identify the executed cell: {_cell_list(matches)} have the same source"
-        )
-    return matches[0]
 
 
 # ---- compiling one cell against the live runtime -----------------------------------

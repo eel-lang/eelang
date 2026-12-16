@@ -10,7 +10,7 @@ of the session, the old value is not passed into the cell and the new function r
 it when the cell succeeds.  Imports are compile-time aliases and are merged into the
 session.
 
-The notebook kernel and its document/ownership model are in ``notebook.py`` (see
+The notebook kernel and its runtime/ownership model are in ``notebook.py`` (see
 ``cells-spec.md``); this module is kept as the separate shell mode, unchanged by that
 model.
 """

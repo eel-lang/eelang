@@ -20,15 +20,17 @@ from .errors import EelError
 
 
 class Runner:
-    """A notebook session: the saved `.ipynb` plus one persistent Erlang REPL.
+    """A notebook session: the executed cells' runtime plus one persistent Erlang REPL.
 
-    One `Runner` holds the notebook's document/runtime state (`NotebookSession`) and
+    One `Runner` holds the runtime state of the executed cells (`NotebookSession`) and
     the Erlang process (`ErlangRepl`). A cell returns (status, printed, value): status
     is "ok" or "error"; `printed` is what the cell printed; `value` is the cell's value
     in eel display form ("" when there is nothing to show).
 
     `notebook` is the launcher's explicit path; `EEL_NOTEBOOK` has priority over it and
-    `JPY_SESSION_NAME` is the fallback (see `cells-spec.md` §3.1).
+    `JPY_SESSION_NAME` is the fallback (see `cells-spec.md` §3.1). The saved notebook
+    is read only when a cell has to be identified by its code: the frontend's `cellId`
+    is enough to execute a cell that was not saved yet.
     """
 
     def __init__(self, notebook: str | None = None):
@@ -37,34 +39,41 @@ class Runner:
 
         self.session = NotebookSession(notebook)
         self.repl = ErlangRepl()
+        #: The last execution number this Runner saw.  The kernel passes its own
+        #: ipykernel `execution_count`; standalone users get a Jupyter-like counter.
+        self.execution_count = 0
 
-    def run(self, code: str, cell_id: str | None = None) -> tuple[str, str, str]:
-        return self._run(code, cell_id, debug=None)
+    def run(self, code: str, cell_id: str | None = None, *,
+            execution_count: int | None = None) -> tuple[str, str, str]:
+        return self._run(code, cell_id, execution_count, debug=None)
 
     def run_debug(
-        self, code: str, cell, bridge, cell_id: str | None = None
+        self, code: str, cell, bridge, cell_id: str | None = None, *,
+        execution_count: int | None = None,
     ) -> tuple[str, str, str]:
         """The debug path: compile the cell into a fresh module (its module loads),
         apply the breakpoint the debugger recorded for it, then run it."""
-        return self._run(code, cell_id, debug=(cell, bridge))
+        return self._run(code, cell_id, execution_count, debug=(cell, bridge))
 
-    def _run(self, code: str, cell_id: str | None, debug) -> tuple[str, str, str]:
+    def _number(self, execution_count: int | None) -> int:
+        if execution_count is None:
+            self.execution_count += 1
+            return self.execution_count
+        self.execution_count = execution_count
+        return execution_count
+
+    def _run(self, code: str, cell_id: str | None, execution_count: int | None,
+             debug) -> tuple[str, str, str]:
         from .session import error_text
 
+        number = self._number(execution_count)
         try:
-            prepared = self.session.prepare(code, cell_id)
+            prepared = self.session.prepare(code, cell_id, number)
         except EelError as exc:
             return "error", "", error_text(exc)
         except SyntaxError as exc:
             return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
 
-        # Synchronization removals are part of the document sync: they stay in force
-        # even if compilation or execution of the target then fails.
-        if prepared.removals:
-            try:
-                self.repl.drop_bindings(prepared.removals)
-            except (EelError, RuntimeError) as exc:
-                return "error", "", f"eel runtime error: {exc}"
         try:
             compiled = self.session.compile(prepared)
         except EelError as exc:
@@ -74,6 +83,10 @@ class Runner:
 
         if not compiled.forms:
             # empty cell or imports only: nothing to run, but its imports are fixed
+            try:
+                self._drop_removals(prepared)
+            except (EelError, RuntimeError) as exc:
+                return "error", "", f"eel runtime error: {exc}"
             self.session.commit(prepared, compiled)
             return "ok", "", ""
 
@@ -105,13 +118,25 @@ class Runner:
             status, printed, value = self._eval(lambda: self.repl.run_cell(n))
 
         if status == "error":
-            # nothing is fixed; the REPL also kept its old bindings, and the
-            # synchronization removals already made in `prepare` stay in force
+            # nothing is fixed: the REPL keeps the old bindings of this cell too
             return status, printed, value
+        try:
+            self._drop_removals(prepared)
+        except (EelError, RuntimeError) as exc:
+            return "error", "", f"eel runtime error: {exc}"
         self.session.commit(prepared, compiled)
         if compiled.only_definitions or value == "nil":
             value = ""
         return "ok", printed, value
+
+    def _drop_removals(self, prepared) -> None:
+        """Remove the old bindings the cell's new code no longer declares as values.
+
+        Called only after a successful execution: a failed cell leaves its previous
+        record and bindings untouched.
+        """
+        if prepared.removals:
+            self.repl.drop_bindings(prepared.removals)
 
     def _eval(self, evaluate) -> tuple[str, str, str]:
         out = io.StringIO()
@@ -230,9 +255,12 @@ def _kernel_class():
             )
             if cell is not None:
                 return self.runner.run_debug(
-                    code, cell, self.debug_bridge, cell_id=cell_id
+                    code, cell, self.debug_bridge, cell_id=cell_id,
+                    execution_count=self.execution_count,
                 )
-            return self.runner.run(code, cell_id=cell_id)
+            return self.runner.run(
+                code, cell_id=cell_id, execution_count=self.execution_count
+            )
 
         async def do_debug_request(self, msg):
             """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.

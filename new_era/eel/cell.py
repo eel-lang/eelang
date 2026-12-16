@@ -3,7 +3,7 @@
 A cell is the body of a function whose parameters are the session names it mentions and
 whose successful result is ``{eel_cell, Value, [{Name, Value}, …]}``: only the names a
 cell binds on every path are exported.  :mod:`eel.session` (the notebook-less shell) and
-:mod:`eel.notebook` (the notebook kernel's document and ownership model) decide which
+:mod:`eel.notebook` (the notebook kernel's runtime and ownership model) decide which
 names are parameters and which are exported; this module turns that decision into the
 form the persistent Erlang REPL evaluates (see ``repl.escript``).
 """

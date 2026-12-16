@@ -123,7 +123,10 @@ class ErlangRepl:
         return self._parse_reply(line)
 
     def drop_bindings(self, names) -> None:
-        """Delete variable bindings by name from the session (document sync).
+        """Delete variable bindings by name from the session.
+
+        Used after a successful re-execution of a cell for its old names that the new
+        code no longer declares as values.
 
         A binding is stored under its Erlang variable name (`x` is `X`, as in the cell
         forms that export it), so that is the name to remove.

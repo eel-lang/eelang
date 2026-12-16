@@ -159,7 +159,7 @@ def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
     kernel.iopub_socket = None
     kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
 
-    def broken_run(code, cell_id=None):
+    def broken_run(code, cell_id=None, *, execution_count=None):
         raise RuntimeError("repl process exited")
 
     kernel.runner = SimpleNamespace(run=broken_run)
@@ -171,12 +171,41 @@ def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
     assert ("stream", {"name": "stderr", "text": reply["evalue"] + "\n"}) in sent
 
     # the kernel itself is alive: the next cell goes the usual way
-    kernel.runner = SimpleNamespace(run=lambda code, cell_id=None: ("ok", "", "2"))
+    kernel.runner = SimpleNamespace(
+        run=lambda code, cell_id=None, *, execution_count=None: ("ok", "", "2")
+    )
     sent.clear()
     assert kernel.do_execute("1 + 1", silent=False) == {
         "status": "ok", "execution_count": 5, "payload": [], "user_expressions": {}}
     assert ("execute_result", {"execution_count": 5, "data": {"text/plain": "2"},
                                "metadata": {}}) in sent
+
+
+def test_the_kernel_passes_its_execution_number_to_the_runner():
+    pytest.importorskip("ipykernel")
+    import logging
+    from types import SimpleNamespace
+
+    from eel.kernel import _kernel_class
+
+    kernel_class = _kernel_class()
+    kernel = kernel_class.__new__(kernel_class)
+    kernel.execution_count = 17
+    kernel.log = logging.getLogger("eel.test.kernel")
+    kernel.log.disabled = True
+    kernel.send_response = lambda socket, kind, content: None
+    kernel.iopub_socket = None
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+    seen = []
+
+    def run(code, cell_id=None, *, execution_count=None):
+        seen.append(execution_count)
+        return "ok", "", "2"
+
+    kernel.runner = SimpleNamespace(run=run)
+    reply = kernel.do_execute("1 + 1", silent=False)
+    assert reply["status"] == "ok"
+    assert seen == [17]
 
 
 @needs_erl

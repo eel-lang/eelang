@@ -39,12 +39,16 @@ differently, and what eel does not have:
   variable, parameter or nested `def`), `Module.function` or a call of them, checked for
   arity/existence where it is known;
 - Jupyter notebooks run by the eel kernel follow [cells-spec.md](../new_era/cells-spec.md):
-  the kernel reads the saved `.ipynb` (save the notebook before running a cell), a cell sees
-  every successfully executed cell regardless of position, and declarations (definitely-bound
-  names, `def`s, import aliases) are unique among the current cells; a cell cannot read the
-  old value of a name it declares (`x = x + 1` is a compile error), so a `def` in another cell
-  is an ownership conflict rather than a replacement (and a `def` inside a branch cannot
-  replace a binding either);
+  the successfully executed cells in the runtime are the source of truth, so a cell sees
+  every successfully executed cell regardless of position and unexecuted cells of the
+  document do not matter. With a cell id the executed code is used without reading the
+  saved `.ipynb`; without one the target is identified by exact code match in the saved
+  notebook. Declarations (definitely-bound names, `def`s, import aliases) are owned by one
+  executed cell: a new cell cannot redeclare a name held by another executed cell, while
+  re-executing the owning cell replaces its names after success. Editing or deleting a cell
+  without executing it does not remove its runtime names. A cell cannot read the old value
+  of a name it declares (`x = x + 1` is a compile error); a `def` inside a branch cannot
+  replace a binding either;
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
   builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;

@@ -11,14 +11,22 @@ modules, `eel_rt` runtime). See `spec.md`.
 
 Cells and the Jupyter kernel are the second stage:
 
-- the cell and kernel model is specified in [cells-spec.md](cells-spec.md): a cell sees
-  all successfully executed code regardless of position; declarations are unique among
-  the current cells and contain only names exported on every path (variables, functions,
-  import aliases); a cell cannot read the old value of a name it declares; the kernel
-  reads the saved `.ipynb`; cell numbers are Jupyter execution counts, not identities;
-- the kernel reads the saved notebook each time: save the notebook before running a
-  cell. The notebook path comes from `EEL_NOTEBOOK`, the launcher's explicit path, or
-  jupyter_server's `JPY_SESSION_NAME` fallback; the kernel never writes the `.ipynb`;
+- the cell and kernel model is specified in [cells-spec.md](cells-spec.md): the
+  successfully executed cells in the runtime are the source of truth, not unexecuted
+  cells of the document. A cell sees all successfully executed cells regardless of
+  position; declarations contain only names exported on every path (variables, functions,
+  import aliases); a new cell cannot declare a name held by another executed cell, while
+  re-executing the owning cell replaces its names after success; a cell cannot read the
+  old value of a name it declares; cell numbers are Jupyter execution counts, not
+  identities;
+- with a frontend `cellId` the executed code is used as-is and the saved `.ipynb` is not
+  read. Without `cellId` (nbclient) the target is identified by an exact code match in
+  the saved notebook. The notebook path comes from `EEL_NOTEBOOK`, the launcher's
+  explicit path, or jupyter_server's `JPY_SESSION_NAME` fallback; the kernel never writes
+  the `.ipynb`;
+- editing a cell without executing it, or deleting it from the notebook, does not remove
+  its runtime names; a failed or interrupted run leaves the runtime unchanged. Only a
+  successful re-execution of the owning cell (or a kernel restart) removes names;
 - cells are not reactive: there is no dependency graph, re-execution or stale marker.
   Values computed from an old name stay stale until their own cell is run again, and a
   function or process keeps the values and code version it was created with when the

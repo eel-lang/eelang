@@ -18,6 +18,9 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Software Development :: Compilers",
 ]
+dependencies = [
+    "ipykernel>=7.4.0",
+]
 
 [project.urls]
 Repository = "https://github.com/eel-lang/eelang"
