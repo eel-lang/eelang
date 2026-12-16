@@ -217,8 +217,7 @@ xs.map(<span class="k">lambda</span> x: x * x)</pre>
       <article class="jp-note">
         <span class="idx">01</span>
         <h3>The kernel</h3>
-          <p class="sub">one command, standard Jupyter protocol</p>
-          <p class="desc"><code>python -m eel install-kernel</code> registers the Eel kernelspec; <code>--prefix ENV</code> installs it into a specific environment. To the front end the kernel advertises Python, so highlighting, completion and the LSP keep working; execution goes through Eel and results are printed as Erlang terms.</p>
+          <pre class="jp-cmd">python -m eel install-kernel [--prefix ENV]</pre>
       </article>
       <article class="jp-note">
         <span class="idx">02</span>

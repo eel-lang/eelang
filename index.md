@@ -143,11 +143,10 @@ match (Ok, 21):
 _Cells are compiled and run on demand; the saved notebook is never the source of truth._
 
 ### The kernel
-_one command, standard Jupyter protocol_
 
-`python -m eel install-kernel` registers the Eel kernelspec; `--prefix ENV` installs it into a
-specific environment. To the front end the kernel advertises Python, so highlighting, completion
-and the LSP keep working; execution goes through Eel and results are printed as Erlang terms.
+```sh
+python -m eel install-kernel [--prefix ENV]
+```
 
 ### The executed workspace
 _not the saved document_

@@ -469,11 +469,15 @@ def render_jupyter(title: str, blocks) -> str:
             for b in body
             if b[0] == "p" and not (b[1].startswith("_") and b[1].endswith("_"))
         ]
+        code = next((b for b in body if b[0] == "code"), None)
         points = next((b[1] for b in body if b[0] == "list"), "")
         sub_html = f'\n          <p class="sub">{inline(sub)}</p>' if sub else ""
         paragraphs_html = "".join(
             f'\n          <p class="desc">{inline(paragraph)}</p>'
             for paragraph in paragraphs
+        )
+        code_html = (
+            f'\n          <pre class="jp-cmd">{html.escape(code[1])}</pre>' if code else ""
         )
         list_html = ""
         if points:
@@ -486,7 +490,7 @@ def render_jupyter(title: str, blocks) -> str:
         notes.append(
             f"""      <article class="jp-note">
         <span class="idx">{position:02d}</span>
-        <h3>{html.escape(name)}</h3>{sub_html}{paragraphs_html}{list_html}
+        <h3>{html.escape(name)}</h3>{sub_html}{paragraphs_html}{code_html}{list_html}
       </article>"""
         )
 
