@@ -11,8 +11,8 @@ Conventions used in the Markdown (also documented at the top of index.md):
 
 - `_text_` inside a heading (H1/H2) is rendered as the grey highlight.
 - `<br>` in a heading forces a line break.
-- `###` blocks fill the current section: a trait square, a syntax tab, a stdlib tile,
-  a Jupyter card or a plus/minus item, depending on which H2 they follow.
+- `###` blocks fill the current section: a trait square, a stdlib tile or a Jupyter
+  card, depending on which H2 they follow.
 - The first line after a `###` block, when italic, is its caption.
 - A ```notebook block is a sequence of cells split on `---`; lines after `=>` are the
   cell's output.
@@ -29,20 +29,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 SOURCE = ROOT / "index.md"
 TARGET = ROOT / "index.html"
 
-SECTION_IDS = {
-    "traits": "traits",
-    "syntax": "syntax",
-    "stdlib": "stdlib",
-    "jupyter": "jupyter",
-    "tradeoffs": "alpha",
-}
-FOOTER_LABELS = {
-    "traits": "Traits",
-    "syntax": "Syntax",
-    "stdlib": "Stdlib",
-    "jupyter": "Jupyter",
-    "tradeoffs": "Alpha",
-}
+SECTION_IDS = {"traits": "traits", "stdlib": "stdlib", "jupyter": "jupyter"}
+FOOTER_LABELS = {"traits": "Traits", "stdlib": "Stdlib", "jupyter": "Jupyter"}
 
 PY_KEYWORDS = (
     "def|match|case|class|for|in|from|import|as|lambda|return|not|and|or|if|else|"
@@ -220,6 +208,14 @@ def render_hero(hero, meta) -> str:
     sub = next((p for p in paragraphs if not p.startswith("Built on:") and not p.startswith("[")), "")
     built_on = next((p for p in paragraphs if p.startswith("Built on:")), "")
     link = next((p for p in paragraphs if p.startswith("[")), "")
+    link_html = ""
+    if link:
+        match = re.match(r"\[([^\]]+)\]\(([^)]+)\)", link)
+        if match:
+            link_html = (
+                f'<a class="after-link" href="{html.escape(match.group(2))}">'
+                f"{inline(match.group(1))}</a>"
+            )
 
     examples = []
     index = 0
@@ -258,8 +254,7 @@ def render_hero(hero, meta) -> str:
       <h1>{heading(title)}</h1>
       <p class="hero-sub">{inline(sub)}</p>
 
-      <a class="after-link" href="#syntax">{inline(link[1:link.index(']')])}</a>
-
+{link_html}
 {render_marks(built_on)}
     </div>
 
@@ -349,52 +344,6 @@ def render_squares(title: str, blocks) -> str:
 
     <div class="squares">
 {"\n".join(tiles)}
-    </div>
-  </section>
-"""
-
-
-def render_syntax(title: str, blocks) -> str:
-    preamble, chunks = split_blocks(blocks)
-    intro = next((b[1] for b in preamble if b[0] == "p"), "")
-    tabs = []
-    panels = []
-    for position, (heading_text, body) in enumerate(chunks):
-        name, _, filename = heading_text.partition(" · ")
-        desc = next((b[1] for b in body if b[0] == "p"), "")
-        code = next((b for b in body if b[0] == "code"), None)
-        tab_id = f"tab-{re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')}"
-        panel_id = f"syn-{re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')}"
-        active = position == 0
-        tabs.append(
-            f'<button class="api-tab" id="{tab_id}" role="tab" aria-selected="{"true" if active else "false"}" '
-            f'aria-controls="{panel_id}"{" tabindex=\"-1\"" if not active else ""} type="button">'
-            f'<span class="dot" aria-hidden="true"></span>{html.escape(name)}</button>'
-        )
-        panels.append(
-            f"""        <div class="api-panel" id="{panel_id}" role="tabpanel" aria-labelledby="{tab_id}"{" hidden" if not active else ""}>
-          <div class="api-head">
-            <p>{inline(desc)}</p>
-            <span class="api-file">{html.escape(filename)}</span>
-          </div>
-<pre>{code_html(code[1], "python") if code else ""}</pre>
-        </div>"""
-        )
-    return f"""  <!-- SYNTAX -->
-  <section id="{SECTION_IDS['syntax']}">
-    <div class="big-head">
-      <h2>{heading(title)}</h2>
-      <p>{inline(intro)}</p>
-    </div>
-
-    <div class="syntax" data-tabs>
-      <div class="api-tabs" role="tablist" aria-label="Syntax examples" aria-orientation="vertical">
-        {"\n        ".join(tabs)}
-      </div>
-
-      <div class="api-panels">
-{"".join(panels)}
-      </div>
     </div>
   </section>
 """
@@ -562,47 +511,6 @@ def render_jupyter(title: str, blocks) -> str:
 """
 
 
-def render_tradeoffs(title: str, blocks) -> str:
-    preamble, chunks = split_blocks(blocks)
-    intro = next((b[1] for b in preamble if b[0] == "p"), "")
-    columns = []
-    for name, body in chunks:
-        kind = "plus" if name.lower().startswith("plus") else "minus"
-        mark = "+" if kind == "plus" else "−"
-        items = []
-        for item in next((b[1] for b in body if b[0] == "list"), "").split("\n"):
-            if not item:
-                continue
-            strong, _, rest = item.partition(" — ")
-            detail = f"\n              <small>{inline(rest)}</small>" if rest else ""
-            items.append(
-                f"""          <li>
-            <span class="mark" aria-hidden="true">{mark}</span>
-            <span>{inline(strong)}{detail}</span>
-          </li>"""
-            )
-        columns.append(
-            f"""      <div class="tradeoff {kind}">
-        <h3 class="tradeoff-label">{html.escape(name.lower())}</h3>
-        <ul>
-{chr(10).join(items)}
-        </ul>
-      </div>"""
-        )
-    return f"""  <!-- EARLY ALPHA -->
-  <section id="{SECTION_IDS['tradeoffs']}">
-    <div class="big-head">
-      <h2>{heading(title)}</h2>
-      <p>{inline(intro)}</p>
-    </div>
-
-    <div class="tradeoffs">
-{"\n".join(columns)}
-    </div>
-  </section>
-"""
-
-
 def render_footer(meta) -> str:
     line = meta.get("footer", "")
     brand, _, rest = line.partition(" · ")
@@ -624,13 +532,7 @@ def render_footer(meta) -> str:
 
 
 def render(meta, hero, sections) -> str:
-    renderers = [
-        render_squares,
-        render_syntax,
-        render_stdlib,
-        render_jupyter,
-        render_tradeoffs,
-    ]
+    renderers = [render_squares, render_stdlib, render_jupyter]
     if len(sections) != len(renderers):
         raise SystemExit(f"expected {len(renderers)} H2 sections, found {len(sections)}")
 

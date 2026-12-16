@@ -94,7 +94,7 @@
   /* ---------- reveal on scroll ---------- */
   if (!reduced && 'IntersectionObserver' in window) {
     var candidates = document.querySelectorAll(
-      '.big-head, .syntax, .stdlib, .jp, .tradeoffs, .square, .strip, .viewer'
+      '.big-head, .stdlib, .jp, .square, .strip, .viewer'
     );
     var observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {

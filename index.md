@@ -13,9 +13,8 @@ footer: Eel · Python syntax, Erlang semantics.
   Markup:
   - `_text_` in a heading (H1/H2) is the grey highlight.
   - `<br>` in a heading forces a line break.
-  - `###` fills the current section: a trait square, a syntax tab, a stdlib tile,
-    a Jupyter card, or a plus/minus item, depending on the H2 it follows.
-  - A fenced ```python block in a syntax tab becomes that tab's code panel.
+  - `###` fills the current section: a trait square, a stdlib tile or a Jupyter card.
+  - A fenced ```python block under a hero `###` becomes its code panel.
   - A fenced ```notebook block in the Jupyter section splits on `---` into cells
     and on `=>` into the cell's output.
   - A `#anchor` link points at a section id; footer links come from FOOTER_LABELS.
@@ -26,7 +25,7 @@ footer: Eel · Python syntax, Erlang semantics.
 Immutable variables, pattern matching, comprehensions and flat modules — written in the Python
 syntax you already know, compiled to Erlang abstract forms for the BEAM.
 
-[Read the syntax overview →](#syntax)
+[Explore the standard library →](#stdlib)
 
 ### fib.eel
 _compiled · one function with a match instead of Erlang's multiple clauses_
@@ -49,210 +48,65 @@ def fib(n):
 Python is the surface and Erlang is the model. Four traits follow from that pairing.
 
 ### 01 · Close to both Python and Erlang
-_Python syntax, immutable variables_
+_familiar syntax, immutable values_
 
-You still write Python's `def`, `match` and comprehensions, but variables are immutable, the
-Erlang way: one binding per name, no reassignment, no loops and no mutation. `x = 1` binds `x`; a
-later `x = 2` is a pattern match and fails with `badmatch` instead of assigning a new value.
+Eel wears Python's syntax and thinks like Erlang. Names are bound once and never reassigned, values
+are immutable, and state does not change under your feet; control flows through patterns and
+recursion rather than loops and mutation. The result is code that looks approachable and behaves
+predictably, even when many processes share the machine.
 
 ### 02 · PyCharm native (+Jupyter)
-_Python's IDE support, Eel's rules_
+_the IDE speaks Eel_
 
-The PyCharm plugin extends PyCharm's Python plugin rather than replacing an IDE: its parser,
-highlighting, navigation and completion stay, with Eel's rules added on top. `.eel` files are a
-language of their own, notebooks run by the Eel kernel are checked as Eel, and Debug Cell is
-bridged through Jupyter's debug protocol to `edb dap`.
+Editor support is part of the language, not an add-on: Eel extends the Python plugin inside PyCharm,
+so highlighting, navigation and completion feel native from the first file. The same understanding
+carries into Jupyter notebooks, and even cell-level debugging goes through the editor's own debug
+protocol. There is no second toolchain to learn.
 
 ### 03 · Great stdlib
-_methods without mutation_
+_methods without ceremony_
 
-Strings, lists, tuples and maps get OOP-style, non-mutating methods that compile down to Erlang.
-`s.strip()`, `m.get(key, default)`, `xs.map(f)` and `t.count(x)` belong to a deliberately closed
-surface: unknown methods and wrong arities are compile errors, not runtime surprises.
+The standard library is small, deliberate and pleasant to reach for: core values gain OOP-style
+methods that read naturally and never mutate their receiver. It is a closed, predictable surface,
+backed by the BEAM, and it refuses at compile time what it does not support.
 
 ### 04 · Optional static typing
 _types when you want them_
 
-Annotations are optional and never required: `x: int = 1` and
-`def add(a: int, b: int) -> int` are accepted. The compiler does not type-check them yet, so the
-same program builds with or without types; static checking is a future layer, not a prerequisite.
-
-## _Almost_ Python
-
-Every construct below is compiled, not interpreted: the compiler turns this Python into Erlang
-abstract forms. Pick a category and read the code.
-
-### Values · values.eel
-Numbers, floats, strings, atoms, booleans and `None`. Lists, tuples and dicts keep their Erlang shapes.
-
-```python
-def values():
-    (42, 1.5, "hi", 'ok', True, False, None)
-
-def collections():
-    ([1, 2, 3], (1, 2), {'a': 1}, {"b": 2})
-```
-
-### Operators · operators.eel
-Python semantics for `//`, `%`, `**` and `==`; `and` and `or` are lazy and return their operand.
-
-```python
-def ops():
-    (7 // 2, -7 // 2, -7 % 2, 2 ** 10, 1 == 1.0, "a" < "b")
-```
-
-### Control flow · control.eel
-As the last expression, `match` and `if` return their branch value — no target variable needed.
-
-```python
-def branch(n):
-    # last expression: the branch value is the result
-    match n:
-        case 1 | 2:
-            'one or two'
-        case big if big > 10:
-            'big'
-        case _:
-            'other'
-
-def compare(a, b):
-    # assigning works too, and reads the same
-    if a < b:
-        r = 'yes'
-    else:
-        r = 'no'
-    r
-```
-
-### Patterns · patterns.eel
-List patterns destructure with one trailing star, and `match` branches on shape.
-
-```python
-def head_tail(xs):
-    [head, *rest] = xs
-    (head, rest)
-
-def uncons(xs):
-    match xs:
-        case []:
-            None
-        case [h, *t]:
-            (h, t)
-```
-
-### Processes · processes.eel
-`match receive()` blocks for a message; `send` and recursion make the loop.
-
-```python
-def worker():
-    match receive():
-        case ('ping', reply_to):
-            send(reply_to, 'pong')
-            worker()
-        case 'stop':
-            'stopped'
-```
-
-### Functions · functions.eel
-`def`, `lambda` and closures — and arity is part of a function's identity.
-
-```python
-def twice(f, x):
-    f(f(x))
-
-def inc(n):
-    twice(lambda x: x + 1, n)
-```
-
-### Decorators · decorators.eel
-Applied once, like Python — a chain wraps from the inside out.
-
-```python
-def plus1(fn):
-    lambda x: fn(x) + 1
-
-@plus1
-@plus1
-def z(x):
-    x
-
-def run():
-    z(3)
-```
-
-### Type patterns · types.eel
-Runtime type checks in `match`: `int()`, `float()`, `str()`, `list()`, `dict()` and friends, plus or-patterns.
-
-```python
-def kind(value):
-    match value:
-        case int() | float():
-            'number'
-        case str():
-            'string'
-        case dict():
-            'map'
-        case []:
-            'empty list'
-        case [_, *rest]:
-            'non-empty list'
-        case _:
-            'something else'
-```
-
-### Comprehensions · comprehensions.eel
-Nested generators, filters, and dict comprehensions through `.items()`.
-
-```python
-def grid():
-    [x + y for x in [1, 2] for y in [10, 20]]
-
-def positives(xs):
-    [x for x in xs if x > 0]
-
-def doubled(m):
-    {k: v * 2 for k, v in m.items()}
-```
-
-### Modules · modules.eel
-Flat modules with canonical CapWords names. Call OTP directly, or import a function at the top level.
-
-```python
-from Lists import map
-
-def squares(xs):
-    map(lambda x: x * x, xs)
-
-def shifted(xs):
-    Lists.map(lambda x: x + 1, xs)
-```
+Types are welcome, never required. The language accepts type annotations today while the compiler
+leaves them alone; static checking is a future layer rather than a prerequisite, and code without a
+single annotation is a first-class citizen.
 
 ## OOP-styled _standard library_
 
 Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard
-library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. Unknown methods
-and wrong arities are compile errors.
+library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. The examples below
+are real Eel; unknown methods and wrong arities are compile errors.
 
 ### Strings
-- `s.startswith(prefix)` / `s.endswith(suffix)` — prefix and suffix tests
-- `s.lower()` / `s.upper()` — change case
-- `s.strip()` / `s.lstrip()` / `s.rstrip()` — trim whitespace
-- `s.split()` / `s.split(sep)` — split on whitespace or a separator
-- `s.splitlines()` — split into lines
-- `s.replace(old, new)` — replace every occurrence
-- `sep.join(parts)` — join strings into one
+- `"  Eel  ".strip().lower()` — trims the padding, then lowercases the result
+- `"one,two,three".split(",")` — splits a string into a list
+- `"-".join(["Eel", "on", "BEAM"])` — joins the parts with hyphens
+- `"hello".startswith("he")` — tests for a prefix; `endswith` checks the other end
+- `"mississippi".replace("ss", "SS")` — replaces every occurrence, not only the first
+- `"one\ntwo\r\nthree".splitlines()` — turns newline-separated text into a list of lines
 
 ### Maps
-- `m.get(key)` — value, or nil when the key is missing
-- `m.get(key, default)` — value, or the fallback
-- `m.keys()` / `m.values()` — keys or values as a list
-- `m.items()` — key-value pairs as a list
-- `m.map(f)` — new map with `f(key, value)` applied to every value
+- `{"a": 1, "b": 2}.get("b")` — returns 2
+- `{"a": 1}.get("missing", 0)` — returns the fallback instead of nil
+- `{"a": 1, "b": 2}.keys()` — returns the keys as a list
+- `{"a": 1, "b": 2}.values()` — returns the values as a list
+- `{"a": 1, "b": 2}.items()` — returns key-value pairs, ready for comprehensions
+- `{"a": 1, "b": 2}.map(lambda k, v: v * 10)` — builds a new map with every value scaled
 
 ### Lists and tuples
-- `xs.map(f)` — new list with `f` applied to every element
-- `xs.count(x)` — number of elements equal to `x`
-- `t.count(x)` — the same for tuples
+- `[1, 2, 3].map(lambda x: x * x)` — returns a new list of squares
+- `["eel", "beam"].map(lambda s: s.upper())` — runs a method on every element
+- `["a", "bb", "ccc"].map(lambda s: len(s))` — builtins work inside the lambda too
+- `[1, 2, 1].count(1)` — returns 2
+- `[1, 1.0, 1].count(1)` — also 2: counting compares terms exactly
+- `(Ok, Error, Ok).count(Ok)` — returns 2; tuples count but do not map
+- `[1, 2].map(lambda x: (x, x + 1))` — turns each item into a tuple
 
 ## Jupyter, _first-class._
 
@@ -299,15 +153,3 @@ The plugin treats `.eel` files and Eel notebook cells as Eel, keeping the Python
 highlighting, navigation and completion while adding Eel's checks. Debug Cell routes PyCharm's
 Jupyter debug requests to `edb dap`, so breakpoints and stepping work inside cells when `edb` is
 available.
-
-## This is an early alpha.<br>_100% vibe-coded._
-
-It compiles real modules and runs real notebooks today, however it is not something you put in
-production yet. Also, the code was written mostly with DeepSeek 4 Flash, in a vibe-coding loop.
-
-### Plus
-- **A small codebase you can fork** — the compiler is a handful of Python modules: read it in an
-  afternoon, fork it, and bend it to your own project.
-
-### Minus
-- **Everything else is a minus.**

@@ -37,8 +37,7 @@
       <h1>A <span class="muted">Python-shaped</span> language for the <span class="muted">BEAM</span>.</h1>
       <p class="hero-sub">Immutable variables, pattern matching, comprehensions and flat modules — written in the Python syntax you already know, compiled to Erlang abstract forms for the BEAM.</p>
 
-      <a class="after-link" href="#syntax">Read the syntax overview →</a>
-
+<a class="after-link" href="#stdlib">Explore the standard library →</a>
 
     </div>
 
@@ -76,226 +75,69 @@
       <article class="square">
         <span class="idx">01</span>
         <h3>Close to both Python and Erlang</h3>
-        <p class="sub">Python syntax, immutable variables</p>
-        <p class="desc">You still write Python&#x27;s <code>def</code>, <code>match</code> and comprehensions, but variables are immutable, the Erlang way: one binding per name, no reassignment, no loops and no mutation. <code>x = 1</code> binds <code>x</code>; a later <code>x = 2</code> is a pattern match and fails with <code>badmatch</code> instead of assigning a new value.</p>
+        <p class="sub">familiar syntax, immutable values</p>
+        <p class="desc">Eel wears Python&#x27;s syntax and thinks like Erlang. Names are bound once and never reassigned, values are immutable, and state does not change under your feet; control flows through patterns and recursion rather than loops and mutation. The result is code that looks approachable and behaves predictably, even when many processes share the machine.</p>
       </article>
       <article class="square">
         <span class="idx">02</span>
         <h3>PyCharm native (+Jupyter)</h3>
-        <p class="sub">Python&#x27;s IDE support, Eel&#x27;s rules</p>
-        <p class="desc">The PyCharm plugin extends PyCharm&#x27;s Python plugin rather than replacing an IDE: its parser, highlighting, navigation and completion stay, with Eel&#x27;s rules added on top. <code>.eel</code> files are a language of their own, notebooks run by the Eel kernel are checked as Eel, and Debug Cell is bridged through Jupyter&#x27;s debug protocol to <code>edb dap</code>.</p>
+        <p class="sub">the IDE speaks Eel</p>
+        <p class="desc">Editor support is part of the language, not an add-on: Eel extends the Python plugin inside PyCharm, so highlighting, navigation and completion feel native from the first file. The same understanding carries into Jupyter notebooks, and even cell-level debugging goes through the editor&#x27;s own debug protocol. There is no second toolchain to learn.</p>
       </article>
       <article class="square">
         <span class="idx">03</span>
         <h3>Great stdlib</h3>
-        <p class="sub">methods without mutation</p>
-        <p class="desc">Strings, lists, tuples and maps get OOP-style, non-mutating methods that compile down to Erlang. <code>s.strip()</code>, <code>m.get(key, default)</code>, <code>xs.map(f)</code> and <code>t.count(x)</code> belong to a deliberately closed surface: unknown methods and wrong arities are compile errors, not runtime surprises.</p>
+        <p class="sub">methods without ceremony</p>
+        <p class="desc">The standard library is small, deliberate and pleasant to reach for: core values gain OOP-style methods that read naturally and never mutate their receiver. It is a closed, predictable surface, backed by the BEAM, and it refuses at compile time what it does not support.</p>
       </article>
       <article class="square">
         <span class="idx">04</span>
         <h3>Optional static typing</h3>
         <p class="sub">types when you want them</p>
-        <p class="desc">Annotations are optional and never required: <code>x: int = 1</code> and <code>def add(a: int, b: int) -&gt; int</code> are accepted. The compiler does not type-check them yet, so the same program builds with or without types; static checking is a future layer, not a prerequisite.</p>
+        <p class="desc">Types are welcome, never required. The language accepts type annotations today while the compiler leaves them alone; static checking is a future layer rather than a prerequisite, and code without a single annotation is a first-class citizen.</p>
       </article>
-    </div>
-  </section>
-  <!-- SYNTAX -->
-  <section id="syntax">
-    <div class="big-head">
-      <h2><span class="muted">Almost</span> Python</h2>
-      <p>Every construct below is compiled, not interpreted: the compiler turns this Python into Erlang abstract forms. Pick a category and read the code.</p>
-    </div>
-
-    <div class="syntax" data-tabs>
-      <div class="api-tabs" role="tablist" aria-label="Syntax examples" aria-orientation="vertical">
-        <button class="api-tab" id="tab-values" role="tab" aria-selected="true" aria-controls="syn-values" type="button"><span class="dot" aria-hidden="true"></span>Values</button>
-        <button class="api-tab" id="tab-operators" role="tab" aria-selected="false" aria-controls="syn-operators" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Operators</button>
-        <button class="api-tab" id="tab-control-flow" role="tab" aria-selected="false" aria-controls="syn-control-flow" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Control flow</button>
-        <button class="api-tab" id="tab-patterns" role="tab" aria-selected="false" aria-controls="syn-patterns" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Patterns</button>
-        <button class="api-tab" id="tab-processes" role="tab" aria-selected="false" aria-controls="syn-processes" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Processes</button>
-        <button class="api-tab" id="tab-functions" role="tab" aria-selected="false" aria-controls="syn-functions" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Functions</button>
-        <button class="api-tab" id="tab-decorators" role="tab" aria-selected="false" aria-controls="syn-decorators" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Decorators</button>
-        <button class="api-tab" id="tab-type-patterns" role="tab" aria-selected="false" aria-controls="syn-type-patterns" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Type patterns</button>
-        <button class="api-tab" id="tab-comprehensions" role="tab" aria-selected="false" aria-controls="syn-comprehensions" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Comprehensions</button>
-        <button class="api-tab" id="tab-modules" role="tab" aria-selected="false" aria-controls="syn-modules" tabindex="-1" type="button"><span class="dot" aria-hidden="true"></span>Modules</button>
-      </div>
-
-      <div class="api-panels">
-        <div class="api-panel" id="syn-values" role="tabpanel" aria-labelledby="tab-values">
-          <div class="api-head">
-            <p>Numbers, floats, strings, atoms, booleans and <code>None</code>. Lists, tuples and dicts keep their Erlang shapes.</p>
-            <span class="api-file">values.eel</span>
-          </div>
-<pre><span class="k">def</span> values():
-    (<span class="n">42</span>, <span class="n">1.5</span>, <span class="s">&quot;hi&quot;</span>, <span class="s">&#x27;ok&#x27;</span>, <span class="k">True</span>, <span class="k">False</span>, <span class="k">None</span>)
-
-<span class="k">def</span> collections():
-    ([<span class="n">1</span>, <span class="n">2</span>, <span class="n">3</span>], (<span class="n">1</span>, <span class="n">2</span>), {<span class="s">&#x27;a&#x27;</span>: <span class="n">1</span>}, {<span class="s">&quot;b&quot;</span>: <span class="n">2</span>})</pre>
-        </div>        <div class="api-panel" id="syn-operators" role="tabpanel" aria-labelledby="tab-operators" hidden>
-          <div class="api-head">
-            <p>Python semantics for <code>//</code>, <code>%</code>, <code>**</code> and <code>==</code>; <code>and</code> and <code>or</code> are lazy and return their operand.</p>
-            <span class="api-file">operators.eel</span>
-          </div>
-<pre><span class="k">def</span> ops():
-    (<span class="n">7</span> // <span class="n">2</span>, -<span class="n">7</span> // <span class="n">2</span>, -<span class="n">7</span> % <span class="n">2</span>, <span class="n">2</span> ** <span class="n">10</span>, <span class="n">1</span> == <span class="n">1.0</span>, <span class="s">&quot;a&quot;</span> &lt; <span class="s">&quot;b&quot;</span>)</pre>
-        </div>        <div class="api-panel" id="syn-control-flow" role="tabpanel" aria-labelledby="tab-control-flow" hidden>
-          <div class="api-head">
-            <p>As the last expression, <code>match</code> and <code>if</code> return their branch value — no target variable needed.</p>
-            <span class="api-file">control.eel</span>
-          </div>
-<pre><span class="k">def</span> branch(n):
-    <span class="c"># last expression: the branch value is the result</span>
-    <span class="k">match</span> n:
-        <span class="k">case</span> <span class="n">1</span> | <span class="n">2</span>:
-            <span class="s">&#x27;one or two&#x27;</span>
-        <span class="k">case</span> big <span class="k">if</span> big &gt; <span class="n">10</span>:
-            <span class="s">&#x27;big&#x27;</span>
-        <span class="k">case</span> _:
-            <span class="s">&#x27;other&#x27;</span>
-
-<span class="k">def</span> compare(a, b):
-    <span class="c"># assigning works too, and reads the same</span>
-    <span class="k">if</span> a &lt; b:
-        r = <span class="s">&#x27;yes&#x27;</span>
-    <span class="k">else</span>:
-        r = <span class="s">&#x27;no&#x27;</span>
-    r</pre>
-        </div>        <div class="api-panel" id="syn-patterns" role="tabpanel" aria-labelledby="tab-patterns" hidden>
-          <div class="api-head">
-            <p>List patterns destructure with one trailing star, and <code>match</code> branches on shape.</p>
-            <span class="api-file">patterns.eel</span>
-          </div>
-<pre><span class="k">def</span> head_tail(xs):
-    [head, *rest] = xs
-    (head, rest)
-
-<span class="k">def</span> uncons(xs):
-    <span class="k">match</span> xs:
-        <span class="k">case</span> []:
-            <span class="k">None</span>
-        <span class="k">case</span> [h, *t]:
-            (h, t)</pre>
-        </div>        <div class="api-panel" id="syn-processes" role="tabpanel" aria-labelledby="tab-processes" hidden>
-          <div class="api-head">
-            <p><code>match receive()</code> blocks for a message; <code>send</code> and recursion make the loop.</p>
-            <span class="api-file">processes.eel</span>
-          </div>
-<pre><span class="k">def</span> worker():
-    <span class="k">match</span> receive():
-        <span class="k">case</span> (<span class="s">&#x27;ping&#x27;</span>, reply_to):
-            send(reply_to, <span class="s">&#x27;pong&#x27;</span>)
-            worker()
-        <span class="k">case</span> <span class="s">&#x27;stop&#x27;</span>:
-            <span class="s">&#x27;stopped&#x27;</span></pre>
-        </div>        <div class="api-panel" id="syn-functions" role="tabpanel" aria-labelledby="tab-functions" hidden>
-          <div class="api-head">
-            <p><code>def</code>, <code>lambda</code> and closures — and arity is part of a function&#x27;s identity.</p>
-            <span class="api-file">functions.eel</span>
-          </div>
-<pre><span class="k">def</span> twice(f, x):
-    f(f(x))
-
-<span class="k">def</span> inc(n):
-    twice(<span class="k">lambda</span> x: x + <span class="n">1</span>, n)</pre>
-        </div>        <div class="api-panel" id="syn-decorators" role="tabpanel" aria-labelledby="tab-decorators" hidden>
-          <div class="api-head">
-            <p>Applied once, like Python — a chain wraps from the inside out.</p>
-            <span class="api-file">decorators.eel</span>
-          </div>
-<pre><span class="k">def</span> plus1(fn):
-    <span class="k">lambda</span> x: fn(x) + <span class="n">1</span>
-
-@plus1
-@plus1
-<span class="k">def</span> z(x):
-    x
-
-<span class="k">def</span> run():
-    z(<span class="n">3</span>)</pre>
-        </div>        <div class="api-panel" id="syn-type-patterns" role="tabpanel" aria-labelledby="tab-type-patterns" hidden>
-          <div class="api-head">
-            <p>Runtime type checks in <code>match</code>: <code>int()</code>, <code>float()</code>, <code>str()</code>, <code>list()</code>, <code>dict()</code> and friends, plus or-patterns.</p>
-            <span class="api-file">types.eel</span>
-          </div>
-<pre><span class="k">def</span> kind(value):
-    <span class="k">match</span> value:
-        <span class="k">case</span> int() | float():
-            <span class="s">&#x27;number&#x27;</span>
-        <span class="k">case</span> str():
-            <span class="s">&#x27;string&#x27;</span>
-        <span class="k">case</span> dict():
-            <span class="s">&#x27;map&#x27;</span>
-        <span class="k">case</span> []:
-            <span class="s">&#x27;empty list&#x27;</span>
-        <span class="k">case</span> [_, *rest]:
-            <span class="s">&#x27;non-empty list&#x27;</span>
-        <span class="k">case</span> _:
-            <span class="s">&#x27;something else&#x27;</span></pre>
-        </div>        <div class="api-panel" id="syn-comprehensions" role="tabpanel" aria-labelledby="tab-comprehensions" hidden>
-          <div class="api-head">
-            <p>Nested generators, filters, and dict comprehensions through <code>.items()</code>.</p>
-            <span class="api-file">comprehensions.eel</span>
-          </div>
-<pre><span class="k">def</span> grid():
-    [x + y <span class="k">for</span> x <span class="k">in</span> [<span class="n">1</span>, <span class="n">2</span>] <span class="k">for</span> y <span class="k">in</span> [<span class="n">10</span>, <span class="n">20</span>]]
-
-<span class="k">def</span> positives(xs):
-    [x <span class="k">for</span> x <span class="k">in</span> xs <span class="k">if</span> x &gt; <span class="n">0</span>]
-
-<span class="k">def</span> doubled(m):
-    {k: v * <span class="n">2</span> <span class="k">for</span> k, v <span class="k">in</span> m.items()}</pre>
-        </div>        <div class="api-panel" id="syn-modules" role="tabpanel" aria-labelledby="tab-modules" hidden>
-          <div class="api-head">
-            <p>Flat modules with canonical CapWords names. Call OTP directly, or import a function at the top level.</p>
-            <span class="api-file">modules.eel</span>
-          </div>
-<pre><span class="k">from</span> Lists <span class="k">import</span> map
-
-<span class="k">def</span> squares(xs):
-    map(<span class="k">lambda</span> x: x * x, xs)
-
-<span class="k">def</span> shifted(xs):
-    Lists.map(<span class="k">lambda</span> x: x + <span class="n">1</span>, xs)</pre>
-        </div>
-      </div>
     </div>
   </section>
   <!-- STANDARD LIBRARY -->
   <section class="stdlib" id="stdlib">
     <div class="std-head">
       <h2>OOP-styled <span class="muted">standard library</span></h2>
-      <p class="std-note">Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. Unknown methods and wrong arities are compile errors.</p>
+      <p class="std-note">Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. The examples below are real Eel; unknown methods and wrong arities are compile errors.</p>
     </div>
 
     <div class="std-grid">
       <div class="std-block">
         <h3 class="std-label">Strings</h3>
         <ul>
-          <li><span class="std-code"><code>s.startswith(prefix)</code> / <code>s.endswith(suffix)</code></span><span>prefix and suffix tests</span></li>
-          <li><span class="std-code"><code>s.lower()</code> / <code>s.upper()</code></span><span>change case</span></li>
-          <li><span class="std-code"><code>s.strip()</code> / <code>s.lstrip()</code> / <code>s.rstrip()</code></span><span>trim whitespace</span></li>
-          <li><span class="std-code"><code>s.split()</code> / <code>s.split(sep)</code></span><span>split on whitespace or a separator</span></li>
-          <li><span class="std-code"><code>s.splitlines()</code></span><span>split into lines</span></li>
-          <li><span class="std-code"><code>s.replace(old, new)</code></span><span>replace every occurrence</span></li>
-          <li><span class="std-code"><code>sep.join(parts)</code></span><span>join strings into one</span></li>
+          <li><span class="std-code"><code>&quot;  Eel  &quot;.strip().lower()</code></span><span>trims the padding, then lowercases the result</span></li>
+          <li><span class="std-code"><code>&quot;one,two,three&quot;.split(&quot;,&quot;)</code></span><span>splits a string into a list</span></li>
+          <li><span class="std-code"><code>&quot;-&quot;.join([&quot;Eel&quot;, &quot;on&quot;, &quot;BEAM&quot;])</code></span><span>joins the parts with hyphens</span></li>
+          <li><span class="std-code"><code>&quot;hello&quot;.startswith(&quot;he&quot;)</code></span><span>tests for a prefix; <code>endswith</code> checks the other end</span></li>
+          <li><span class="std-code"><code>&quot;mississippi&quot;.replace(&quot;ss&quot;, &quot;SS&quot;)</code></span><span>replaces every occurrence, not only the first</span></li>
+          <li><span class="std-code"><code>&quot;one\ntwo\r\nthree&quot;.splitlines()</code></span><span>turns newline-separated text into a list of lines</span></li>
         </ul>
       </div>
       <div class="std-block">
         <h3 class="std-label">Maps</h3>
         <ul>
-          <li><span class="std-code"><code>m.get(key)</code></span><span>value, or nil when the key is missing</span></li>
-          <li><span class="std-code"><code>m.get(key, default)</code></span><span>value, or the fallback</span></li>
-          <li><span class="std-code"><code>m.keys()</code> / <code>m.values()</code></span><span>keys or values as a list</span></li>
-          <li><span class="std-code"><code>m.items()</code></span><span>key-value pairs as a list</span></li>
-          <li><span class="std-code"><code>m.map(f)</code></span><span>new map with <code>f(key, value)</code> applied to every value</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1, &quot;b&quot;: 2}.get(&quot;b&quot;)</code></span><span>returns 2</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1}.get(&quot;missing&quot;, 0)</code></span><span>returns the fallback instead of nil</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1, &quot;b&quot;: 2}.keys()</code></span><span>returns the keys as a list</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1, &quot;b&quot;: 2}.values()</code></span><span>returns the values as a list</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1, &quot;b&quot;: 2}.items()</code></span><span>returns key-value pairs, ready for comprehensions</span></li>
+          <li><span class="std-code"><code>{&quot;a&quot;: 1, &quot;b&quot;: 2}.map(lambda k, v: v * 10)</code></span><span>builds a new map with every value scaled</span></li>
         </ul>
       </div>
       <div class="std-block">
         <h3 class="std-label">Lists and tuples</h3>
         <ul>
-          <li><span class="std-code"><code>xs.map(f)</code></span><span>new list with <code>f</code> applied to every element</span></li>
-          <li><span class="std-code"><code>xs.count(x)</code></span><span>number of elements equal to <code>x</code></span></li>
-          <li><span class="std-code"><code>t.count(x)</code></span><span>the same for tuples</span></li>
+          <li><span class="std-code"><code>[1, 2, 3].map(lambda x: x * x)</code></span><span>returns a new list of squares</span></li>
+          <li><span class="std-code"><code>[&quot;eel&quot;, &quot;beam&quot;].map(lambda s: s.upper())</code></span><span>runs a method on every element</span></li>
+          <li><span class="std-code"><code>[&quot;a&quot;, &quot;bb&quot;, &quot;ccc&quot;].map(lambda s: len(s))</code></span><span>builtins work inside the lambda too</span></li>
+          <li><span class="std-code"><code>[1, 2, 1].count(1)</code></span><span>returns 2</span></li>
+          <li><span class="std-code"><code>[1, 1.0, 1].count(1)</code></span><span>also 2: counting compares terms exactly</span></li>
+          <li><span class="std-code"><code>(Ok, Error, Ok).count(Ok)</code></span><span>returns 2; tuples count but do not map</span></li>
+          <li><span class="std-code"><code>[1, 2].map(lambda x: (x, x + 1))</code></span><span>turns each item into a tuple</span></li>
         </ul>
       </div>
     </div>
@@ -373,35 +215,6 @@
       </div>
     </div>
   </section>
-  <!-- EARLY ALPHA -->
-  <section id="alpha">
-    <div class="big-head">
-      <h2>This is an early alpha.<br><span class="muted">100% vibe-coded.</span></h2>
-      <p>It compiles real modules and runs real notebooks today, however it is not something you put in production yet. Also, the code was written mostly with DeepSeek 4 Flash, in a vibe-coding loop.</p>
-    </div>
-
-    <div class="tradeoffs">
-      <div class="tradeoff plus">
-        <h3 class="tradeoff-label">plus</h3>
-        <ul>
-          <li>
-            <span class="mark" aria-hidden="true">+</span>
-            <span><strong>A small codebase you can fork</strong>
-              <small>the compiler is a handful of Python modules: read it in an afternoon, fork it, and bend it to your own project.</small></span>
-          </li>
-        </ul>
-      </div>
-      <div class="tradeoff minus">
-        <h3 class="tradeoff-label">minus</h3>
-        <ul>
-          <li>
-            <span class="mark" aria-hidden="true">−</span>
-            <span><strong>Everything else is a minus.</strong></span>
-          </li>
-        </ul>
-      </div>
-    </div>
-  </section>
 </main>
 </div>
 
@@ -410,10 +223,8 @@
     <p><strong>Eel</strong> · Python syntax, Erlang semantics.</p>
     <nav aria-label="Footer">
       <a href="#traits">Traits</a>
-      <a href="#syntax">Syntax</a>
       <a href="#stdlib">Stdlib</a>
       <a href="#jupyter">Jupyter</a>
-      <a href="#alpha">Alpha</a>
     </nav>
   </div>
 </footer>
