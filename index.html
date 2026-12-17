@@ -111,11 +111,8 @@
         <ul>
           <li><span class="std-code"><code>&quot;  Eel  &quot;.strip().lower()</code></span><span>trims the padding, then lowercases the result</span></li>
           <li><span class="std-code"><code>&quot;one,two,three&quot;.split(&quot;,&quot;)</code></span><span>splits a string into a list</span></li>
-          <li><span class="std-code"><code>&quot;a,b,c,d&quot;.split(&quot;,&quot;, 2)</code></span><span>stops after the second cut</span></li>
           <li><span class="std-code"><code>&quot;hello&quot;.find(&quot;l&quot;)</code></span><span>index of the first match; <code>rfind</code> searches from the end</span></li>
-          <li><span class="std-code"><code>&quot;a=b=c&quot;.partition(&quot;=&quot;)</code></span><span>splits once around the first separator</span></li>
           <li><span class="std-code"><code>&quot;xxhelloxx&quot;.strip(&quot;x&quot;)</code></span><span>trims the listed characters from both ends</span></li>
-          <li><span class="std-code"><code>&quot;hello&quot;.to_atom()</code></span><span>turns a string into an atom</span></li>
           <li><span class="std-code"><code>&quot;-&quot;.join([&quot;Eel&quot;, &quot;on&quot;, &quot;BEAM&quot;])</code></span><span>joins the parts with hyphens</span></li>
         </ul>
       </div>
@@ -136,14 +133,9 @@
           <li><span class="std-code"><code>[1, 2, 3].map(lambda x: x * x)</code></span><span>returns a new list of squares</span></li>
           <li><span class="std-code"><code>[3, 1, 2, 1].filter(lambda x: x &gt; 1)</code></span><span>keeps only the matching elements</span></li>
           <li><span class="std-code"><code>[3, 1, 2, 1].sort()</code></span><span>returns a sorted copy; <code>sort_desc</code> goes the other way</span></li>
-          <li><span class="std-code"><code>[&quot;bbb&quot;, &quot;a&quot;, &quot;cc&quot;].sort(lambda s: len(s))</code></span><span>sorts by a key function</span></li>
           <li><span class="std-code"><code>[&quot;a&quot;, &quot;b&quot;, &quot;c&quot;].join(&quot;-&quot;)</code></span><span>joins a list into one string</span></li>
           <li><span class="std-code"><code>[1, [2, [3, []]], 4].flatten()</code></span><span>flattens nested lists</span></li>
           <li><span class="std-code"><code>[1, 2, 1, 3, 2].unique()</code></span><span>drops duplicates, keeping first occurrences</span></li>
-          <li><span class="std-code"><code>[1, 2, 1].count(1)</code></span><span>returns 2</span></li>
-          <li><span class="std-code"><code>[1, 1.0, 1].count(1)</code></span><span>also 2: counting compares terms exactly</span></li>
-          <li><span class="std-code"><code>(Ok, Error, Ok).count(Ok)</code></span><span>returns 2</span></li>
-          <li><span class="std-code"><code>(3, 1, 2, 1).map(lambda x: x * 10)</code></span><span>tuples have methods too</span></li>
         </ul>
       </div>
     </div>

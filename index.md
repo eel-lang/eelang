@@ -89,11 +89,8 @@ are real Eel; unknown methods and wrong arities are compile errors.
 ### Strings
 - `"  Eel  ".strip().lower()` — trims the padding, then lowercases the result
 - `"one,two,three".split(",")` — splits a string into a list
-- `"a,b,c,d".split(",", 2)` — stops after the second cut
 - `"hello".find("l")` — index of the first match; `rfind` searches from the end
-- `"a=b=c".partition("=")` — splits once around the first separator
 - `"xxhelloxx".strip("x")` — trims the listed characters from both ends
-- `"hello".to_atom()` — turns a string into an atom
 - `"-".join(["Eel", "on", "BEAM"])` — joins the parts with hyphens
 
 ### Maps
@@ -108,14 +105,9 @@ are real Eel; unknown methods and wrong arities are compile errors.
 - `[1, 2, 3].map(lambda x: x * x)` — returns a new list of squares
 - `[3, 1, 2, 1].filter(lambda x: x > 1)` — keeps only the matching elements
 - `[3, 1, 2, 1].sort()` — returns a sorted copy; `sort_desc` goes the other way
-- `["bbb", "a", "cc"].sort(lambda s: len(s))` — sorts by a key function
 - `["a", "b", "c"].join("-")` — joins a list into one string
 - `[1, [2, [3, []]], 4].flatten()` — flattens nested lists
 - `[1, 2, 1, 3, 2].unique()` — drops duplicates, keeping first occurrences
-- `[1, 2, 1].count(1)` — returns 2
-- `[1, 1.0, 1].count(1)` — also 2: counting compares terms exactly
-- `(Ok, Error, Ok).count(Ok)` — returns 2
-- `(3, 1, 2, 1).map(lambda x: x * 10)` — tuples have methods too
 
 ## Jupyter, _first-class._
 
