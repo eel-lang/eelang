@@ -22,6 +22,7 @@ from .frontend import (
     TYPE_CHECKERS,
     ParsedModule,
     Import,
+    exception_kinds,
     is_receive_subject,
     pattern_bracket,
     validate_module_name,
@@ -37,12 +38,43 @@ _STR_METHODS = {
     ("startswith", 1), ("endswith", 1), ("lower", 0), ("upper", 0),
     ("strip", 0), ("lstrip", 0), ("rstrip", 0), ("split", 0), ("split", 1),
     ("join", 1), ("replace", 2), ("splitlines", 0),
+    ("strip", 1), ("lstrip", 1), ("rstrip", 1), ("split", 2), ("rsplit", 1),
+    ("find", 1), ("rfind", 1), ("partition", 1), ("rpartition", 1),
+    ("to_atom", 0),
 }
-_LIST_METHODS = {("map", 1), ("count", 1)}
+_LIST_METHODS = {
+    ("map", 1), ("count", 1), ("filter", 1),
+    ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
+    ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0), ("join", 1),
+}
 _MAP_METHODS = {
     ("keys", 0), ("values", 0), ("items", 0), ("get", 1), ("get", 2),
 }
-_TUPLE_METHODS = {("count", 1)}
+_TUPLE_METHODS = {
+    ("count", 1), ("map", 1), ("index", 1), ("reverse", 0), ("sort", 0),
+}
+_PID_METHODS = {
+    ("is_alive", 0), ("get_info", 0), ("get_status", 0), ("get_name", 0),
+    ("get_dict", 0), ("get_parent", 0), ("get_links", 0),
+    ("link", 1), ("unlink", 1),
+    ("monitor", 1), ("demonitor", 1), ("demonitor", 2),
+    ("get_monitors", 0), ("get_monitored_by", 0),
+    ("send", 1), ("send_after", 2), ("exit", 1), ("kill", 0),
+    ("trap_exit", 1), ("is_trapping_exit", 0), ("register", 1),
+}
+_APP_METHODS = {
+    ("get_env", 0), ("get_env", 1), ("get_env", 2),
+    ("set_env", 2), ("unset_env", 1),
+    ("is_loaded", 0), ("is_running", 0),
+    ("start", 0), ("ensure_started", 0), ("stop", 0), ("load", 0), ("unload", 0),
+    ("get_key", 1), ("get_keys", 0), ("get_version", 0), ("get_description", 0),
+    ("get_modules", 0), ("get_deps", 0), ("get_dir", 0), ("get_master", 0),
+    ("get_processes", 0),
+}
+_METHOD_TABLES = (
+    _STR_METHODS, _LIST_METHODS, _MAP_METHODS, _TUPLE_METHODS, _PID_METHODS,
+    _APP_METHODS,
+)
 
 
 def listing(name: str, arities) -> str:
@@ -399,6 +431,11 @@ class Analyzer:
         if isinstance(node, ast.Match):
             self.analyze_match(node, scope, is_tail)
             return
+        if isinstance(node, ast.Try):
+            self.analyze_try(node, scope, is_tail)
+            return
+        if isinstance(node, ast.TryStar):
+            raise EelError("except* is not supported", line)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise EelError("imports are only allowed at the top level", line)
         if isinstance(node, (ast.For, ast.While)):
@@ -506,6 +543,88 @@ class Analyzer:
             paths.append(after_scope)
         if paths:
             self.merge_paths(scope, paths)
+
+    def analyze_try(self, node: ast.Try, scope: Scope, is_tail: bool) -> None:
+        """Analyse ``try/except/else/finally`` and annotate its branch exports.
+
+        A handler starts from the scope at the entry of ``try`` (it cannot see names
+        bound in the body).  ``finally`` starts from that same entry scope too, but
+        names bound in try/handlers are only ``maybe`` there (an exception may have
+        interrupted before the binding); its new bindings join the normal paths.
+        The annotations tell the emitter which names each branch has to return in
+        its outcome tuple.
+        """
+        s0 = set(scope.bound)
+        for handler in node.handlers[:-1]:
+            if handler.type is None:
+                raise EelError("bare except must be last", handler.lineno)
+
+        body_scope = scope.copy()
+        self.analyze_block(node.body, body_scope, is_tail and not node.orelse)
+        body_new = tuple(sorted(body_scope.bound - s0))
+
+        handler_scopes: list[Scope] = []
+        for handler in node.handlers:
+            kinds = exception_kinds(handler.type)
+            handler._eel_except_kinds = kinds
+            handler_scope = scope.copy()
+            alias = handler.name
+            if alias is not None and alias != "_":
+                hline = handler.lineno
+                if alias[:1].isupper():
+                    raise EelError(
+                        "capitalized names are atoms — an exception alias is lowercase",
+                        hline,
+                    )
+                self.bind_pattern_name(alias, handler_scope, hline)
+            self.analyze_block(handler.body, handler_scope, is_tail)
+            handler_scopes.append(handler_scope)
+
+        if node.orelse:
+            self.analyze_block(node.orelse, body_scope, is_tail)
+        # body_scope is the normal-completion scope now (the else branch ran above).
+        pre_finally = scope.copy()
+        self.merge_paths(pre_finally, [body_scope, *handler_scopes])
+
+        final_new: tuple[str, ...] = ()
+        if node.finalbody:
+            # Finally also runs while an exception is unwinding, when a name bound
+            # somewhere in try/handlers may not have been bound yet.  Such names
+            # enter finally as "maybe" (reading or rebinding them is unsafe).
+            finally_entry = scope.copy()
+            finally_entry.maybe |= (
+                pre_finally.bound | pre_finally.maybe
+            ) - finally_entry.bound
+            final_scope = finally_entry.copy()
+            self.analyze_block(node.finalbody, final_scope, tail=False)
+            core_exports = tuple(sorted(pre_finally.bound - s0))
+            final_new = tuple(sorted(final_scope.bound - s0))
+            bound = pre_finally.bound | final_scope.bound
+            scope.bound = bound
+            scope.maybe = (
+                pre_finally.bound
+                | pre_finally.maybe
+                | final_scope.bound
+                | final_scope.maybe
+            ) - bound
+            # Core names keep their function arity through finally.
+            arities = {
+                name: arity
+                for name, arity in pre_finally.fun_arities.items()
+                if name not in final_scope.bound
+            }
+            arities.update(final_scope.fun_arities)
+            scope.fun_arities = arities
+        else:
+            core_exports = tuple(sorted(pre_finally.bound - s0))
+            scope.bound = pre_finally.bound
+            scope.maybe = pre_finally.maybe
+            scope.fun_arities = dict(pre_finally.fun_arities)
+
+        node._eel_try_body_new = body_new
+        node._eel_try_exports_core = core_exports
+        node._eel_try_final_new = final_new
+        node._eel_try_exports = tuple(sorted(scope.bound - s0))
 
     # --- targets (assignment / comprehension) ---
 
@@ -972,11 +1091,12 @@ class Analyzer:
             self.analyze_expr(node.comparators[0], scope)
             return
         if isinstance(node, ast.Subscript):
+            self.analyze_expr(node.value, scope)
             if isinstance(node.slice, ast.Slice):
-                raise EelError("slices are not supported yet", line)
+                self.analyze_slice(node.slice, scope)
+                return
             if isinstance(node.slice, ast.Starred):
                 raise EelError("starred expressions are not supported", line)
-            self.analyze_expr(node.value, scope)
             self.analyze_expr(node.slice, scope)
             return
         if isinstance(node, ast.IfExp):
@@ -1007,8 +1127,17 @@ class Analyzer:
             )
         if isinstance(node, ast.GeneratorExp):
             raise EelError("generator expressions are not supported yet", line)
-        if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
-            raise EelError("f-strings are not supported yet", line)
+        if isinstance(node, ast.JoinedStr):
+            for value in node.values:
+                self.analyze_expr(value, scope)
+            return
+        if isinstance(node, ast.FormattedValue):
+            if node.conversion != -1:
+                raise EelError("f-string conversions are not supported", line)
+            if node.format_spec is not None:
+                raise EelError("f-string formatting is not supported", line)
+            self.analyze_expr(node.value, scope)
+            return
         if isinstance(node, ast.NamedExpr):
             raise EelError("walrus operator := is not supported", line)
         if isinstance(node, ast.Starred):
@@ -1017,10 +1146,15 @@ class Analyzer:
             self.analyze_attribute_expr(node, scope)
             return
         if isinstance(node, ast.Slice):
-            raise EelError("slices are not supported yet", line)
+            raise EelError("slice is only allowed as a subscript index", line)
         if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
             raise EelError(f"{type(node).__name__.lower()} is not supported", line)
         raise EelError(f"unsupported expression {type(node).__name__}", line)
+
+    def analyze_slice(self, node: ast.Slice, scope: Scope) -> None:
+        for part in (node.lower, node.upper, node.step):
+            if part is not None:
+                self.analyze_expr(part, scope)
 
     def analyze_attribute_expr(self, node: ast.Attribute, scope: Scope) -> None:
         line = node.lineno
@@ -1250,17 +1384,7 @@ class Analyzer:
         )
 
     def is_known_method(self, name: str, arity: int) -> bool:
-        if (name, arity) in _STR_METHODS:
-            return True
-        if (name, arity) in _LIST_METHODS:
-            return True
-        if (name, arity) in _MAP_METHODS:
-            return True
-        if (name, arity) in _TUPLE_METHODS:
-            return True
-        # map/1 is a list method; count/1 is both list and tuple; both are already
-        # covered above, this is kept for clarity if the tables diverge.
-        return False
+        return any((name, arity) in table for table in _METHOD_TABLES)
 
     def check_builtin_arity(self, name: str, arity: int, line: int) -> None:
         if name == "print":
@@ -1295,6 +1419,42 @@ class Analyzer:
             if arity != 1:
                 raise EelError(
                     f"spawn takes one function, got {arity} arguments", line
+                )
+        elif name == "spawn_link":
+            if arity != 1:
+                raise EelError(
+                    f"spawn_link takes one function, got {arity} arguments", line
+                )
+        elif name == "spawn_monitor":
+            if arity != 1:
+                raise EelError(
+                    f"spawn_monitor takes one function, got {arity} arguments", line
+                )
+        elif name == "whereis":
+            if arity != 1:
+                raise EelError(
+                    f"whereis takes one name, got {arity} arguments", line
+                )
+        elif name == "exit":
+            if arity != 1:
+                raise EelError(
+                    f"exit takes one reason, got {arity} arguments", line
+                )
+        elif name == "sleep":
+            if arity != 1:
+                raise EelError(
+                    f"sleep takes one number of milliseconds, got {arity} arguments",
+                    line,
+                )
+        elif name == "app":
+            if arity != 1:
+                raise EelError(
+                    f"app takes one application name, got {arity} arguments", line
+                )
+        elif name == "apps":
+            if arity != 0:
+                raise EelError(
+                    f"apps takes no arguments, got {arity}", line
                 )
         elif name == "range":
             if not 1 <= arity <= 3:

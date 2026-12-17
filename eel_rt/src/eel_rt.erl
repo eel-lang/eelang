@@ -9,12 +9,18 @@
 %% functions here are the ones that need a call anyway.
 -module(eel_rt).
 
+-define(LINK_SERVER, '$eel_link_server').
+-define(LINKS_TABLE, eel_links).
+
 -export([
     truthy/1, add/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
     not_/1,
     iter/1, range/3, zip/2, enumerate/2, join/2,
-    at/2, length/1, contains/2, count/2,
+    at/2, slice/4, length/1, contains/2, count/2,
+    method/3,
+    spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
+    whereis_name/1, sleep/1, exit_current/1, app/1, apps/0,
     print/1, str/1, str_tuple/1, str_map/1
 ]).
 
@@ -171,6 +177,91 @@ at_binary(B, Index) ->
         false -> erlang:error({bad_index, Index})
     end.
 
+%% --- slicing ---
+
+%% Python's slice semantics: omitted bounds are nil, negative indexes count from the
+%% end, and the result has the receiver's type. Strings are sliced by characters.
+slice(X, Start, Stop, Step) when is_list(X) ->
+    slice_list(X, Start, Stop, Step);
+slice(X, Start, Stop, Step) when is_tuple(X) ->
+    list_to_tuple(slice_list(tuple_to_list(X), Start, Stop, Step));
+slice(X, Start, Stop, Step) when is_binary(X) ->
+    Chars = unicode:characters_to_list(X),
+    unicode:characters_to_binary(slice_list(Chars, Start, Stop, Step));
+slice(X, Start, Stop, Step) ->
+    erlang:error({bad_argument, slice, [X, Start, Stop, Step]}).
+
+slice_list(L, Start, Stop, Step) ->
+    {S, E, St} = slice_indices(erlang:length(L), Start, Stop, Step),
+    case St > 0 of
+        true -> slice_forward(slice_skip(L, S), S, E, St, []);
+        false ->
+            Rev = lists:reverse(L),
+            Len = erlang:length(L),
+            RStart = Len - 1 - S,
+            slice_forward(slice_skip(Rev, RStart), RStart, Len - 1 - E, -St, [])
+    end.
+
+slice_indices(Len, Start0, Stop0, Step0) ->
+    Step = case Step0 of
+               nil -> 1;
+               N when is_integer(N) -> N;
+               _ -> erlang:error({bad_argument, slice, Step0})
+           end,
+    case Step of
+        0 -> erlang:error({bad_argument, slice, 0});
+        _ -> ok
+    end,
+    {slice_start(Len, Start0, Step), slice_stop(Len, Stop0, Step), Step}.
+
+slice_start(Len, nil, Step) when Step < 0 -> Len - 1;
+slice_start(_Len, nil, _Step) -> 0;
+slice_start(Len, I, Step) when is_integer(I) ->
+    N = if I < 0 -> I + Len; true -> I end,
+    if
+        Step < 0, N < 0 -> -1;
+        Step < 0, N >= Len -> Len - 1;
+        Step < 0 -> N;
+        N < 0 -> 0;
+        N > Len -> Len;
+        true -> N
+    end;
+slice_start(_Len, I, _Step) ->
+    erlang:error({bad_argument, slice, I}).
+
+slice_stop(_Len, nil, Step) when Step < 0 -> -1;
+slice_stop(Len, nil, _Step) -> Len;
+slice_stop(Len, I, Step) when is_integer(I) ->
+    N = if I < 0 -> I + Len; true -> I end,
+    if
+        Step < 0, N < 0 -> -1;
+        Step < 0, N >= Len -> Len - 1;
+        Step < 0 -> N;
+        N < 0 -> 0;
+        N > Len -> Len;
+        true -> N
+    end;
+slice_stop(_Len, I, _Step) ->
+    erlang:error({bad_argument, slice, I}).
+
+slice_forward(_L, Index, Stop, _Step, Acc) when Index >= Stop ->
+    lists:reverse(Acc);
+slice_forward([], _Index, _Stop, _Step, Acc) ->
+    lists:reverse(Acc);
+slice_forward([X | Rest], Index, Stop, Step, Acc) ->
+    Next = Index + Step,
+    case Next >= Stop of
+        true -> lists:reverse([X | Acc]);
+        false ->
+            slice_forward(
+                slice_skip(Rest, Step - 1), Next, Stop, Step, [X | Acc]
+            )
+    end.
+
+slice_skip(L, 0) -> L;
+slice_skip([_ | Rest], N) -> slice_skip(Rest, N - 1);
+slice_skip([], _N) -> [].
+
 length(X) when is_binary(X) -> string:length(X);
 length(X) when is_list(X) -> erlang:length(X);
 length(X) when is_tuple(X) -> tuple_size(X);
@@ -192,6 +283,733 @@ count_list([E | Rest], Y, N) ->
     case E =:= Y of
         true -> count_list(Rest, Y, N + 1);
         false -> count_list(Rest, Y, N)
+    end.
+
+%% --- stdlib methods: the runtime dispatcher ---
+%%
+%% The compiler has the closed whitelist of (name, arity) pairs; the receiver's
+%% type is still checked here, by matching.  A receiver of the wrong type gives
+%% the same {bad_receiver, Method, Value} error the inline string/map dispatch
+%% in emit.py gives.  Methods of processes and applications are effectful on
+%% purpose: they are the one exception to the non-mutating rule.
+
+method(map, Recv, [Fun]) when is_list(Recv) -> lists:map(Fun, Recv);
+method(map, Recv, [Fun]) when is_map(Recv) -> maps:map(Fun, Recv);
+method(map, Recv, [Fun]) when is_tuple(Recv) ->
+    list_to_tuple(lists:map(Fun, tuple_to_list(Recv)));
+method(count, Recv, [Value]) when is_list(Recv); is_tuple(Recv) ->
+    count(Recv, Value);
+method(join, Recv, [Arg]) when is_binary(Recv) -> join(Recv, Arg);
+method(join, Recv, [Sep]) when is_list(Recv) -> join(Sep, Recv);
+
+%% lists
+method(filter, Recv, [Fun]) when is_list(Recv) ->
+    lists:filter(fun(X) -> truthy(Fun(X)) end, Recv);
+method(sort, Recv, []) when is_list(Recv) ->
+    sort_list(Recv, fun(X) -> X end, asc);
+method(sort, Recv, [Key]) when is_list(Recv) -> sort_list(Recv, Key, asc);
+method(sort_desc, Recv, []) when is_list(Recv) ->
+    sort_list(Recv, fun(X) -> X end, desc);
+method(sort_desc, Recv, [Key]) when is_list(Recv) -> sort_list(Recv, Key, desc);
+method(reverse, Recv, []) when is_list(Recv) -> lists:reverse(Recv);
+method(index, Recv, [Value]) when is_list(Recv) -> index_found(Recv, Value);
+method(flatten, Recv, []) when is_list(Recv) -> flatten_list(Recv);
+method(unique, Recv, []) when is_list(Recv) -> unique_list(Recv);
+
+%% tuples
+method(index, Recv, [Value]) when is_tuple(Recv) ->
+    index_found(tuple_to_list(Recv), Value);
+method(reverse, Recv, []) when is_tuple(Recv) ->
+    list_to_tuple(lists:reverse(tuple_to_list(Recv)));
+method(sort, Recv, []) when is_tuple(Recv) ->
+    list_to_tuple(sort_list(tuple_to_list(Recv), fun(X) -> X end, asc));
+
+%% strings (indexes and lengths are in characters)
+method(find, Recv, [Sub]) when is_binary(Recv) -> str_find(Recv, Sub);
+method(rfind, Recv, [Sub]) when is_binary(Recv) -> str_rfind(Recv, Sub);
+method(partition, Recv, [Sep]) when is_binary(Recv) ->
+    str_partition(Recv, Sep, first);
+method(rpartition, Recv, [Sep]) when is_binary(Recv) ->
+    str_partition(Recv, Sep, last);
+method(rsplit, Recv, [Sep]) when is_binary(Recv) -> str_split(Recv, Sep, -1);
+method(split, Recv, [Sep, Max]) when is_binary(Recv) -> str_split(Recv, Sep, Max);
+method(strip, Recv, [Chars]) when is_binary(Recv) -> str_strip(Recv, Chars, both);
+method(lstrip, Recv, [Chars]) when is_binary(Recv) ->
+    str_strip(Recv, Chars, leading);
+method(rstrip, Recv, [Chars]) when is_binary(Recv) ->
+    str_strip(Recv, Chars, trailing);
+method(to_atom, Recv, []) when is_binary(Recv) -> binary_to_atom(Recv, utf8);
+
+%% process information
+method(is_alive, Pid, []) when is_pid(Pid) -> erlang:is_process_alive(Pid);
+method(get_info, Pid, []) when is_pid(Pid) -> process_info_map(Pid);
+method(get_status, Pid, []) when is_pid(Pid) -> process_item(Pid, status);
+method(get_name, Pid, []) when is_pid(Pid) ->
+    case erlang:process_info(Pid, registered_name) of
+        {registered_name, Name} -> Name;
+        _ -> nil
+    end;
+method(get_dict, Pid, []) when is_pid(Pid) ->
+    case erlang:process_info(Pid, dictionary) of
+        undefined -> nil;
+        {dictionary, Dict} -> maps:from_list(clean_dict(Dict))
+    end;
+method(get_parent, Pid, []) when is_pid(Pid) ->
+    case erlang:process_info(Pid, dictionary) of
+        undefined -> nil;
+        {dictionary, Dict} ->
+            case lists:keyfind('$eel_parent', 1, Dict) of
+                {_, Parent} -> Parent;
+                false -> nil
+            end
+    end;
+method(get_links, Pid, []) when is_pid(Pid) ->
+    case erlang:process_info(Pid, links) of
+        undefined -> nil;
+        {links, RawLinks} -> merge_links(RawLinks, virtual_neighbors(Pid))
+    end;
+
+%% links, monitors, signals
+method(link, Pid, [Other]) when is_pid(Pid) ->
+    require_self(link, Pid),
+    link_virtual(Pid, Other);
+method(unlink, Pid, [Other]) when is_pid(Pid) ->
+    require_self(unlink, Pid),
+    case is_pid(Other) of
+        true -> unlink_virtual(Pid, Other);
+        false -> ok
+    end,
+    erlang:unlink(Other),
+    true;
+method(monitor, Pid, [Target]) when is_pid(Pid) ->
+    require_self(monitor, Pid),
+    erlang:monitor(process, Target, [{tag, down}]);
+method(demonitor, Pid, [Ref]) when is_pid(Pid) ->
+    require_self(demonitor, Pid),
+    erlang:demonitor(Ref),
+    true;
+method(demonitor, Pid, [Ref, Flush]) when is_pid(Pid) ->
+    require_self(demonitor, Pid),
+    case truthy(Flush) of
+        true -> erlang:demonitor(Ref, [flush]);
+        false -> erlang:demonitor(Ref)
+    end,
+    true;
+method(get_monitors, Pid, []) when is_pid(Pid) ->
+    case process_item(Pid, monitors) of
+        nil -> nil;
+        Monitors -> [element(2, Monitor) || Monitor <- Monitors]
+    end;
+method(get_monitored_by, Pid, []) when is_pid(Pid) ->
+    case process_item(Pid, monitored_by) of
+        nil -> nil;
+        Pids -> filter_link_server(Pids)
+    end;
+method(send, Pid, [Msg]) when is_pid(Pid) -> erlang:send(Pid, Msg);
+method(send_after, Pid, [Time, Msg]) when is_pid(Pid) ->
+    erlang:send_after(Time, Pid, Msg);
+method(exit, Pid, [Reason]) when is_pid(Pid) ->
+    deliver_exit(Pid, self(), Reason),
+    true;
+method(kill, Pid, []) when is_pid(Pid) ->
+    erlang:exit(Pid, kill),
+    true;
+method(trap_exit, Pid, [Flag]) when is_pid(Pid) ->
+    require_self(trap_exit, Pid),
+    process_flag(trap_exit, truthy(Flag)),
+    true;
+method(is_trapping_exit, Pid, []) when is_pid(Pid) ->
+    case erlang:process_info(Pid, trap_exit) of
+        {trap_exit, Flag} -> Flag;
+        undefined -> false
+    end;
+method(register, Pid, [Name]) when is_pid(Pid) ->
+    erlang:register(Name, Pid),
+    true;
+
+%% applications: an application is a {eel_app, Name} handle made by app(Name)
+method(get_env, {eel_app, App}, []) ->
+    maps:from_list(application:get_all_env(App));
+method(get_env, {eel_app, App}, [Key]) -> app_get_env(App, Key);
+method(get_env, {eel_app, App}, [Key, Default]) ->
+    app_get_env_default(App, Key, Default);
+method(set_env, {eel_app, App}, [Key, Value]) ->
+    app_result(set_env, App, application:set_env(App, Key, Value));
+method(unset_env, {eel_app, App}, [Key]) ->
+    app_result(unset_env, App, application:unset_env(App, Key));
+method(is_loaded, {eel_app, App}, []) ->
+    lists:keymember(App, 1, application:loaded_applications());
+method(is_running, {eel_app, App}, []) ->
+    lists:keymember(App, 1, application:which_applications());
+method(start, {eel_app, App}, []) -> app_start(App);
+method(ensure_started, {eel_app, App}, []) -> app_ensure_started(App);
+method(stop, {eel_app, App}, []) -> app_stop(App);
+method(load, {eel_app, App}, []) -> app_load(App);
+method(unload, {eel_app, App}, []) -> app_unload(App);
+method(get_key, {eel_app, App}, [Key]) -> app_get_key(App, Key);
+method(get_keys, {eel_app, App}, []) -> app_get_keys(App);
+method(get_version, {eel_app, App}, []) -> app_get_key(App, vsn);
+method(get_description, {eel_app, App}, []) -> app_get_key(App, description);
+method(get_modules, {eel_app, App}, []) -> app_get_key(App, modules);
+method(get_deps, {eel_app, App}, []) -> app_get_key(App, applications);
+method(get_dir, {eel_app, App}, []) -> app_get_dir(App);
+method(get_master, {eel_app, App}, []) -> app_get_master(App);
+method(get_processes, {eel_app, App}, []) -> app_get_processes(App);
+method(Name, Recv, _Args) -> erlang:error({bad_receiver, Name, Recv}).
+
+%% --- list and tuple helpers ---
+
+index_found(List, Value) ->
+    case index_of(List, Value, 0) of
+        -1 -> erlang:error({not_found, Value});
+        Index -> Index
+    end.
+
+index_of([], _Value, _Index) -> -1;
+index_of([Value | _], Value, Index) -> Index;
+index_of([_ | Rest], Value, Index) -> index_of(Rest, Value, Index + 1).
+
+flatten_list(List) -> lists:reverse(flatten_rev(List, [])).
+
+flatten_rev([], Acc) -> Acc;
+flatten_rev([Item | Rest], Acc) when is_list(Item) ->
+    flatten_rev(Rest, flatten_rev(Item, Acc));
+flatten_rev([Item | Rest], Acc) -> flatten_rev(Rest, [Item | Acc]).
+
+unique_list(List) -> lists:reverse(unique_rev(List, #{}, [])).
+
+unique_rev([], _Seen, Acc) -> Acc;
+unique_rev([Item | Rest], Seen, Acc) ->
+    case maps:is_key(Item, Seen) of
+        true -> unique_rev(Rest, Seen, Acc);
+        false -> unique_rev(Rest, Seen#{Item => true}, [Item | Acc])
+    end.
+
+%% Sort with the language's own < (eel_rt:lt/2), evaluating Key once per element
+%% and using the original index to break ties, so the sort is stable for both
+%% directions.
+sort_list(List, Key, Dir) ->
+    Keyed = keyed_list(List, Key, 0),
+    Sorted = lists:sort(fun(A, B) -> sort_before(A, B, Dir) end, Keyed),
+    [Element || {_Key, _Index, Element} <- Sorted].
+
+keyed_list([], _Key, _Index) -> [];
+keyed_list([Element | Rest], Key, Index) ->
+    [{Key(Element), Index, Element} | keyed_list(Rest, Key, Index + 1)].
+
+sort_before({KeyA, IndexA, _}, {KeyB, IndexB, _}, asc) ->
+    case lt(KeyA, KeyB) of
+        true -> true;
+        false ->
+            case lt(KeyB, KeyA) of
+                true -> false;
+                false -> IndexA < IndexB
+            end
+    end;
+sort_before({KeyA, IndexA, _}, {KeyB, IndexB, _}, desc) ->
+    case lt(KeyB, KeyA) of
+        true -> true;
+        false ->
+            case lt(KeyA, KeyB) of
+                true -> false;
+                false -> IndexA < IndexB
+            end
+    end.
+
+%% --- string helpers (all positions and lengths are in characters) ---
+
+str_find(Recv, Sub) when is_binary(Sub) ->
+    find_index(unicode:characters_to_list(Recv), unicode:characters_to_list(Sub));
+str_find(_Recv, Sub) -> erlang:error({bad_argument, find, Sub}).
+
+str_rfind(Recv, Sub) when is_binary(Sub) ->
+    rfind_index(unicode:characters_to_list(Recv), unicode:characters_to_list(Sub));
+str_rfind(_Recv, Sub) -> erlang:error({bad_argument, rfind, Sub}).
+
+find_index(Hay, Needle) -> find_index(Hay, Needle, 0).
+
+find_index(Hay, Needle, Pos) ->
+    case has_prefix(Needle, Hay) of
+        true -> Pos;
+        false ->
+            case Hay of
+                [] -> -1;
+                [_ | Rest] -> find_index(Rest, Needle, Pos + 1)
+            end
+    end.
+
+rfind_index(Hay, Needle) -> rfind_index(Hay, Needle, 0, -1).
+
+rfind_index(Hay, Needle, Pos, Last) ->
+    case has_prefix(Needle, Hay) of
+        true ->
+            case Hay of
+                [] -> Pos;
+                [_ | Rest] -> rfind_index(Rest, Needle, Pos + 1, Pos)
+            end;
+        false ->
+            case Hay of
+                [] -> Last;
+                [_ | Rest] -> rfind_index(Rest, Needle, Pos + 1, Last)
+            end
+    end.
+
+has_prefix([], _) -> true;
+has_prefix([Char | Prefix], [Char | Rest]) -> has_prefix(Prefix, Rest);
+has_prefix(_, _) -> false.
+
+str_partition(Recv, Sep, Which) when is_binary(Sep), Sep =/= <<>> ->
+    Hay = unicode:characters_to_list(Recv),
+    Needle = unicode:characters_to_list(Sep),
+    Index = case Which of
+        first -> find_index(Hay, Needle);
+        last -> rfind_index(Hay, Needle)
+    end,
+    case Index of
+        -1 -> {Recv, <<>>, <<>>};
+        _ ->
+            Before = unicode:characters_to_binary(lists:sublist(Hay, Index)),
+            After = unicode:characters_to_binary(
+                lists:nthtail(Index + erlang:length(Needle), Hay)
+            ),
+            {Before, Sep, After}
+    end;
+str_partition(_Recv, Sep, _Which) ->
+    erlang:error({bad_argument, partition, Sep}).
+
+str_split(Recv, Sep, Max) when is_binary(Sep), Sep =/= <<>>, is_integer(Max) ->
+    Chars = unicode:characters_to_list(Recv),
+    Needle = unicode:characters_to_list(Sep),
+    Parts = split_chars(Chars, Needle, Max, []),
+    [unicode:characters_to_binary(Part) || Part <- Parts];
+str_split(_Recv, Sep, Max) -> erlang:error({bad_argument, split, [Sep, Max]}).
+
+split_chars(Chars, _Needle, 0, Acc) -> lists:reverse([Chars | Acc]);
+split_chars(Chars, Needle, Max, Acc) ->
+    case split_first(Chars, Needle) of
+        nomatch -> lists:reverse([Chars | Acc]);
+        {Before, After} ->
+            split_chars(After, Needle, Max - 1, [Before | Acc])
+    end.
+
+split_first(Chars, Needle) ->
+    case find_index(Chars, Needle) of
+        -1 -> nomatch;
+        Index ->
+            {lists:sublist(Chars, Index),
+             lists:nthtail(Index + erlang:length(Needle), Chars)}
+    end.
+
+str_strip(Recv, Chars, Dir) when is_binary(Chars) ->
+    Hay = unicode:characters_to_list(Recv),
+    Set = unicode:characters_to_list(Chars),
+    Trimmed = case Dir of
+        leading -> drop_left(Hay, Set);
+        trailing -> lists:reverse(drop_left(lists:reverse(Hay), Set));
+        both ->
+            lists:reverse(drop_left(lists:reverse(drop_left(Hay, Set)), Set))
+    end,
+    unicode:characters_to_binary(Trimmed);
+str_strip(_Recv, Chars, _Dir) -> erlang:error({bad_argument, strip, Chars}).
+
+drop_left([Char | Rest] = List, Set) ->
+    case lists:member(Char, Set) of
+        true -> drop_left(Rest, Set);
+        false -> List
+    end;
+drop_left([], _Set) -> [].
+
+%% --- process helpers ---
+
+require_self(Method, Pid) ->
+    case Pid =:= self() of
+        true -> ok;
+        false -> erlang:error({bad_receiver, Method, Pid})
+    end.
+
+process_item(Pid, Item) ->
+    case erlang:process_info(Pid, Item) of
+        undefined -> nil;
+        [] -> [];
+        {Item, Value} -> Value
+    end.
+
+process_info_map(Pid) ->
+    Items = [registered_name, current_function, initial_call, status,
+             message_queue_len, messages, links, dictionary, trap_exit,
+             error_handler, priority, group_leader, total_heap_size, heap_size,
+             stack_size, reductions, memory, garbage_collection, suspending,
+             monitors, monitored_by, message_queue_data],
+    case erlang:process_info(Pid, Items) of
+        undefined -> nil;
+        Info -> clean_process_info(Pid, maps:from_list(Info))
+    end.
+
+clean_process_info(Pid, Info) ->
+    Info1 = case maps:find(dictionary, Info) of
+        {ok, Dict} -> Info#{dictionary => clean_dict(Dict)};
+        error -> Info
+    end,
+    Info2 = case maps:find(links, Info1) of
+        {ok, RawLinks} ->
+            Info1#{links => merge_links(RawLinks, virtual_neighbors(Pid))};
+        error -> Info1
+    end,
+    Info3 = case maps:find(monitored_by, Info2) of
+        {ok, MonitoredBy} ->
+            Info2#{monitored_by => filter_link_server(MonitoredBy)};
+        error -> Info2
+    end,
+    case maps:get(registered_name, Info3, []) of
+        [] -> Info3#{registered_name => nil};
+        _ -> Info3
+    end.
+
+clean_dict(Dict) ->
+    [Entry || {Key, _} = Entry <- Dict, Key =/= '$eel_parent'].
+
+%% eel's spawn keeps the parent pid in the child's process dictionary; the
+%% internal key is hidden from get_dict/get_info.
+spawn_eel(Fun) when is_function(Fun, 0) ->
+    Parent = self(),
+    erlang:spawn(fun() -> put('$eel_parent', Parent), Fun() end);
+spawn_eel(Fun) -> erlang:error({bad_argument, spawn, Fun}).
+
+%% The child waits for the go message until its link or monitor is in place,
+%% so a child that dies immediately cannot slip past it.
+spawn_link_eel(Fun) when is_function(Fun, 0) ->
+    Parent = self(),
+    Child = erlang:spawn(fun() ->
+        receive
+            {'$eel_go', Parent} ->
+                put('$eel_parent', Parent),
+                Fun()
+        end
+    end),
+    link_virtual(Parent, Child),
+    Child ! {'$eel_go', Parent},
+    Child;
+spawn_link_eel(Fun) -> erlang:error({bad_argument, spawn_link, Fun}).
+
+spawn_monitor_eel(Fun) when is_function(Fun, 0) ->
+    Parent = self(),
+    Child = erlang:spawn(fun() ->
+        receive
+            {'$eel_go', Parent} ->
+                put('$eel_parent', Parent),
+                Fun()
+        end
+    end),
+    Ref = erlang:monitor(process, Child, [{tag, down}]),
+    Child ! {'$eel_go', Parent},
+    {Child, Ref};
+spawn_monitor_eel(Fun) -> erlang:error({bad_argument, spawn_monitor, Fun}).
+
+%% --- virtual links ---
+%%
+%% Erlang tags link exit messages with the atom 'EXIT', which eel cannot spell
+%% (capitals are snake_cased: Exit -> exit), and monitor/3 lets us choose the
+%% monitor tag but not the link tag.  eel links therefore go through a small
+%% server: it keeps the symmetric edge set, monitors the linked processes and
+%% delivers the eel-shaped (exit, From, Reason) message, or an ordinary exit
+%% signal to a process that does not trap exits.  The graph is exposed by
+%% get_links/get_info; real links established by Erlang code are still shown
+%% (and keep their ordinary Erlang behaviour).
+
+virtual_neighbors(Pid) ->
+    case ets:whereis(?LINKS_TABLE) of
+        undefined -> [];
+        _ -> [Neighbor || {_, Neighbor} <- ets:lookup(?LINKS_TABLE, Pid)]
+    end.
+
+merge_links(RawLinks, VirtualLinks) ->
+    RawLinks ++ [N || N <- VirtualLinks, not lists:member(N, RawLinks)].
+
+filter_link_server(Pids) ->
+    case erlang:whereis(?LINK_SERVER) of
+        undefined -> Pids;
+        Server -> [P || P <- Pids, P =/= Server]
+    end.
+
+link_virtual(Pid, Other) when is_pid(Other) ->
+    case link_server_call({link, Pid, Other}) of
+        ok -> true;
+        dead -> deliver_exit(Pid, Other, noproc), true
+    end;
+link_virtual(_Pid, Other) -> erlang:error({bad_argument, link, Other}).
+
+unlink_virtual(Pid, Other) ->
+    link_server_call({unlink, Pid, Other}).
+
+link_server_call(Request) ->
+    Server = ensure_link_server(),
+    MonitorRef = erlang:monitor(process, Server),
+    Ref = make_ref(),
+    Server ! {link_call, self(), Ref, Request},
+    receive
+        {link_reply, Ref, Reply} ->
+            erlang:demonitor(MonitorRef, [flush]),
+            Reply;
+        {'DOWN', MonitorRef, process, Server, Reason} ->
+            erlang:error({link_server_down, Reason})
+    end.
+
+ensure_link_server() ->
+    case erlang:whereis(?LINK_SERVER) of
+        undefined -> start_link_server();
+        Pid -> Pid
+    end.
+
+start_link_server() ->
+    Starter = self(),
+    Candidate = erlang:spawn(fun() ->
+        try erlang:register(?LINK_SERVER, self()) of
+            true ->
+                ets:new(?LINKS_TABLE, [named_table, protected, bag]),
+                Starter ! {?LINK_SERVER, self(), started},
+                link_server_loop(#{})
+        catch
+            error:badarg ->
+                Starter ! {?LINK_SERVER, self(), lost}
+        end
+    end),
+    receive
+        {?LINK_SERVER, Candidate, started} -> Candidate;
+        {?LINK_SERVER, Candidate, lost} -> ensure_link_server()
+    after 5000 ->
+        exit(Candidate, kill),
+        erlang:error(link_server_start_failed)
+    end.
+
+link_server_loop(Monitors) ->
+    receive
+        {link_call, From, Ref, {link, A, B}} ->
+            {Reply, Monitors1} = link_server_link(A, B, Monitors),
+            From ! {link_reply, Ref, Reply},
+            link_server_loop(Monitors1);
+        {link_call, From, Ref, {unlink, A, B}} ->
+            ets:delete_object(?LINKS_TABLE, {A, B}),
+            ets:delete_object(?LINKS_TABLE, {B, A}),
+            Monitors1 = maybe_drop_monitor(B, maybe_drop_monitor(A, Monitors)),
+            From ! {link_reply, Ref, ok},
+            link_server_loop(Monitors1);
+        {'DOWN', MonitorRef, process, Pid, Reason} ->
+            link_server_loop(
+                link_server_down(Pid, MonitorRef, Reason, Monitors)
+            )
+    end.
+
+link_server_link(A, A, Monitors) -> {ok, Monitors};
+link_server_link(A, B, Monitors) ->
+    case erlang:is_process_alive(B) of
+        false -> {dead, Monitors};
+        true ->
+            ensure_edge(A, B),
+            Monitors1 = ensure_link_monitor(A, ensure_link_monitor(B, Monitors)),
+            {ok, Monitors1}
+    end.
+
+ensure_edge(A, B) ->
+    case ets:member(?LINKS_TABLE, {A, B}) of
+        true -> ok;
+        false -> ets:insert(?LINKS_TABLE, {A, B})
+    end,
+    case ets:member(?LINKS_TABLE, {B, A}) of
+        true -> ok;
+        false -> ets:insert(?LINKS_TABLE, {B, A})
+    end.
+
+ensure_link_monitor(Pid, Monitors) ->
+    case maps:is_key(Pid, Monitors) of
+        true -> Monitors;
+        false -> Monitors#{Pid => erlang:monitor(process, Pid)}
+    end.
+
+maybe_drop_monitor(Pid, Monitors) ->
+    case ets:lookup(?LINKS_TABLE, Pid) of
+        [] ->
+            case maps:find(Pid, Monitors) of
+                {ok, MonitorRef} ->
+                    erlang:demonitor(MonitorRef, [flush]),
+                    maps:remove(Pid, Monitors);
+                error -> Monitors
+            end;
+        _ -> Monitors
+    end.
+
+link_server_down(Pid, MonitorRef, Reason, Monitors) ->
+    case maps:get(Pid, Monitors, undefined) of
+        MonitorRef ->
+            Monitors1 = maps:remove(Pid, Monitors),
+            Neighbors = virtual_neighbors(Pid),
+            lists:foreach(fun(Neighbor) ->
+                ets:delete_object(?LINKS_TABLE, {Pid, Neighbor}),
+                ets:delete_object(?LINKS_TABLE, {Neighbor, Pid})
+            end, Neighbors),
+            lists:foldl(fun(Neighbor, AccMonitors) ->
+                deliver_exit(Neighbor, Pid, Reason),
+                maybe_drop_monitor(Neighbor, AccMonitors)
+            end, Monitors1, Neighbors);
+        _ -> Monitors
+    end.
+
+deliver_exit(Pid, _From, kill) -> erlang:exit(Pid, kill);
+deliver_exit(Pid, From, Reason) ->
+    case erlang:process_info(Pid, trap_exit) of
+        {trap_exit, true} -> erlang:send(Pid, {'exit', From, Reason});
+        {trap_exit, false} -> erlang:exit(Pid, Reason);
+        undefined -> ok
+    end.
+
+%% --- builtins near processes ---
+
+whereis_name(Name) when is_atom(Name) ->
+    case erlang:whereis(Name) of
+        undefined -> nil;
+        Pid -> Pid
+    end;
+whereis_name(Name) -> erlang:error({bad_argument, whereis, Name}).
+
+sleep(Ms) when is_integer(Ms), Ms >= 0 ->
+    timer:sleep(Ms),
+    nil;
+sleep(Ms) -> erlang:error({bad_argument, sleep, Ms}).
+
+exit_current(Reason) -> erlang:exit(Reason).
+
+%% --- application helpers ---
+
+app(Name) when is_atom(Name) -> {eel_app, Name};
+app(Name) -> erlang:error({bad_argument, app, Name}).
+
+apps() ->
+    [{Name, to_binary(Description), to_binary(Version)}
+     || {Name, Description, Version} <- application:which_applications()].
+
+to_binary(Bin) when is_binary(Bin) -> Bin;
+to_binary(Chars) -> unicode:characters_to_binary(Chars).
+
+app_get_env(App, Key) ->
+    case application:get_env(App, Key) of
+        {ok, Value} -> Value;
+        undefined -> nil
+    end.
+
+app_get_env_default(App, Key, Default) ->
+    case application:get_env(App, Key) of
+        {ok, Value} -> Value;
+        undefined -> Default
+    end.
+
+app_result(_Operation, _App, ok) -> true;
+app_result(Operation, App, {error, Reason}) ->
+    erlang:error({application_error, Operation, App, Reason}).
+
+app_start(App) ->
+    case application:start(App) of
+        ok -> true;
+        {error, {already_started, App}} -> true;
+        {error, Reason} -> erlang:error({application_error, start, App, Reason})
+    end.
+
+app_ensure_started(App) ->
+    case application:ensure_all_started(App) of
+        {ok, _Started} -> true;
+        {error, Reason} ->
+            erlang:error({application_error, ensure_started, App, Reason})
+    end.
+
+app_stop(App) ->
+    case application:stop(App) of
+        ok -> true;
+        {error, {not_started, App}} -> true;
+        {error, Reason} -> erlang:error({application_error, stop, App, Reason})
+    end.
+
+app_load(App) ->
+    case application:load(App) of
+        ok -> true;
+        {error, {already_loaded, App}} -> true;
+        {error, Reason} -> erlang:error({application_error, load, App, Reason})
+    end.
+
+app_unload(App) ->
+    case application:unload(App) of
+        ok -> true;
+        {error, {not_loaded, App}} -> true;
+        {error, Reason} -> erlang:error({application_error, unload, App, Reason})
+    end.
+
+app_get_key(App, Key) ->
+    case application:get_key(App, Key) of
+        {ok, Value} -> app_value(Key, Value);
+        undefined -> nil
+    end.
+
+app_get_keys(App) ->
+    case application:get_all_key(App) of
+        {ok, Pairs} ->
+            maps:from_list([{Key, app_value(Key, Value)} || {Key, Value} <- Pairs]);
+        undefined -> nil
+    end.
+
+%% The .app file carries its textual fields as Erlang charlists; eel strings are
+%% binaries, so those two fields are converted.  Everything else is kept raw.
+app_value(Key, Value) when (Key =:= vsn orelse Key =:= description),
+                           is_list(Value) ->
+    unicode:characters_to_binary(Value);
+app_value(_Key, Value) -> Value.
+
+app_get_dir(App) ->
+    case code:lib_dir(App) of
+        {error, _} ->
+            %% A flat eel build keeps <app>.app directly in ebin, which
+            %% code:lib_dir/1 does not recognise as a lib directory.
+            case code:where_is_file(atom_to_list(App) ++ ".app") of
+                non_existing -> nil;
+                Path -> to_binary(filename:dirname(Path))
+            end;
+        Path -> to_binary(Path)
+    end.
+
+app_get_master(App) ->
+    case application_controller:get_master(App) of
+        undefined -> nil;
+        Pid -> Pid
+    end.
+
+app_get_processes(App) ->
+    case application_controller:get_master(App) of
+        undefined -> [];
+        Master ->
+            [Master | lists:flatmap(fun tree_processes/1, app_roots(Master))]
+    end.
+
+app_roots(Master) ->
+    try application_master:get_child(Master) of
+        {Root, _App} when is_pid(Root) -> [Root];
+        _ -> []
+    catch
+        _:_ -> []
+    end.
+
+tree_processes(Pid) ->
+    case supervisor_children(Pid) of
+        not_supervisor -> [Pid];
+        Children -> [Pid | lists:flatmap(fun child_processes/1, Children)]
+    end.
+
+child_processes({_Id, Child, supervisor, _Modules}) when is_pid(Child) ->
+    tree_processes(Child);
+child_processes({_Id, Child, _Type, _Modules}) when is_pid(Child) -> [Child];
+child_processes(_) -> [].
+
+supervisor_children(Pid) ->
+    try gen_server:call(Pid, which_children, 200) of
+        Children when is_list(Children) -> Children;
+        _ -> not_supervisor
+    catch
+        _:_ -> not_supervisor
     end.
 
 %% --- print and the Python-like value display ---

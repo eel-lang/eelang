@@ -5,8 +5,11 @@
 ## [Unreleased]
 ### Added
 - `.eel` files: their own language, file type and PSI file on top of the Python plugin's parser
-- new-era eel rules: no loops, classes, exceptions, mutation (`|=`/`+=`), sets, f-strings, bytes,
-  slices, starred expressions, walrus, `is`/`is not`, bitwise operators or comparison chains
+- new-era eel rules: no loops, classes, mutation (`|=`/`+=`), sets, bytes,
+  starred expressions, walrus, `is`/`is not`, bitwise operators or comparison chains
+- `try/except/else/finally` with error-kind selectors, an `as` alias and the compiler's
+  all-paths scope rules; `except*` and a non-final bare `except:` stay errors
+- slices and f-strings (interpolation only; conversions and format specifiers stay errors)
 - flat modules with canonical CapWords names: `from Lists import map`, `Lists.map(...)`; `import`,
   hierarchical and relative imports are errors, module names and import aliases are validated
 - function values only with explicit arity (`f/N`, `Lists.map/N`, `map/N`); module functions

@@ -244,8 +244,34 @@ def _scan_block(stmts, bound: set[str], *, top_level: bool,
                 paths.append(branch)
             if paths:
                 bound = set.intersection(*paths)
+        elif isinstance(stmt, ast.Try):
+            body_bound = set(bound)
+            _scan_block(stmt.body, body_bound, top_level=False, import_names=import_names)
+            paths = []
+            if stmt.orelse:
+                normal_bound = set(body_bound)
+                _scan_block(stmt.orelse, normal_bound, top_level=False,
+                            import_names=import_names)
+                paths.append(normal_bound)
+            else:
+                paths.append(body_bound)
+            for handler in stmt.handlers:
+                branch = set(bound)
+                if _binding_name(handler.name):
+                    branch.add(handler.name)
+                _scan_block(handler.body, branch, top_level=False,
+                            import_names=import_names)
+                paths.append(branch)
+            merged = set.intersection(*paths)
+            if stmt.finalbody:
+                final_bound = set(bound)
+                _scan_block(stmt.finalbody, final_bound, top_level=False,
+                            import_names=import_names)
+                bound = merged | final_bound
+            else:
+                bound = merged
         # Expr/Return/Pass bind nothing; constructs outside the language (for, while,
-        # class, try, with, assert, ...) contribute no declarations.
+        # class, with, assert, ...) contribute no declarations.
     return bound
 
 

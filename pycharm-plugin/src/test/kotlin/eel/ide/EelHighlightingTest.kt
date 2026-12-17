@@ -176,6 +176,36 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_valid_extended_stdlib_methods() = checkValid(
+        """
+        def f(xs, d, s, p, a):
+            (xs.filter(lambda x: x), xs.sort(), xs.sort(lambda x: x),
+             xs.sort_desc(), xs.sort_desc(lambda x: x), xs.reverse(), xs.index(1),
+             xs.flatten(), xs.unique(), xs.join(","), xs.map(lambda x: x),
+             xs.count(1), d.get("k"), d.get("k", 0),
+             (1, 2).map(lambda x: x), (1, 2).index(1), (1, 2).reverse(),
+             (1, 2).sort(), (1, 2).count(1),
+             s.find("a"), s.rfind("a"), s.partition(","), s.rpartition(","),
+             s.rsplit(","), s.split(",", 1), s.strip("x"), s.lstrip("x"),
+             s.rstrip("x"), s.to_atom(),
+             p.is_alive(), p.get_info(), p.get_status(), p.get_name(),
+             p.get_dict(), p.get_parent(), p.get_links(), p.link(p),
+             p.unlink(p), p.monitor(p), p.demonitor(p), p.demonitor(p, True),
+             p.get_monitors(), p.get_monitored_by(), p.send("x"),
+             p.send_after(1, "x"), p.exit("x"), p.kill(), p.trap_exit(True),
+             p.is_trapping_exit(), p.register(Name),
+             a.get_env(), a.get_env("k"), a.get_env("k", 0), a.set_env("k", 1),
+             a.unset_env("k"), a.is_loaded(), a.is_running(), a.start(),
+             a.ensure_started(), a.stop(), a.load(), a.unload(), a.get_key(Vsn),
+             a.get_keys(), a.get_version(), a.get_description(), a.get_modules(),
+             a.get_deps(), a.get_dir(), a.get_master(), a.get_processes())
+
+        def g():
+            (apps(), app(Kernel), whereis(Name), spawn_link(lambda: None),
+             spawn_monitor(lambda: None), sleep(1), exit(Ok))
+        """,
+    )
+
     fun test_valid_scopes_comprehensions_and_rebinding() = checkValid(
         """
         def f(xs, c):
@@ -235,6 +265,36 @@ class EelHighlightingTest : BasePlatformTestCase() {
         """,
     )
 
+    fun test_valid_slices_and_fstrings() = checkValid(
+        """
+        def slices(xs, s):
+            (xs[1:4], xs[::-1], xs[1:4:2], xs[:], s[1:4], (1, 2)[1:])
+        def fstrings(x):
+            (f"hi {x}", f"{x + 1}", f"{{x}}")
+        """,
+    )
+
+    fun test_valid_try_except_else_finally() = checkValid(
+        """
+        def safe(xs):
+            try:
+                try:
+                    first = xs[0]
+                except (Badarith, BadIndex) as error:
+                    first = error
+                else:
+                    second = first + 1
+                    second
+                finally:
+                    done = True
+                done
+            except Error as reason:
+                reason
+            finally:
+                cleaned = True
+        """,
+    )
+
     // ---- forbidden syntax (compiler messages) ------------------------------------------------
 
     fun test_loops_classes_and_delete_are_forbidden() {
@@ -245,7 +305,6 @@ class EelHighlightingTest : BasePlatformTestCase() {
     }
 
     fun test_exceptions_and_scoping_statements_are_forbidden() {
-        assertMessage("statement Try is not supported", "def f(x):\n    try:\n        x\n    finally:\n        x")
         assertMessage("statement With is not supported", "def f(x):\n    with x:\n        x")
         assertMessage("statement Global is not supported", "def f():\n    global x")
         assertMessage("statement Nonlocal is not supported", "def f():\n    x = 1\n    def g():\n        nonlocal x\n        x")
@@ -255,13 +314,44 @@ class EelHighlightingTest : BasePlatformTestCase() {
         assertMessage("async functions are not supported", "async def f(x):\n    x")
     }
 
+    fun test_try_scope_and_selectors() {
+        assertMessage(
+            "except expects an error kind atom (e.g. Badarith, Error) or a tuple of error kinds",
+            "def f():\n    try:\n        1\n    except nope:\n        2",
+        )
+        assertMessage(
+            "bare except must be last",
+            "def f():\n    try:\n        1\n    except:\n        2\n    except Badarith:\n        3",
+        )
+        assertMessage(
+            "except* is not supported",
+            "def f():\n    try:\n        1\n    except* Badarith:\n        2",
+        )
+        assertMessage(
+            "name 'first' is not defined",
+            "def f():\n    try:\n        first = 1\n    except:\n        first",
+        )
+        assertMessage(
+            "unsafe variable 'x'",
+            "def f(c):\n    try:\n        if c:\n            x = 1\n    except:\n        pass\n    x",
+        )
+        assertMessage(
+            "unsafe variable 'x'",
+            "def f():\n    try:\n        x = 1\n    finally:\n        x",
+        )
+        assertMessage(
+            "unsafe variable 'x'",
+            "def f():\n    try:\n        x = 1\n    finally:\n        x = 2\n    x",
+        )
+    }
+
     fun test_unsupported_literals_operators_and_containers() {
         assertMessage("sets are not supported", "def f():\n    x = {1, 2}")
         assertMessage("eel has no sets — set comprehension is not supported", "def f(xs):\n    {x for x in xs}")
         assertMessage("generator expressions are not supported yet", "def f(xs):\n    (x for x in xs)")
-        assertMessage("f-strings are not supported yet", "def f():\n    f\"n\"")
+        assertMessage("f-string conversions are not supported", "def f(x):\n    f\"{x!r}\"\n")
+        assertMessage("f-string formatting is not supported", "def f(x):\n    f\"{x:>10}\"\n")
         assertMessage("bytes literals are not supported", "def f():\n    b\"x\"")
-        assertMessage("slices are not supported yet", "def f(xs):\n    xs[1:2]")
         assertMessage("walrus operator := is not supported", "def f(x):\n    print(y := x)")
         assertMessage("identity comparisons (is/is not) are not supported", "def f(a, b):\n    a is b")
         assertMessage("identity comparisons (is/is not) are not supported", "def f(a, b):\n    a is not b")

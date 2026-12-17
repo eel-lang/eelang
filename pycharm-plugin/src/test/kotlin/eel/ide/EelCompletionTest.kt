@@ -75,7 +75,10 @@ class EelCompletionTest : BasePlatformTestCase() {
 
     fun test_all_eel_builtins_complete() {
         val names = complete("def f(xs):\n    <caret>", "builtins.eel")
-        for (builtin in listOf("print", "zip", "enumerate", "range", "len", "send", "self", "spawn")) {
+        for (builtin in listOf(
+            "print", "zip", "enumerate", "range", "len", "send", "self", "spawn",
+            "spawn_link", "spawn_monitor", "whereis", "exit", "sleep", "app", "apps",
+        )) {
             assertTrue("eel builtin '$builtin' did not complete", builtin in names)
         }
     }
@@ -84,6 +87,27 @@ class EelCompletionTest : BasePlatformTestCase() {
         val names = complete("def f():\n    <caret>", "receive.eel")
         assertTrue("receive" in names)
         assertTrue("Timeout" in names)
+    }
+
+    fun test_try_branch_locals_and_the_handler_alias_complete() {
+        val names = complete(
+            """
+            def f(xs):
+                try:
+                    total = xs[0]
+                except BadIndex as error:
+                    total = error
+                else:
+                    other = total
+                finally:
+                    done = True
+                <caret>
+            """,
+            "try.eel",
+        )
+        assertTrue("total" in names)
+        assertTrue("error" in names)
+        assertTrue("done" in names)
     }
 
     fun test_a_module_function_and_an_import_complete() {

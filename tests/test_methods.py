@@ -88,11 +88,11 @@ def test_wrong_receiver_is_a_named_error():
 def test_methods_are_non_mutating_and_unknown_are_compile_errors():
     for source, message in [
         ("def f():\n    [1].append(2)\n", "not supported"),
-        ("def f():\n    \"a\".find(\"b\")\n", "not supported"),
         ("def f():\n    {\"a\": 1}.merge({})\n", "not supported"),
         ("def f():\n    [1].map()\n", "not supported"),
         ("def f():\n    {\"a\": 1}.get()\n", "not supported"),
-        ("def f():\n    \"a\".split(\",\", 1)\n", "not supported"),
+        ("def f():\n    \"a\".split(\",\", 1, 2)\n", "not supported"),
+        ("def f():\n    [1].sort(1, 2)\n", "not supported"),
     ]:
         with pytest.raises(EelError, match=message):
             compile_source(source, "src/m.eel", "m")

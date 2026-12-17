@@ -80,7 +80,10 @@
 
 - Строки `"..."`, `'...'`, тройные, с префиксами `r`/`u` → binary
   `<<"..."/utf8>>`; стиль кавычек не различается. `bytes` (`b"..."`, `bytes`) —
-  ошибка компиляции. f-строки в первом milestone не поддерживаются — ошибка компиляции.
+  ошибка компиляции. f-строки (`f"..."`) дают binary: поле `{expr}` подставляет
+  `eel_rt:str(expr)` (тот же вывод, что у `print`), `{{`/`}}` — литеральные скобки.
+  Поддерживается только `{expr}` без conversion и format spec: `!s`/`!r`/`!a`,
+  `f"{expr:...}"` и debug-форма `f"{expr=}"` — ошибка компиляции.
 - Целые: десятичные, hex/octal/binary (`0x`, `0o`, `0b`), с `_`-разделителями →
   Erlang integer. Float — Erlang float. В паттерне знаковое число — один литерал.
 - Атомы:
@@ -97,8 +100,8 @@
   ключ может быть произвольным выражением, в паттерне — только литерал (см. §2).
 - Распаковки `*x`/`**x` в литералах и вызовах не поддерживаются; `*args`/`**kwargs`
   в параметрах не поддерживаются.
-- Sets, bytes, f-строки, slices, сравнения-цепочки (`a < b < c`) в первом milestone
-  не поддерживаются — ошибки компиляции.
+- Sets, bytes, сравнения-цепочки (`a < b < c`) в первом milestone не поддерживаются —
+  ошибки компиляции.
 
 ### 1.3. Ячейки (второй этап)
 
@@ -204,6 +207,7 @@
     Одна ветка с guard'ом, type pattern или or-pattern разрешена — эквивалента через
     `=` у них нет. `match receive():` — исключение: одна обычная ветка (без таймаута —
     ждёт сообщение бесконечно) или только Timeout допустимы.
+
 - Truthiness — Python: false для `False`, `None`, `0`, `0.0`, пустых строк, списков,
   кортежей и словарей.
 - `and`/`or` ленивые и возвращают операнд; `not` возвращает boolean.
@@ -222,8 +226,10 @@
     guard. Python-truthiness разворачивается компилятором в guard-выражения (без
     вызова `eel_rt`); guard, который не может вычислиться (например, `a - b` на
     нечислах), считается false.
-- Процессы: `match receive():`, `Timeout(ms)`, `send`, `self`, `spawn`.
-- `len`, `print`, `range`, `zip`, `enumerate`, `send`, `self`, `spawn` — обычные имена:
+- Процессы и приложения: `match receive():`, `Timeout(ms)`, `send`, `self`, `spawn`,
+  `spawn_link`, `spawn_monitor`, `whereis`, `exit`, `sleep`, `app`, `apps`.
+- `len`, `print`, `range`, `zip`, `enumerate`, `send`, `self`, `spawn`, `spawn_link`,
+  `spawn_monitor`, `whereis`, `exit`, `sleep`, `app`, `apps` — обычные имена:
   переменная или параметр с тем же именем побеждает builtin (как в Python), локальный
   `def` с тем же именем побеждает builtin; импорт с тем же именем побеждает builtin
   (см. §5).
@@ -240,9 +246,47 @@
     порядок list-comprehension сохраняется.
 - Правило по умолчанию: всё, что не описано в спеке как поддерживаемое, — ошибка
   компиляции (эмиттер проходит по белому списку узлов AST, неизвестный узел не
-  пропускается). В частности, не поддерживаются `for`, `while`, `class`, `try`,
-  `with`, `del`, `raise`, `assert`, `async`, `await`, `yield`, `global`, `nonlocal`,
-  walrus `:=`, `is`/`is not`. `pass` — no-op.
+  пропускается). В частности, не поддерживаются `for`, `while`, `class`, `with`,
+  `del`, `raise`, `except*`, `assert`, `async`, `await`, `yield`, `global`,
+  `nonlocal`, walrus `:=`, `is`/`is not`. `pass` — no-op.
+
+### 3.1. Ошибки: try/except/else/finally
+
+- `try/except/else/finally` — statement; в хвосте даёт значение успешного try-тела
+  (или `else`, если он есть) либо выполненного обработчика. Значение `finally`
+  игнорируется. `else` выполняется только после нормального завершения try-тела;
+  ошибки из `else` теми же обработчиками не ловятся. `finally` выполняется на всех
+  выходах, включая необработанную ошибку, `exit` и `throw`; ошибка из `finally`
+  заменяет исходную. `except*` и пользовательский `raise` не поддерживаются.
+- `try/except` перехватывает только Erlang-ошибки (`error`). `exit` и `throw` не
+  перехватываются, но `finally` выполняется; необработанная ошибка после `finally`
+  выбрасывается заново с исходными классом и stacktrace.
+- Селектор `except` статический. `except:` без селектора ловит любую ошибку;
+  `except Kind:` называет атом-вид ошибки: он ловит причину, равную этому атому,
+  или tuple-причину с этим атомом первым элементом (`Badarith` → `badarith` /
+  `{badarith, …}`, `BadIndex` → `{bad_index, 5}`). `Error` — catch-all для любых
+  ошибок. Несколько видов задаются tuple или `|`: `except (Badarith, BadIndex):`,
+  `except Badarith | BadIndex:`. Переменные, литералы, вызовы и прочие выражения в
+  селекторе — ошибка компиляции. Обработчики проверяются сверху вниз, первый
+  подошедший выполняет тело; если ни один не подошёл, ошибка распространяется дальше.
+  Bare `except:` обязан быть последним.
+- `except Kind as e:` связывает `e` с полной причиной ошибки: `badarith` для `1/0`,
+  `{bad_index, 5}` для `[1][5]`. Имя alias — lowercase; связывание идёт по обычным
+  правилам `=` (если имя уже связано до try, alias — match против него).
+- Scope как у ветвей: тело try, каждый обработчик, `else` и `finally` — отдельные
+  пути. Обработчик стартует со scope на входе в try и не видит имён, связанных в
+  try-теле; alias входит в scope этого обработчика. `finally` тоже стартует со
+  scope входа, но имена, связанные в try/обработчиках/`else`, считаются в нём maybe:
+  чтение или перепривязка такого имени в `finally` — `unsafe variable`. Новые имена,
+  впервые связанные в `finally`, разрешены.
+- После всего try имя definitely bound, если оно definitely bound на всех нормальных
+  путях завершения (try-тело/`else` и каждый обработчик) или связано в `finally`.
+  Имя только части путей — `unsafe variable` при использовании после. Имена,
+  связанные в `finally`, экспортируются и после нормального завершения, и после
+  обработчика (если управление дошло после try).
+- `return` разрешён только в хвостовой позиции: в try-теле — если нет `else` и весь
+  try в хвосте; в `else` и обработчиках — если try в хвосте; в `finally` — никогда.
+  Если у try есть `else`, его try-тело не tail position.
 
 ## 4. Операторы и базовые операции
 
@@ -261,8 +305,11 @@
 - `xs[i]`, `d['k']`, `len(x)`, `y in x`, `y not in x`, `a if c else b` — `eel_rt`
   (Python-семантика): отрицательные индексы, индексация строки по символам,
   отсутствующий ключ/индекс — падение, `len` строки в символах, `in` строгий (`=:=`)
-  для list/tuple, `maps:is_key` для dict. Slices, сравнения-цепочки и побитовые
-  операторы не поддерживаются.
+  для list/tuple, `maps:is_key` для dict.
+- `xs[start:stop:step]` — Python-семантика: пропущенная граница (`None`) — значение по
+  умолчанию, отрицательные индексы и шаг, шаг 0 — runtime-ошибка. Результат того же
+  типа: list, tuple или binary (строка режется по символам). Другие receiver'ы —
+  runtime `bad_argument`. Сравнения-цепочки и побитовые операторы не поддерживаются.
 - `print(x)` — Python-подобный вывод, возвращает `nil`.
 - `range`, `zip`, `enumerate` — Python-семантика, eager-списки; имена redefinable.
 - Никакого `++`, `rem`/`div`/`math:pow` в языке нет.
@@ -272,10 +319,25 @@
 - Один Erlang-модуль, не VM; отдельное OTP-приложение-зависимость.
 - Экспортирует: `truthy/1`, `add/2`, `lt/2`, `le/2`, `gt/2`, `ge/2`, `mod/2`,
   `floordiv/2`, `pow/2`, `not_/1`, `iter/1`, `range/3`, `zip/2`, `enumerate/2`,
-  `join/2`, `at/2`, `length/1`, `count/2`, `contains/2`, `print/1`, `str/1`
+  `join/2`, `at/2`, `slice/4`, `length/1`, `count/2`, `contains/2`, `method/3`,
+  `spawn_eel/1`, `spawn_link_eel/1`, `spawn_monitor_eel/1`, `whereis_name/1`,
+  `sleep/1`, `exit_current/1`, `app/1`, `apps/0`, `print/1`, `str/1`
   (+ внутренние `str_tuple/1`, `str_map/1`). `count/2` считает элементы `=:=` для
-  list/tuple (тип receiver проверяет диспетчер методов); остальные методы
-  компилируются в вызовы OTP/инлайн, без дополнительных runtime-хелперов.
+  list/tuple. `method/3` — runtime-диспетчер новых методов (арность и имя уже
+  проверены компилятором): он проверяет тип receiver и для ошибки отдаёт
+  `{bad_receiver, Method, Value}`. Старые строковые/словарные методы компилируются
+  в вызовы OTP/инлайн, как раньше.
+- `spawn_eel/1`, `spawn_link_eel/1`, `spawn_monitor_eel/1` — builtins `spawn`,
+  `spawn_link`, `spawn_monitor`: запоминают pid родителя в process dictionary
+  ребёнка (для `get_parent()`). `whereis_name/1` возвращает `nil` вместо
+  `undefined`; `exit_current/1` — builtin `exit(reason)`; `sleep/1` — `sleep(ms)`
+  (целое `ms >= 0`, возвращает `nil`).
+- Линки, созданные eel-методами `link`/`unlink` и `spawn_link`, ведёт runtime
+  (симметричный граф + мониторинг процессов), чтобы сообщение о смерти по линку
+  приходило eel-атомом `exit` (нижний регистр), а не Erlang-атомом `'EXIT'`;
+  `get_links()`/`get_info()` показывают и эти, и обычные Erlang-линки. Мониторы
+  используют `erlang:monitor(process, P, [{tag, down}])`: сообщение
+  `(Down, ref, Process, p, reason)`.
 - Всё, что выражается Erlang-гардом, инлайнится; `eel_rt` — для Python-семантики,
   которую нельзя выразить одним гардом.
 - Имя `eel_rt` зарезервировано и не может быть перекрыто пользовательским модулем.
@@ -340,23 +402,70 @@
 
 ## 6. Методы стандартной библиотеки
 
-- Только на stdlib-структурах; non-mutating; closed whitelist; неизвестное имя/арность —
-  ошибка компиляции.
-- Диспетчеризация по имени; receiver проверяется по типу в runtime; неправильный
-  receiver — `{bad_receiver, Method, Value}`.
-- Конкретная таблица:
-  - list: `map(f/1)` → `lists:map/2`; `count(x)` → число элементов `=:=`;
-  - tuple: `count(x)`; `map` у tuple нет;
-  - dict/map: `map(f/2)` → `maps:map/2` (`f`: key, value → новое значение);
-    `keys()` → `maps:keys/1`; `values()` → `maps:values/1`;
-    `items()` → `maps:to_list/1`; `get(k)` → `maps:get(K, M, nil)`;
-    `get(k, d)` → `maps:get(K, M, D)`;
-  - str (binary): `startswith(s)`, `endswith(s)`, `lower()`, `upper()`,
-    `strip()`, `lstrip()`, `rstrip()`, `split()`, `split(s)`, `join(parts)`,
-    `replace(old, new)`, `splitlines()`;
-- Коллизии по имени: `map` (list/map) и `count` (list/tuple) диспетчеризуются по типу
-  receiver; для остальных имён тип однозначен.
-- Мутирующих методов нет.
+- Только на stdlib-структурах; closed whitelist пар (имя, арность); неизвестное
+  имя/арность — ошибка компиляции. Диспетчеризация по имени; receiver проверяется по
+  типу в runtime; неправильный receiver — `{bad_receiver, Method, Value}`.
+- Методы list/tuple/dict/str не мутируют значение и возвращают новое (или результат).
+  Методы pid и application — намеренное исключение: они выполняют действия
+  (`link`, `monitor`, `exit`, `set_env`, `start`, …).
+- Общие имена диспетчеризуются по типу receiver: `map` (list → list, tuple → tuple,
+  dict → dict), `count` (list/tuple), `join` (`str.join(parts)` и `parts.join(sep)`),
+  `index` (list/tuple), `reverse` (list/tuple), `sort` (list/tuple, `key` только у
+  list), `get` (dict).
+- list: `map(f)`, `count(x)` (элементы `=:=`), `filter(f)` (Python truthiness `f(x)`),
+  `sort()` / `sort(key)` — новый устойчивый список по `<` языка (ключ вычисляется
+  один раз), `sort_desc()` / `sort_desc(key)` — то же по убыванию (устойчиво),
+  `reverse()`, `index(x)` (первый индекс с `=:=`; нет — runtime `{not_found, x}`),
+  `flatten()` (рекурсивно, только списки), `unique()` (`=:=`, порядок первых
+  вхождений), `join(sep)` (список строк → строка).
+- tuple: `count(x)`, `map(f)` → tuple, `index(x)`, `reverse()`, `sort()`.
+- dict/map: `map(f)` (`f`: key, value → новое значение), `keys()`, `values()`,
+  `items()`, `get(k)`, `get(k, d)`.
+- str (binary), индексы и длины — в символах: `startswith(s)`, `endswith(s)`,
+  `lower()`, `upper()`, `strip()`, `lstrip()`, `rstrip()`, `split()`, `split(s)`,
+  `join(parts)`, `replace(old, new)`, `splitlines()`, а также:
+  - `find(sub)`, `rfind(sub)` — индекс первого/последнего вхождения или `-1`
+    (пустая подстрока: `0`/длина строки);
+  - `partition(sep)`, `rpartition(sep)` — `(до, sep, после)` по первому/последнему
+    вхождению; если вхождения нет — `(s, "", "")` (пустой `sep` — ошибка);
+  - `split(sep, maxsplit)` — не больше `maxsplit` разрезов (`maxsplit < 0` — без
+    ограничения, `0` → `[s]`); `rsplit(sep)`;
+  - `strip(chars)`, `lstrip(chars)`, `rstrip(chars)` — резать любой символ из
+    перечисленных в `chars` (а не только пробелы);
+  - `to_atom()` — строка → атом (`binary_to_atom`; атомы в рантайме не очищаются).
+- pid — информация: `is_alive()`; `get_info()` (словарь полей `process_info`:
+  статус, память, текущая функция, mailbox и т.д.; у мёртвого — `None`);
+  `get_status()` (`Running`/`Waiting`/… — атомы); `get_name()` (зарегистрированное
+  имя-атом или `None`); `get_dict()` (process dictionary словарём); `get_parent()`
+  (pid родителя для процессов, порождённых через eel `spawn`/`spawn_link`/
+  `spawn_monitor`, иначе `None`); `get_links()`, `get_monitors()`,
+  `get_monitored_by()`. Для мёртвого процесса get-методы возвращают `None`,
+  `is_trapping_exit()` — `False`.
+- pid — связи и сигналы: `link(p)`, `unlink(p)`, `monitor(p)` → ref,
+  `demonitor(ref)`, `demonitor(ref, flush)`, `send(msg)` (то же, что
+  `send(p, msg)`; возвращает msg), `send_after(ms, msg)` → ref таймера,
+  `exit(reason)` — сигнал выхода (ловится `trap_exit`), `kill()` — безусловно,
+  `trap_exit(flag)`, `is_trapping_exit()`, `register(name)` (занятое имя — падение).
+  `link`/`unlink`/`monitor`/`demonitor`/`trap_exit` действуют на вызывающий процесс:
+  receiver обязан быть `self()`, иначе `{bad_receiver, ...}`.
+  Сообщение о смерти по линку при `trap_exit(True)` — `(Exit, from, reason)`;
+  монитора — `(Down, ref, Process, p, reason)`. Обычные действия возвращают `True`.
+- application: значение-приложение — `{eel_app, Name}`, его делает builtin
+  `app(Name)` (Name — атом: `app(Kernel)`); `apps()` — запущенные приложения
+  списком `(name, description, version)` (description/version — строки).
+  - `get_env(key)` → значение или `None`; `get_env(key, default)`; `get_env()` —
+    вся конфигурация словарём; `set_env(key, value)`; `unset_env(key)`;
+  - `is_loaded()`, `is_running()`; `load()`, `unload()`; `start()` (зависимости
+    должны быть уже запущены; уже запущено — не ошибка); `ensure_started()`
+    (запускает вместе с зависимостями); `stop()` (не было запущено — не ошибка).
+    Действия возвращают `True`; настоящая ошибка — runtime
+    `{application_error, Op, App, Reason}`; `load`/`unload` идемпотентны;
+  - `get_key(key)` (ключ спецификации `.app`: `Modules`, `Registered`,
+    `Applications`, `Vsn`, … или `None`); `get_keys()` — вся спецификация словарём;
+    `get_version()`, `get_description()` (строки), `get_modules()`, `get_deps()`;
+    `get_dir()` — каталог в code path (для плоской eel-сборки — ebin с `.app`);
+    `get_master()` — pid application master или `None`; `get_processes()` — pid
+    процессов приложения (master + обход supervisor-дерева; `[]`, если не запущено).
 - Map merge — `Maps.merge(m1, m2)`; метода `merge` нет.
 - `li.map(f)` и `Lists.map(f, li)` — один и тот же вызов.
 
@@ -433,7 +542,7 @@
     `DIR/src/*.eel` (и `eel_rt`) в `DIR/build/dev/erlang/<project>/ebin`, где
     `<project>` — имя каталога `DIR`; без compiler-daemon и инкрементального манифеста
     в следующем milestone (`--no-daemon` и `--force` принимаются как no-op для
-    совместимости интерфейса; `eel_rt.beam` кладётся в тот же ebin);
+    совместимости интерфейса; `eel_rt.beam` и `eel_rt.app` кладутся в тот же ebin);
   - `eel run DIR MODULE FUNCTION [ARG ...] [--force] [--no-daemon]` остаётся как
     раньше по смыслу: выполняет `eel build`, затем вызывает
     `MODULE:FUNCTION(Args)` через `erl -noshell -pa <ebin> -eval`, печатает результат
@@ -489,7 +598,8 @@ eel_rt/               # OTP-приложение рантайма
 ## 9. Ошибки и тесты
 
 - Unit/snapshot: forms, scope (включая `unsafe variable` — это ошибка компиляции),
-  паттерны, методы, импорты, операторы.
+  паттерны, методы, импорты, операторы, try/except (виды ошибок, порядок обработчиков,
+  `else`/`finally`, scope и экспорт имён, `exit`/`throw`).
 - BEAM-тесты: badmatch, методы, receive, декораторы.
 - Интеграция rebar3 — на этап rebar3.
 - Дифференциальный oracle с CPython сохраняет текущую степень покрытия (тот же
@@ -525,9 +635,12 @@ eel_rt/               # OTP-приложение рантайма
   - В differential-программах/импортах — capitalized-имена модулей (файлы lowercase).
 - Rejection-тесты: loops, classes, `|=`, `import Lists`, иерархические и вложенные
   импорты, неизвестные методы, локальный def vs импорт, переменная vs импорт, bytes,
-  f-строки, slices, comparison chains, set comprehension, `assert`, early return,
-  нелитеральные ключи dict-паттерна, `*` в tuple-паттерне, цель comprehension со
-  связанным именем, аннотация без значения, walrus.
+  f-string conversion/format spec/debug, comparison chains, set comprehension, `assert`,
+  early return, нелитеральные ключи dict-паттерна, `*` в tuple-паттерне, цель
+  comprehension со связанным именем, аннотация без значения, walrus, нестатический
+  селектор except, пустой tuple видов, bare `except:` не последним, `except*`,
+  uppercase alias, unsafe variable в `finally` и после try, `return` в `finally` или
+  в try-теле с `else`.
 - `tests` — pytest; интеграционные фикстуры — rebar3-проекты (позже).
 
 ## 10. Второй этап
@@ -545,7 +658,8 @@ eel_rt/               # OTP-приложение рантайма
 
 - Старый код с переприсваиванием, `import x`, иерархическими модулями и `|=` не
   компилируется.
-- Нет mutation, loops, classes, exceptions.
+- Нет mutation, loops, classes и пользовательского `raise`; `try/except` ловит
+  Erlang-ошибки, но не `exit`/`throw`.
 - Нет `++` и Erlang-операторов; операторы — Python.
 - Backward compatibility не гарантируется.
 
@@ -574,10 +688,21 @@ oracle, rejection-тестов и документации; конструкци
 - Локальный декорированный `def` вызывает из рекурсии декорируемую функцию, минуя
   декоратор; внешние вызовы идут через декоратор (§7).
 - `print` принимает ровно один аргумент (§4).
+- `f"{x}"` подставляет `eel_rt:str(x)`, а не Python `format(x, "")`: для атомов и
+  контейнеров это eel-вывод (как у `print`), поэтому вложенные строки не получают
+  кавычек; поддерживается только простое поле без conversion и format spec (§1.2).
 - `strip()`, `lstrip()`, `rstrip()`, `split()` считают пробелами только
   ` \t\n\r\f\v`, а не весь Unicode-whitespace, как Python (§6).
 - Словарь — Erlang map: порядок ключей при итерации, `keys()` и `items()` не
   определён; ключи `1` и `1.0` различны, в Python это один ключ (§1.2).
+- `except` принимает атомы-виды ошибок (и их tuple/`|`), а не произвольные выражения
+  классов; `Error` — catch-all, а `as e` даёт Erlang-reason, а не объект-исключение
+  (§3.1).
+- `try/except` не ловит `exit`/`throw`; `finally` не видит имён, связанных в
+  try/обработчиках (`unsafe variable`), а новые имена из `finally` экспортируются
+  после try (§3.1).
+- try-тело с `else` не является tail position: `return` в нём запрещён; `return` в
+  `finally` запрещён всегда (§3.1).
 
 ## 12. Отложено
 

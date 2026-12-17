@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import base64
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -284,6 +285,7 @@ def build(
 
     runtime = _runtime_path()
     COMPILER.runtime(str(runtime), str(ebin))
+    _write_runtime_app(runtime, ebin)
 
     # remove stale beams/erls from modules that disappeared (never eel_rt)
     current = set(modules)
@@ -303,3 +305,34 @@ def build(
     )
     (ebin / f"{app}.app").write_text(term_to_erlang(app_spec) + ".\n")
     return out
+
+
+def _write_runtime_app(runtime: pathlib.Path, ebin: pathlib.Path) -> None:
+    """Write ``eel_rt.app`` next to the runtime beam.
+
+    The project application lists ``eel_rt`` among its dependencies, and the
+    application API (``app(EelRt).ensure_started()`` and friends) looks the
+    resource up through the code path.  The source of truth for its metadata is
+    ``eel_rt.app.src``; only the (empty) module list is filled in here.
+    """
+    source = runtime.with_name("eel_rt.app.src")
+    if source.exists():
+        text = source.read_text(encoding="utf-8")
+        text = re.sub(
+            r"\{modules\s*,\s*\[\s*\]\}", "{modules, [eel_rt]}", text, count=1
+        )
+        (ebin / "eel_rt.app").write_text(text, encoding="utf-8")
+        return
+    app_spec = (
+        Atom("application"),
+        Atom("eel_rt"),
+        [
+            (Atom("description"), "eel language runtime"),
+            (Atom("vsn"), "0.5.0"),
+            (Atom("registered"), []),
+            (Atom("applications"), [Atom("kernel"), Atom("stdlib")]),
+            (Atom("env"), []),
+            (Atom("modules"), [Atom("eel_rt")]),
+        ],
+    )
+    (ebin / "eel_rt.app").write_text(term_to_erlang(app_spec) + ".\n")

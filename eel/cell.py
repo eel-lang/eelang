@@ -91,6 +91,12 @@ def cell_defs(body: list[ast.stmt]) -> list[tuple[str, int, int, bool]]:
             elif isinstance(node, ast.Match):
                 for case in node.cases:
                     walk(case.body, False)
+            elif isinstance(node, ast.Try):
+                walk(node.body, False)
+                for handler in node.handlers:
+                    walk(handler.body, False)
+                walk(node.orelse, False)
+                walk(node.finalbody, False)
 
     walk(body, True)
     return found

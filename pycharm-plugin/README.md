@@ -23,9 +23,15 @@ differently, and what eel does not have:
 - imports, function names, parameters, comprehension targets and import aliases are validated,
   including collisions with imported names and the reserved names (`receive`, `Timeout`,
   `eel_rt`, `eel_on_load`, `__eel_match__`, `__eel_key__`);
-- errors for syntax eel forbids: loops, classes, `del`, `try`, `with`, `global`, `nonlocal`,
-  `assert`, `raise`, `yield`, async functions, sets, f-strings, template strings, bytes, slices,
-  starred expressions, walrus, `is`/`is not`, bitwise operators, comparison chains, complex and
+- slices and simple f-strings are supported: slice bounds and f-string fields go through the
+  normal analysis; f-string conversions and format specifiers are errors;
+- `try/except/else/finally` with static error-kind selectors (`except Badarith:`,
+  `except (Badarith, BadIndex) as e:`, `except Error:` and bare `except:`); branch scoping
+  follows the compiler — handlers start at the try entry, `finally` treats names from the
+  try/handlers as unsafe, and only names bound on every completion path leave the statement;
+- errors for syntax eel forbids: loops, classes, `del`, `with`, `global`, `nonlocal`,
+  `assert`, `raise`, `yield`, async functions, sets, template strings, bytes, starred
+  expressions, walrus, `is`/`is not`, bitwise operators, comparison chains, complex and
   ellipsis literals, and augmented assignment (including `|=`);
 - pattern rules: a single plain `case` branch is an error (use `=`); type patterns and
   or-patterns are allowed; duplicate names in `case` patterns are errors; `case Timeout(ms):`

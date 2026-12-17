@@ -19,7 +19,10 @@ internal object EelNames {
     const val ATOM_KEY_MARKER = "__eel_key__"
 
     /** The functions the compiler provides: `BUILTINS` in `eel/emit.py`, callable by name only. */
-    val BUILTIN_FUNCTIONS = setOf("print", "zip", "enumerate", "range", "len", "send", "self", "spawn")
+    val BUILTIN_FUNCTIONS = setOf(
+        "print", "zip", "enumerate", "range", "len", "send", "self", "spawn",
+        "spawn_link", "spawn_monitor", "whereis", "exit", "sleep", "app", "apps",
+    )
 
     /** Defined by the runtime and resolved by name like any other, so nothing in a file points at them. */
     val BUILTINS = BUILTIN_FUNCTIONS + RECEIVE

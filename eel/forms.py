@@ -117,6 +117,17 @@ def case_(line: int, subject: tuple, clauses) -> tuple:
     return (Atom("case"), line, subject, list(clauses))
 
 
+def try_(line: int, body, of_clauses, catch_clauses, after_body) -> tuple:
+    return (
+        Atom("try"),
+        line,
+        list(body),
+        list(of_clauses),
+        list(catch_clauses),
+        list(after_body),
+    )
+
+
 def receive_(line: int, clauses, timeout=None, after_body=None) -> tuple:
     if timeout is None:
         return (Atom("receive"), line, list(clauses))

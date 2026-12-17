@@ -40,6 +40,7 @@ import com.jetbrains.python.psi.PyExpression
 import com.jetbrains.python.psi.PyExpressionStatement
 import com.jetbrains.python.psi.PyFile
 import com.jetbrains.python.psi.PyForStatement
+import com.jetbrains.python.psi.PyFormattedStringElement
 import com.jetbrains.python.psi.PyFromImportStatement
 import com.jetbrains.python.psi.PyFunction
 import com.jetbrains.python.psi.PyGeneratorExpression
@@ -125,6 +126,8 @@ private const val CALL_FORM =
 private const val KEY_MUST_BE_LITERAL =
     "a dictionary pattern key must be a literal or a capitalized atom"
 private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute"
+private const val EXCEPT_HINT =
+    "except expects an error kind atom (e.g. Badarith, Error) or a tuple of error kinds"
 
 private class Scope(val parent: Scope?) {
     val bound = mutableSetOf<String>()
@@ -615,8 +618,7 @@ private class EelAnalyzer(private val file: PyFile) {
                 reportKeyword(statement, PyTokenTypes.CLASS_KEYWORD, "classes are not supported — eel has no types")
             is PyAssertStatement -> reportKeyword(statement, PyTokenTypes.ASSERT_KEYWORD, "assert is not supported")
             is PyDelStatement -> reportKeyword(statement, PyTokenTypes.DEL_KEYWORD, "del is forbidden")
-            is PyTryExceptStatement ->
-                reportKeyword(statement, PyTokenTypes.TRY_KEYWORD, "statement Try is not supported")
+            is PyTryExceptStatement -> analyzeTry(statement, scope, isTail)
             is PyWithStatement ->
                 reportKeyword(statement, PyTokenTypes.WITH_KEYWORD, "statement With is not supported")
             is PyGlobalStatement ->
@@ -794,6 +796,121 @@ private class EelAnalyzer(private val file: PyFile) {
             paths += after
         }
         if (paths.isNotEmpty()) mergePaths(scope, paths)
+    }
+
+    private fun analyzeTry(statement: PyTryExceptStatement, scope: Scope, isTail: Boolean) {
+        val handlers = statement.exceptParts
+        for (handler in handlers.dropLast(1)) {
+            if (handler.exceptClass == null) {
+                report(handler, "bare except must be last")
+            }
+        }
+        for (handler in handlers) {
+            if (handler.isStar) report(handler, "except* is not supported")
+            checkExceptClass(handler.exceptClass)
+        }
+
+        val bodyScope = scope.copy()
+        analyzeBlock(
+            statement.tryPart?.statementList?.statements?.toList().orEmpty(),
+            bodyScope,
+            isTail && statement.elsePart == null,
+        )
+
+        val paths = mutableListOf<Scope>()
+        for (handler in handlers) {
+            val handlerScope = scope.copy()
+            val target = handler.target
+            if (target != null) {
+                val name = (target as? PyTargetExpression)?.name
+                if (name == null) {
+                    report(target, "an exception alias must be a name")
+                } else if (name != "_") {
+                    if (name[0].isUpperCase()) {
+                        report(target, "capitalized names are atoms — an exception alias is lowercase")
+                    } else {
+                        bindPatternName(name, handlerScope, target)
+                    }
+                }
+            }
+            analyzeBlock(
+                handler.statementList?.statements?.toList().orEmpty(),
+                handlerScope,
+                isTail,
+            )
+            paths += handlerScope
+        }
+
+        statement.elsePart?.let {
+            analyzeBlock(it.statementList?.statements?.toList().orEmpty(), bodyScope, isTail)
+        }
+        val preFinally = scope.copy()
+        mergePaths(preFinally, listOf(bodyScope) + paths)
+
+        val finallyPart = statement.finallyPart
+        if (finallyPart != null) {
+            // Finally can run while an exception unwinds, so names from try/handlers
+            // are only "maybe" bound there; reading or rebinding them is unsafe.
+            val finallyEntry = scope.copy()
+            finallyEntry.maybe.addAll((preFinally.bound + preFinally.maybe) - finallyEntry.bound)
+            val finalScope = finallyEntry.copy()
+            analyzeBlock(
+                finallyPart.statementList?.statements?.toList().orEmpty(),
+                finalScope,
+                false,
+            )
+            val bound = preFinally.bound + finalScope.bound
+            scope.bound.clear()
+            scope.bound.addAll(bound)
+            scope.maybe.clear()
+            scope.maybe.addAll(
+                (preFinally.bound + preFinally.maybe + finalScope.bound + finalScope.maybe) - bound
+            )
+            val arities = preFinally.funArities.filterKeys { it !in finalScope.bound }.toMutableMap()
+            arities.putAll(finalScope.funArities)
+            scope.funArities.clear()
+            scope.funArities.putAll(arities)
+        } else {
+            scope.bound.clear()
+            scope.bound.addAll(preFinally.bound)
+            scope.maybe.clear()
+            scope.maybe.addAll(preFinally.maybe)
+            scope.funArities.clear()
+            scope.funArities.putAll(preFinally.funArities)
+        }
+    }
+
+    private fun checkExceptClass(expression: PyExpression?) {
+        if (expression == null) return
+        val expr = unwrap(expression)
+        when (expr) {
+            is PyTupleExpression -> {
+                if (expr.elements.isEmpty()) {
+                    report(expression, EXCEPT_HINT)
+                    return
+                }
+                for (element in expr.elements) checkExceptClass(element)
+            }
+            is PyBinaryExpression -> {
+                if (expr.operatorTokensText.replace(" ", "") == "|") {
+                    checkExceptClass(expr.leftExpression)
+                    checkExceptClass(expr.rightExpression)
+                } else {
+                    report(expression, EXCEPT_HINT)
+                }
+            }
+            is PyReferenceExpression -> {
+                val name = expr.name
+                if (
+                    expr.isQualified || name == null || name.isEmpty() ||
+                    !name[0].isUpperCase() || name in setOf("True", "False", "None") ||
+                    name in EelNames.RESERVED_NAMES
+                ) {
+                    report(expression, EXCEPT_HINT)
+                }
+            }
+            else -> report(expression, EXCEPT_HINT)
+        }
     }
 
     // ---- targets ---------------------------------------------------------------------------
@@ -1329,7 +1446,7 @@ private class EelAnalyzer(private val file: PyFile) {
             is PyReferenceExpression -> analyzeReference(expr, scope)
             is PyTargetExpression -> analyzeNameReference(expr.name, expr, scope)
             is PyNumericLiteralExpression -> if (isComplex(expr)) report(expr, "complex literals are not supported")
-            is PyStringLiteralExpression -> checkStringLiteral(expr)
+            is PyStringLiteralExpression -> checkStringLiteral(expr, scope)
             is PyBoolLiteralExpression, is PyNoneLiteralExpression -> Unit
             is PyEllipsisLiteralExpression -> report(expr, "unsupported literal")
             is PyListLiteralExpression -> for (element in expr.elements) {
@@ -1370,7 +1487,7 @@ private class EelAnalyzer(private val file: PyFile) {
             is PySubscriptionExpression -> {
                 val index = expr.indexExpression
                 when (index) {
-                    is PySliceItem -> report(index, "slices are not supported yet")
+                    is PySliceItem -> analyzeSlice(index, scope)
                     is PyStarExpression -> report(index, "starred expressions are not supported")
                     else -> analyzeExpr(index, scope)
                 }
@@ -1390,19 +1507,35 @@ private class EelAnalyzer(private val file: PyFile) {
             )
             is PyStarExpression -> report(expr, "starred expressions are not supported")
             is PyDoubleStarExpression -> report(expr, "dict unpacking is not supported")
-            is PySliceItem -> report(expr, "slices are not supported yet")
+            is PySliceItem -> analyzeSlice(expr, scope)
             is PyParenthesizedExpression -> analyzeExpr(expr.containedExpression, scope)
         }
     }
 
-    private fun checkStringLiteral(expr: PyStringLiteralExpression) {
+    private fun analyzeSlice(index: PySliceItem, scope: Scope) {
+        index.lowerBound?.let { analyzeExpr(it, scope) }
+        index.upperBound?.let { analyzeExpr(it, scope) }
+        index.stride?.let { analyzeExpr(it, scope) }
+    }
+
+    private fun checkStringLiteral(expr: PyStringLiteralExpression, scope: Scope) {
         val elements = expr.stringElements
         if (elements.any { it.isTemplate || it.prefix.contains('t', ignoreCase = true) }) {
             report(expr, "unsupported expression TemplateStr")
-        } else if (elements.any { it.isFormatted }) {
-            report(expr, "f-strings are not supported yet")
         } else if (elements.any { it.isBytes }) {
             report(expr, "bytes literals are not supported")
+        }
+        for (element in elements) {
+            if (element !is PyFormattedStringElement) continue
+            for (fragment in element.fragments) {
+                when {
+                    fragment.typeConversion != null ->
+                        report(fragment, "f-string conversions are not supported")
+                    fragment.formatPart != null ->
+                        report(fragment, "f-string formatting is not supported")
+                }
+                analyzeExpr(fragment.expression, scope)
+            }
         }
     }
 
@@ -1975,6 +2108,13 @@ private class EelAnalyzer(private val file: PyFile) {
             "send" -> if (arity != 2) "send takes a pid and a message, got $arity arguments" else null
             "self" -> if (arity != 0) "self takes no arguments, got $arity" else null
             "spawn" -> if (arity != 1) "spawn takes one function, got $arity arguments" else null
+            "spawn_link" -> if (arity != 1) "spawn_link takes one function, got $arity arguments" else null
+            "spawn_monitor" -> if (arity != 1) "spawn_monitor takes one function, got $arity arguments" else null
+            "whereis" -> if (arity != 1) "whereis takes one name, got $arity arguments" else null
+            "exit" -> if (arity != 1) "exit takes one reason, got $arity arguments" else null
+            "sleep" -> if (arity != 1) "sleep takes one number of milliseconds, got $arity arguments" else null
+            "app" -> if (arity != 1) "app takes one application name, got $arity arguments" else null
+            "apps" -> if (arity != 0) "apps takes no arguments, got $arity" else null
             "range" -> if (arity !in 1..3) "range takes one to three arguments, got $arity" else null
             else -> null
         }
@@ -2026,8 +2166,27 @@ private class EelAnalyzer(private val file: PyFile) {
             "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
             "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,
             "join" to 1, "replace" to 2, "splitlines" to 0,
-            "map" to 1, "count" to 1,
+            "strip" to 1, "lstrip" to 1, "rstrip" to 1, "split" to 2, "rsplit" to 1,
+            "find" to 1, "rfind" to 1, "partition" to 1, "rpartition" to 1,
+            "to_atom" to 0,
+            "map" to 1, "count" to 1, "filter" to 1,
+            "sort" to 0, "sort" to 1, "sort_desc" to 0, "sort_desc" to 1,
+            "reverse" to 0, "index" to 1, "flatten" to 0, "unique" to 0,
             "keys" to 0, "values" to 0, "items" to 0, "get" to 1, "get" to 2,
+            "is_alive" to 0, "get_info" to 0, "get_status" to 0, "get_name" to 0,
+            "get_dict" to 0, "get_parent" to 0, "get_links" to 0,
+            "link" to 1, "unlink" to 1,
+            "monitor" to 1, "demonitor" to 1, "demonitor" to 2,
+            "get_monitors" to 0, "get_monitored_by" to 0,
+            "send" to 1, "send_after" to 2, "exit" to 1, "kill" to 0,
+            "trap_exit" to 1, "is_trapping_exit" to 0, "register" to 1,
+            "get_env" to 0, "get_env" to 1, "get_env" to 2,
+            "set_env" to 2, "unset_env" to 1,
+            "is_loaded" to 0, "is_running" to 0,
+            "start" to 0, "ensure_started" to 0, "stop" to 0, "load" to 0, "unload" to 0,
+            "get_key" to 1, "get_keys" to 0, "get_version" to 0, "get_description" to 0,
+            "get_modules" to 0, "get_deps" to 0, "get_dir" to 0, "get_master" to 0,
+            "get_processes" to 0,
         )
     }
 }

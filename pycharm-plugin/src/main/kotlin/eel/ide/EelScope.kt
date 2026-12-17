@@ -32,6 +32,7 @@ import com.jetbrains.python.psi.PyStarExpression
 import com.jetbrains.python.psi.PyStatement
 import com.jetbrains.python.psi.PyStatementList
 import com.jetbrains.python.psi.PyTargetExpression
+import com.jetbrains.python.psi.PyTryExceptStatement
 import com.jetbrains.python.psi.PyTupleExpression
 
 /**
@@ -130,6 +131,15 @@ private class ScopeCollector {
                 val pattern = clause.pattern
                 if (pattern != null && !pattern.isTimeoutPattern()) collectCasePattern(pattern)
                 collectStatementList(clause.statementList)
+            }
+            is PyTryExceptStatement -> {
+                collectStatementList(statement.tryPart.statementList)
+                statement.exceptParts.forEach { handler ->
+                    collectPattern(handler.target)
+                    collectStatementList(handler.statementList)
+                }
+                statement.elsePart?.statementList?.let(::collectStatementList)
+                statement.finallyPart?.statementList?.let(::collectStatementList)
             }
             else -> Unit
         }

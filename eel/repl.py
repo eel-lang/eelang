@@ -86,12 +86,18 @@ class ErlangRepl:
                 continue
             if line.startswith("INT no cell running"):
                 continue  # a stale interrupt reply — nothing was running
-            return line.rstrip("\n")
+            if line.startswith(("OK", "ERR", "INT", "PP ")):
+                return line.rstrip("\n")
+            # Anything else was written directly to the node's stdout by runtime
+            # code (a logger INFO REPORT from application:start/stop, for example),
+            # not by the reply protocol: skip it and keep reading the reply.
 
     @staticmethod
     def _parse_reply(line: str) -> tuple[str, str]:
         if line.startswith("INT"):
             return "error", "interrupted"
+        if line.startswith("OKV "):
+            return "ok", base64.b64decode(line[4:]).decode("utf-8")
         if line.startswith("OK "):
             return "ok", line[3:]
         if line.startswith("ERR "):

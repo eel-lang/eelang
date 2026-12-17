@@ -95,6 +95,21 @@ containers_test_() ->
         ?_assertError({bad_index, 5}, eel_rt:at([1], 5))
     ].
 
+slice_test_() ->
+    [
+        ?_assertEqual([1, 2, 3], eel_rt:slice([0, 1, 2, 3, 4, 5], 1, 4, nil)),
+        ?_assertEqual([5, 4, 3, 2, 1, 0], eel_rt:slice([0, 1, 2, 3, 4, 5], nil, nil, -1)),
+        ?_assertEqual([4, 3, 2], eel_rt:slice([0, 1, 2, 3, 4, 5], 4, 1, -1)),
+        ?_assertEqual([0, 2, 4], eel_rt:slice([0, 1, 2, 3, 4, 5], nil, nil, 2)),
+        ?_assertEqual([], eel_rt:slice([0, 1, 2, 3, 4, 5], 1, 4, -1)),
+        ?_assertEqual({1, 2, 3}, eel_rt:slice({0, 1, 2, 3, 4}, 1, 4, nil)),
+        ?_assertEqual(<<1, 2, 3>>, eel_rt:slice(<<0, 1, 2, 3, 4>>, 1, 4, nil)),
+        ?_assertEqual(<<"рив"/utf8>>, eel_rt:slice(<<"привет"/utf8>>, 1, 4, nil)),
+        ?_assertEqual(<<"тевирп"/utf8>>, eel_rt:slice(<<"привет"/utf8>>, nil, nil, -1)),
+        ?_assertError({bad_argument, slice, 0}, eel_rt:slice([1, 2], nil, nil, 0)),
+        ?_assertError({bad_argument, slice, bad}, eel_rt:slice([1, 2], bad, nil, nil))
+    ].
+
 display_test_() ->
     [
         ?_assertEqual(<<"ok">>, eel_rt:str(ok)),
@@ -109,4 +124,35 @@ count_test_() ->
         ?_assertEqual(2, eel_rt:count([1, 2, 1], 1)),
         ?_assertEqual(0, eel_rt:count([1.0], 1)),
         ?_assertEqual(1, eel_rt:count({a, b, a}, b))
+    ].
+
+extended_methods_test_() ->
+    [
+        ?_assertEqual(2, eel_rt:method(find, <<"hello">>, [<<"l">>])),
+        ?_assertEqual(3, eel_rt:method(rfind, <<"hello">>, [<<"l">>])),
+        ?_assertEqual(-1, eel_rt:method(find, <<"hello">>, [<<"z">>])),
+        ?_assertEqual(7, eel_rt:method(find, <<"привет мир"/utf8>>, [<<"мир"/utf8>>])),
+        ?_assertEqual({<<"a">>, <<"=">>, <<"b=c">>},
+                      eel_rt:method(partition, <<"a=b=c">>, [<<"=">>])),
+        ?_assertEqual({<<"abc">>, <<>>, <<>>},
+                      eel_rt:method(rpartition, <<"abc">>, [<<"-">>])),
+        ?_assertEqual([<<"a">>, <<"b">>, <<"c,d">>],
+                      eel_rt:method(split, <<"a,b,c,d">>, [<<",">>, 2])),
+        ?_assertEqual(<<"hello">>,
+                      eel_rt:method(strip, <<"xxhelloxx">>, [<<"x">>])),
+        ?_assertEqual([1, 2, 3], eel_rt:method(sort, [3, 1, 2], [])),
+        ?_assertEqual([3, 2, 1], eel_rt:method(sort_desc, [3, 1, 2], [])),
+        ?_assertEqual([1, 2, 3],
+                      eel_rt:method(sort, [3, 1, 2], [fun(X) -> X end])),
+        ?_assertEqual([2, 1], eel_rt:method(unique, [2, 1, 2, 1], [])),
+        ?_assertEqual([1, 2, 3], eel_rt:method(flatten, [1, [2, [3]]], [])),
+        ?_assertEqual({1, 2, 3}, eel_rt:method(reverse, {3, 2, 1}, [])),
+        ?_assertEqual({4, 2}, eel_rt:method(map, {2, 1}, [fun(X) -> X * 2 end])),
+        ?_assertEqual(1, eel_rt:method(index, [5, 7], [7])),
+        ?_assertError({not_found, 9}, eel_rt:method(index, [5, 7], [9])),
+        ?_assertEqual(<<"a-b">>, eel_rt:method(join, [<<"a">>, <<"b">>], [<<"-">>])),
+        ?_assertError({bad_receiver, find, 1},
+                      eel_rt:method(find, 1, [<<"a">>])),
+        ?_assertEqual({eel_app, kernel}, eel_rt:app(kernel)),
+        ?_assertError({bad_argument, app, <<"kernel">>}, eel_rt:app(<<"kernel">>))
     ].

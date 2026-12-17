@@ -222,10 +222,12 @@ pycharm-plugin/
 The annotator states eel's own rules; each one is a rule the compiler has (the messages are the
 compiler's), and each is covered by a test:
 
-- **syntax eel does not have**: loops, `class`, `del`, `try`, `with`, `global`, `nonlocal`,
-  `assert`, `raise`, `yield`, sets, f-strings, bytes, slices, generators, assignment expressions,
+- **syntax eel does not have**: loops, `class`, `del`, `with`, `global`, `nonlocal`,
+  `assert`, `raise`, `yield`, sets, bytes, generators, assignment expressions,
   keyword and star arguments, `is`/`is not`, `~`, the bitwise operators, comparison chains,
   `import *`, relative imports, annotations without a value, `async def`;
+- **try/except/else/finally**: static error-kind selectors, handler order and alias checking,
+  the try/handler/else/finally scope splits and all-paths exports;
 - **patterns**: one or more branches for `match`, `case Timeout(ms):` only as the last clause of
   `match receive():` and without a guard, no as-pattern or `**rest`, one trailing star in a
   sequence pattern, a star only for a lowercase name, new in this round: **or-patterns must bind

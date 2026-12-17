@@ -15,7 +15,7 @@ from .forms import (
     atom, attribute, bin_, call_, case_, clause, cons, empty_bin, float_, fun_,
     function_, generate, int_, key_form, lc, list_, local_fun, map_,
     map_field_assoc, map_field_exact, match_, mc, named_fun, nil, op, receive_,
-    remote_call, remote_fun, remote_zero, tuple_, unary_op, var,
+    remote_call, remote_fun, remote_zero, try_, tuple_, unary_op, var,
 )
 from .frontend import (
     ATOM_KEY_MARKER,
@@ -43,7 +43,33 @@ COMPILE_OPTS = [
 _STR_METHODS = {
     ("startswith", 1), ("endswith", 1), ("lower", 0), ("upper", 0),
     ("strip", 0), ("lstrip", 0), ("rstrip", 0), ("split", 0), ("split", 1),
-    ("join", 1), ("replace", 2), ("splitlines", 0),
+    ("replace", 2), ("splitlines", 0),
+}
+
+#: Methods dispatched by ``eel_rt:method/3``: all of the process and application
+#: methods, plus the stdlib methods whose runtime type check is done there (the
+#: new list/tuple/string methods and the names shared by several receiver types).
+_GENERIC_METHODS = {
+    ("map", 1), ("count", 1), ("join", 1),
+    ("filter", 1), ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
+    ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0),
+    ("find", 1), ("rfind", 1), ("partition", 1), ("rpartition", 1),
+    ("rsplit", 1), ("split", 2), ("strip", 1), ("lstrip", 1), ("rstrip", 1),
+    ("to_atom", 0),
+    ("is_alive", 0), ("get_info", 0), ("get_status", 0), ("get_name", 0),
+    ("get_dict", 0), ("get_parent", 0), ("get_links", 0),
+    ("link", 1), ("unlink", 1),
+    ("monitor", 1), ("demonitor", 1), ("demonitor", 2),
+    ("get_monitors", 0), ("get_monitored_by", 0),
+    ("send", 1), ("send_after", 2), ("exit", 1), ("kill", 0),
+    ("trap_exit", 1), ("is_trapping_exit", 0), ("register", 1),
+    ("get_env", 0), ("get_env", 1), ("get_env", 2),
+    ("set_env", 2), ("unset_env", 1),
+    ("is_loaded", 0), ("is_running", 0),
+    ("start", 0), ("ensure_started", 0), ("stop", 0), ("load", 0), ("unload", 0),
+    ("get_key", 1), ("get_keys", 0), ("get_version", 0), ("get_description", 0),
+    ("get_modules", 0), ("get_deps", 0), ("get_dir", 0), ("get_master", 0),
+    ("get_processes", 0),
 }
 
 
@@ -225,6 +251,10 @@ class Emitter:
             return [self.emit_if(node)]
         if isinstance(node, ast.Match):
             return [self.emit_match(node)]
+        if isinstance(node, ast.Try):
+            return [self.emit_try(node)]
+        if isinstance(node, ast.TryStar):
+            raise EelError("except* is not supported", line)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise EelError("imports are only allowed at the top level", line)
         if isinstance(node, (ast.For, ast.While)):
@@ -298,6 +328,203 @@ class Emitter:
         if receive:
             return receive_(line, clauses)
         return case_(line, subject_form, clauses)
+
+    # --- try / except / else / finally ---
+
+    def _try_outcome(self, line: int, forms: list, tag: str, names: list) -> list:
+        """Evaluate ``forms`` and return ``{tag, Value, *names}``."""
+        value = self.fresh("tryv")
+        body = list(forms)
+        body[-1] = match_(line, var(line, value), body[-1])
+        body.append(tuple_(
+            line,
+            [atom(line, tag), var(line, value)]
+            + [var(line, variable_name(name)) for name in names],
+        ))
+        return body
+
+    def _try_finish(self, line: int, expr: tuple, names: list) -> tuple:
+        """Unpack the success tuple of a try wrapper in the enclosing scope."""
+        value = self.fresh("tryval")
+        pattern = tuple_(
+            line,
+            [atom(line, "_eel_ok"), var(line, value)]
+            + [var(line, variable_name(name)) for name in names],
+        )
+        return case_(line, expr, [clause(line, [pattern], [], [var(line, value)])])
+
+    def _except_guard(self, line: int, kinds, reason: tuple) -> tuple | None:
+        """A guard that tests the error-kind atoms in ``kinds``."""
+        if not kinds or "error" in kinds:
+            return None
+        guard = None
+        for kind in kinds:
+            kind_atom = atom(line, kind)
+            direct = op(line, "=:=", reason, kind_atom)
+            head = remote_call(line, "erlang", "element", [int_(line, 1), reason])
+            tuple_kind = op(
+                line, "andalso",
+                remote_call(line, "erlang", "is_tuple", [reason]),
+                op(line, "=:=", head, kind_atom),
+            )
+            term = op(line, "orelse", direct, tuple_kind)
+            guard = term if guard is None else op(line, "orelse", guard, term)
+        return guard
+
+    def emit_try(self, node: ast.Try) -> tuple:
+        """Lower try/except to nested zero-arity funs and Erlang ``try``.
+
+        Erlang does not let variables bound in a try body or its catch clauses be
+        used outside that try, and the same names may be bound on different Eel
+        branches.  Each branch therefore runs in a local fun and returns a tuple of
+        its exports; the surrounding case unpacks that tuple into the ordinary Eel
+        variables.  Finally is run by a wrapper around the core try so its
+        bindings can be exported and an uncaught exception can be re-raised with
+        its original class and stacktrace after the cleanup.
+        """
+        line = node.lineno
+        core_exports = list(node._eel_try_exports_core)
+        final_new = list(node._eel_try_final_new)
+        exports = list(node._eel_try_exports)
+        has_else = bool(node.orelse)
+
+        body_names = list(node._eel_try_body_new) if has_else else core_exports
+        body_fun = fun_(line, [clause(
+            line, [], [],
+            self._try_outcome(
+                line, self.emit_block(node.body),
+                "_eel_normal" if has_else else "_eel_ok", body_names,
+            ),
+        )])
+        raw_expr = call_(line, body_fun, [])
+
+        if node.handlers:
+            catch_clauses = []
+            for index, handler in enumerate(node.handlers):
+                hline = handler.lineno
+                reason = self.fresh("tryr")
+                stacktrace = self.fresh("tryst")
+                catch_pattern = tuple_(hline, [
+                    atom(hline, "error"), var(hline, reason), var(hline, stacktrace),
+                ])
+                guard_expr = self._except_guard(
+                    hline, handler._eel_except_kinds, var(hline, reason)
+                )
+                guard = [[guard_expr]] if guard_expr is not None else []
+                handler_forms = []
+                if handler.name and handler.name != "_":
+                    handler_forms.append(match_(
+                        hline, var(hline, variable_name(handler.name)),
+                        var(hline, reason),
+                    ))
+                handler_forms += self.emit_block(handler.body)
+                tag = f"_eel_handled{index}" if has_else else "_eel_ok"
+                catch_clauses.append(clause(
+                    hline, [catch_pattern], guard,
+                    self._try_outcome(hline, handler_forms, tag, core_exports),
+                ))
+            raw_expr = try_(line, [raw_expr], [], catch_clauses, [])
+
+        if not has_else:
+            core_expr = raw_expr
+        else:
+            clauses = []
+            body_value = self.fresh("tryv")
+            normal_pattern = tuple_(
+                line,
+                [atom(line, "_eel_normal"), var(line, body_value)]
+                + [var(line, variable_name(name)) for name in body_names],
+            )
+            clauses.append(clause(
+                line, [normal_pattern], [],
+                self._try_outcome(
+                    line, self.emit_block(node.orelse), "_eel_ok", core_exports
+                ),
+            ))
+            for index in range(len(node.handlers)):
+                handled_value = self.fresh("tryv")
+                pattern = tuple_(
+                    line,
+                    [atom(line, f"_eel_handled{index}"), var(line, handled_value)]
+                    + [var(line, variable_name(name)) for name in core_exports],
+                )
+                result = tuple_(
+                    line,
+                    [atom(line, "_eel_ok"), var(line, handled_value)]
+                    + [var(line, variable_name(name)) for name in core_exports],
+                )
+                clauses.append(clause(line, [pattern], [], [result]))
+            runner = fun_(line, [clause(line, [], [], [raw_expr])])
+            core_expr = case_(line, call_(line, runner, []), clauses)
+
+        core_fun = fun_(line, [clause(line, [], [], [core_expr])])
+        if not node.finalbody:
+            return self._try_finish(
+                line, call_(line, core_fun, []), core_exports
+            )
+
+        outcome = self.fresh("tryout")
+        class0, reason0, stack0 = (
+            self.fresh("tryc"), self.fresh("tryr0"), self.fresh("trys0")
+        )
+        raised0 = tuple_(line, [
+            atom(line, "_eel_raised"),
+            var(line, class0), var(line, reason0), var(line, stack0),
+        ])
+        protected = try_(
+            line,
+            [call_(line, core_fun, [])],
+            [],
+            [clause(
+                line,
+                [tuple_(line, [
+                    var(line, class0), var(line, reason0), var(line, stack0),
+                ])],
+                [],
+                [raised0],
+            )],
+            [],
+        )
+
+        final_forms = self.emit_block(node.finalbody)
+        value = self.fresh("tryv")
+        core_temps = [self.fresh("trye") for _ in core_exports]
+        normal_pattern = tuple_(
+            line,
+            [atom(line, "_eel_ok"), var(line, value)]
+            + [var(line, temp) for temp in core_temps],
+        )
+        by_name = dict(zip(core_exports, core_temps))
+        packed = [atom(line, "_eel_ok"), var(line, value)]
+        for name in exports:
+            if name in final_new:
+                packed.append(var(line, variable_name(name)))
+            else:
+                packed.append(var(line, by_name[name]))
+        normal_body = [tuple_(line, packed)]
+
+        class1, reason1, stack1 = (
+            self.fresh("tryc"), self.fresh("tryr"), self.fresh("trys")
+        )
+        raised_pattern = tuple_(
+            line,
+            [atom(line, "_eel_raised")]
+            + [var(line, temp) for temp in (class1, reason1, stack1)],
+        )
+        raised_body = [remote_call(line, "erlang", "raise", [
+            var(line, class1), var(line, reason1), var(line, stack1),
+        ])]
+        pack_case = case_(line, var(line, outcome), [
+            clause(line, [normal_pattern], [], normal_body),
+            clause(line, [raised_pattern], [], raised_body),
+        ])
+        wrapper_fun = fun_(line, [clause(
+            line, [], [],
+            [match_(line, var(line, outcome), protected),
+             *final_forms,
+             pack_case],
+        )])
+        return self._try_finish(line, call_(line, wrapper_fun, []), exports)
 
     # --- targets and patterns ---
 
@@ -638,6 +865,12 @@ class Emitter:
             return fun_(line, [clause(line, params, [], [body])])
         if isinstance(node, ast.Subscript):
             value = self.emit_expr(node.value)
+            if isinstance(node.slice, ast.Slice):
+                parts = [
+                    self.emit_expr(part) if part is not None else atom(line, "nil")
+                    for part in (node.slice.lower, node.slice.upper, node.slice.step)
+                ]
+                return remote_call(line, "eel_rt", "slice", [value, *parts])
             index = self.emit_expr(node.slice)
             return remote_call(line, "eel_rt", "at", [value, index])
         if isinstance(node, ast.IfExp):
@@ -658,8 +891,10 @@ class Emitter:
             )
         if isinstance(node, ast.GeneratorExp):
             raise EelError("generator expressions are not supported yet", line)
-        if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
-            raise EelError("f-strings are not supported yet", line)
+        if isinstance(node, ast.JoinedStr):
+            return self.emit_joined_str(node)
+        if isinstance(node, ast.FormattedValue):
+            raise EelError("f-string formatting is not supported", line)
         if isinstance(node, ast.NamedExpr):
             raise EelError("walrus operator := is not supported", line)
         if isinstance(node, ast.Attribute):
@@ -669,6 +904,35 @@ class Emitter:
                 line,
             )
         raise EelError(f"unsupported expression {type(node).__name__}", line)
+
+    def emit_joined_str(self, node: ast.JoinedStr) -> tuple:
+        line = node.lineno
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(bin_(line, value.value))
+            elif isinstance(value, ast.FormattedValue):
+                field_line = getattr(value, "lineno", line)
+                if value.conversion != -1:
+                    raise EelError(
+                        "f-string conversions are not supported", field_line
+                    )
+                if value.format_spec is not None:
+                    raise EelError(
+                        "f-string formatting is not supported", field_line
+                    )
+                parts.append(remote_call(
+                    field_line, "eel_rt", "str", [self.emit_expr(value.value)]
+                ))
+            else:
+                raise CompilerBug(
+                    f"unsupported f-string part {type(value).__name__} at line {line}"
+                )
+        if not parts:
+            return empty_bin(line)
+        return remote_call(
+            line, "erlang", "iolist_to_binary", [list_(line, parts)]
+        )
 
     def _boolop_chain(self, operands: list, is_and: bool, line: int) -> tuple:
         first = self.emit_expr(operands[0])
@@ -775,7 +1039,21 @@ class Emitter:
         if name == "self":
             return remote_call(line, "erlang", "self", [])
         if name == "spawn":
-            return remote_call(line, "erlang", "spawn", args)
+            return remote_call(line, "eel_rt", "spawn_eel", args)
+        if name == "spawn_link":
+            return remote_call(line, "eel_rt", "spawn_link_eel", args)
+        if name == "spawn_monitor":
+            return remote_call(line, "eel_rt", "spawn_monitor_eel", args)
+        if name == "whereis":
+            return remote_call(line, "eel_rt", "whereis_name", args)
+        if name == "exit":
+            return remote_call(line, "erlang", "exit", args)
+        if name == "sleep":
+            return remote_call(line, "eel_rt", "sleep", args)
+        if name == "app":
+            return remote_call(line, "eel_rt", "app", args)
+        if name == "apps":
+            return remote_call(line, "eel_rt", "apps", [])
         if name == "range":
             if len(args) == 1:
                 start, stop, step = int_(line, 0), args[0], int_(line, 1)
@@ -792,37 +1070,11 @@ class Emitter:
         line = node.lineno
         arity = len(args)
         recv = self.emit_expr(node.func.value)
-        if name == "map" and arity == 1:
-            # The collision: list.map/1 is lists:map/2, dict.map/1 is maps:map/2.
-            m1, m2, r = self.fresh("m"), self.fresh("m"), self.fresh("r")
-            clauses = [
-                clause(
-                    line, [var(line, m1)],
-                    [[remote_call(line, "erlang", "is_list", [var(line, m1)])]],
-                    [remote_call(line, "lists", "map", [args[0], var(line, m1)])],
-                ),
-                clause(
-                    line, [var(line, m2)],
-                    [[remote_call(line, "erlang", "is_map", [var(line, m2)])]],
-                    [remote_call(line, "maps", "map", [args[0], var(line, m2)])],
-                ),
-                clause(line, [var(line, r)], [],
-                       [self.bad_receiver(line, "map", var(line, r))]),
-            ]
-            return case_(line, recv, clauses)
-        if name == "count" and arity == 1:
-            m, t, r = self.fresh("m"), self.fresh("t"), self.fresh("r")
-            clauses = [
-                clause(line, [var(line, m)],
-                       [[remote_call(line, "erlang", "is_list", [var(line, m)])]],
-                       [remote_call(line, "eel_rt", "count", [var(line, m), args[0]])]),
-                clause(line, [var(line, t)],
-                       [[remote_call(line, "erlang", "is_tuple", [var(line, t)])]],
-                       [remote_call(line, "eel_rt", "count", [var(line, t), args[0]])]),
-                clause(line, [var(line, r)], [],
-                       [self.bad_receiver(line, "count", var(line, r))]),
-            ]
-            return case_(line, recv, clauses)
+        if (name, arity) in _GENERIC_METHODS:
+            return remote_call(
+                line, "eel_rt", "method",
+                [atom(line, name), recv, list_(line, args)],
+            )
         if name == "keys" and arity == 0:
             return self.as_type(
                 line, recv, "keys", "is_map",
@@ -847,13 +1099,6 @@ class Emitter:
                 ),
             )
         if (name, arity) in _STR_METHODS:
-            if name == "join":
-                def build_join(v):
-                    return remote_call(
-                        line, "erlang", "iolist_to_binary",
-                        [remote_call(line, "eel_rt", "join", [v, args[0]])],
-                    )
-                return self.as_type(line, recv, name, "is_binary", build_join)
             if name == "splitlines":
                 return self.as_type(
                     line, recv, name, "is_binary", self.splitlines_form

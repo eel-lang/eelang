@@ -30,6 +30,11 @@ from .errors import EelError
 #: The type patterns: `list()` … — a type check that binds nothing.
 TYPE_CHECKERS = ("int", "float", "bool", "str", "list", "tuple", "dict")
 
+_EXCEPT_HINT = (
+    "except expects an error kind atom (e.g. Badarith, Error) "
+    "or a tuple of error kinds"
+)
+
 #: The pattern-assignment marker: `{"k": x} = expr` is rewritten into
 #: `__eel_match__({"k": x}, expr)`, because CPython rejects a dict literal as a target.
 MATCH_MARKER = "__eel_match__"
@@ -41,7 +46,10 @@ ATOM_KEY_MARKER = "__eel_key__"
 TIMEOUT_ONLY = "Timeout is only allowed inside `match receive():`"
 
 #: Built-in functions: available until the user defines the name themselves.
-BUILTINS = frozenset({"print", "zip", "enumerate", "range", "len", "send", "self", "spawn"})
+BUILTINS = frozenset({
+    "print", "zip", "enumerate", "range", "len", "send", "self", "spawn",
+    "spawn_link", "spawn_monitor", "whereis", "exit", "sleep", "app", "apps",
+})
 
 #: Names reserved by the compiler in every role.
 RESERVED_NAMES = frozenset({
@@ -777,3 +785,40 @@ def is_receive_subject(node: ast.AST) -> bool:
         and not node.args
         and not node.keywords
     )
+
+
+def exception_kinds(node: ast.expr | None) -> tuple[str, ...]:
+    """The error-kind atoms named by an ``except`` clause.
+
+    Eel has no exception classes: a handler names an error kind (the atom
+    ``Badarith`` matches the Erlang reason ``badarith`` or a tuple reason starting
+    with it).  A tuple or ``|`` lists alternatives; the atom ``Error`` is the
+    catch-all kind.  ``None`` is a bare ``except:``.
+    """
+    if node is None:
+        return ()
+    if isinstance(node, ast.Tuple):
+        if not node.elts:
+            raise EelError(_EXCEPT_HINT, node.lineno)
+        kinds: list[str] = []
+        for item in node.elts:
+            for kind in exception_kinds(item):
+                if kind not in kinds:
+                    kinds.append(kind)
+        return tuple(kinds)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        kinds = []
+        for side in (node.left, node.right):
+            for kind in exception_kinds(side):
+                if kind not in kinds:
+                    kinds.append(kind)
+        return tuple(kinds)
+    if isinstance(node, ast.Name):
+        name = node.id
+        if (
+            name[:1].isupper()
+            and name not in _KEPT
+            and name not in RESERVED_NAMES
+        ):
+            return (snake_case(name),)
+    raise EelError(_EXCEPT_HINT, getattr(node, "lineno", 1))
