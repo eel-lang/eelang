@@ -231,7 +231,7 @@ h2 .muted{color:var(--faint)}
 .jp-output pre{color:var(--ink-2)}
 .jp-caption{margin:14px 2px 0;font-family:var(--mono);font-stretch:88%;font-size:.52rem;
   letter-spacing:.07em;line-height:1.6;text-transform:uppercase;color:var(--faint)}
-.jp-notes{display:flex;flex-direction:column;min-width:0}
+.jp-notes{display:grid;grid-template-rows:1fr 1fr;min-width:0}
 .jp-note{min-width:0;padding:22px 26px 24px}
 .jp-note + .jp-note{border-top:1px solid var(--line)}
 .jp-note h3{margin:10px 0 4px;font-family:var(--display);font-weight:700;font-size:1.07rem;
@@ -281,6 +281,7 @@ footer nav a:hover{color:var(--pink-strong)}
   .jp-demo{padding:24px;border-right:0;border-bottom:1px solid var(--line);align-items:center}
   .jp-window{max-width:720px}
   .jp-caption{text-align:center}
+  .jp-notes{display:block}
   .jp-note{padding:20px 24px 22px}
 }
 @media (max-width:620px){

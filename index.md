@@ -1,6 +1,6 @@
 ---
 title: Eel — Python's syntax, Erlang's semantics
-description: Eel is Python syntax with Erlang semantics on the BEAM — immutable bindings, pattern matching, OTP, a Jupyter kernel and native PyCharm support.
+description: Eel is Python syntax with Erlang semantics on the BEAM — immutable bindings, pattern matching, slices, f-strings, OTP, a Jupyter kernel and native PyCharm support.
 brand: Eel
 status: Status: Alpha
 github: https://github.com/eel-lang/eelang
@@ -22,8 +22,8 @@ footer: Eel · Python syntax, Erlang semantics.
 
 # A _subset_ of Python on the _BEAM_.
 
-Immutable variables, pattern matching, comprehensions and flat modules — written in the Python
-syntax you already know, compiled to Erlang abstract forms for the BEAM.
+Immutable variables, pattern matching, comprehensions, slices, f-strings and flat modules — written
+in the Python syntax you already know, compiled to Erlang abstract forms for the BEAM.
 
 [Explore the standard library →](#stdlib)
 
@@ -52,8 +52,9 @@ _familiar syntax, immutable values_
 
 Eel wears Python's syntax and thinks like Erlang. Names are bound once and never reassigned, values
 are immutable, and state does not change under your feet; control flows through patterns and
-recursion rather than loops and mutation. The result is code that looks approachable and behaves
-predictably, even when many processes share the machine.
+recursion rather than loops and mutation. Slices, interpolation and structured error handling keep
+the Python side comfortable, while the result stays predictable even when many processes share
+the machine.
 
 ### 02 · PyCharm native (+Jupyter)
 _the IDE speaks Eel_
@@ -67,8 +68,9 @@ protocol. There is no second toolchain to learn.
 _methods without ceremony_
 
 The standard library is small, deliberate and pleasant to reach for: core values gain OOP-style
-methods that read naturally and never mutate their receiver. It is a closed, predictable surface,
-backed by the BEAM, and it refuses at compile time what it does not support.
+methods that read naturally and never mutate their receiver, while processes and applications get
+handle methods of their own. It is a closed, predictable surface, backed by the BEAM, and it
+refuses at compile time what it does not support.
 
 ### 04 · Optional static typing
 _types when you want them_
@@ -80,16 +82,19 @@ single annotation is a first-class citizen.
 ## The stdlib, _OOP style_
 
 Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard
-library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. The examples below
+library: non-mutating methods on strings, lists, tuples and maps, plus handle methods on processes
+and applications covering links, monitors, messages, environment and lifecycle. The examples below
 are real Eel; unknown methods and wrong arities are compile errors.
 
 ### Strings
 - `"  Eel  ".strip().lower()` — trims the padding, then lowercases the result
 - `"one,two,three".split(",")` — splits a string into a list
+- `"a,b,c,d".split(",", 2)` — stops after the second cut
+- `"hello".find("l")` — index of the first match; `rfind` searches from the end
+- `"a=b=c".partition("=")` — splits once around the first separator
+- `"xxhelloxx".strip("x")` — trims the listed characters from both ends
+- `"hello".to_atom()` — turns a string into an atom
 - `"-".join(["Eel", "on", "BEAM"])` — joins the parts with hyphens
-- `"hello".startswith("he")` — tests for a prefix; `endswith` checks the other end
-- `"mississippi".replace("ss", "SS")` — replaces every occurrence, not only the first
-- `"one\ntwo\r\nthree".splitlines()` — turns newline-separated text into a list of lines
 
 ### Maps
 - `{"a": 1, "b": 2}.get("b")` — returns 2
@@ -101,12 +106,16 @@ are real Eel; unknown methods and wrong arities are compile errors.
 
 ### Lists and tuples
 - `[1, 2, 3].map(lambda x: x * x)` — returns a new list of squares
-- `["eel", "beam"].map(lambda s: s.upper())` — runs a method on every element
-- `["a", "bb", "ccc"].map(lambda s: len(s))` — builtins work inside the lambda too
+- `[3, 1, 2, 1].filter(lambda x: x > 1)` — keeps only the matching elements
+- `[3, 1, 2, 1].sort()` — returns a sorted copy; `sort_desc` goes the other way
+- `["bbb", "a", "cc"].sort(lambda s: len(s))` — sorts by a key function
+- `["a", "b", "c"].join("-")` — joins a list into one string
+- `[1, [2, [3, []]], 4].flatten()` — flattens nested lists
+- `[1, 2, 1, 3, 2].unique()` — drops duplicates, keeping first occurrences
 - `[1, 2, 1].count(1)` — returns 2
 - `[1, 1.0, 1].count(1)` — also 2: counting compares terms exactly
-- `(Ok, Error, Ok).count(Ok)` — returns 2; tuples count but do not map
-- `[1, 2].map(lambda x: (x, x + 1))` — turns each item into a tuple
+- `(Ok, Error, Ok).count(Ok)` — returns 2
+- `(3, 1, 2, 1).map(lambda x: x * 10)` — tuples have methods too
 
 ## Jupyter, _first-class._
 
@@ -123,13 +132,15 @@ greet("Jupyter")
 => <<"Hello, Jupyter">>
 
 ---
-[1, 2, 3].map(lambda x: x * 10)
-=> [10,20,30]
+f"{greet('nb')}: {[1, 2, 3][::-1]}"
+=> <<"Hello, nb: [3, 2, 1]">>
 
 ---
-xs = [1, 2, 3, 4]
-xs.map(lambda x: x * x)
-=> [1,4,9,16]
+try:
+    [1, 2][5]
+except BadIndex as e:
+    e
+=> {bad_index,5}
 
 ---
 match (Ok, 21):

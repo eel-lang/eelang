@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#ffffff">
 <title>Eel — Python&#x27;s syntax, Erlang&#x27;s semantics</title>
-<meta name="description" content="Eel is Python syntax with Erlang semantics on the BEAM — immutable bindings, pattern matching, OTP, a Jupyter kernel and native PyCharm support.">
+<meta name="description" content="Eel is Python syntax with Erlang semantics on the BEAM — immutable bindings, pattern matching, slices, f-strings, OTP, a Jupyter kernel and native PyCharm support.">
 <link rel="icon" href="assets/eel.png" type="image/png">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -35,7 +35,7 @@
   <section class="hero">
     <div class="hero-left">
       <h1>A <span class="muted">subset</span> of Python on the <span class="muted">BEAM</span>.</h1>
-      <p class="hero-sub">Immutable variables, pattern matching, comprehensions and flat modules — written in the Python syntax you already know, compiled to Erlang abstract forms for the BEAM.</p>
+      <p class="hero-sub">Immutable variables, pattern matching, comprehensions, slices, f-strings and flat modules — written in the Python syntax you already know, compiled to Erlang abstract forms for the BEAM.</p>
 
 <a class="after-link" href="#stdlib">Explore the standard library →</a>
 
@@ -76,7 +76,7 @@
         <span class="idx">01</span>
         <h3>Close to both Python and Erlang</h3>
         <p class="sub">familiar syntax, immutable values</p>
-        <p class="desc">Eel wears Python&#x27;s syntax and thinks like Erlang. Names are bound once and never reassigned, values are immutable, and state does not change under your feet; control flows through patterns and recursion rather than loops and mutation. The result is code that looks approachable and behaves predictably, even when many processes share the machine.</p>
+        <p class="desc">Eel wears Python&#x27;s syntax and thinks like Erlang. Names are bound once and never reassigned, values are immutable, and state does not change under your feet; control flows through patterns and recursion rather than loops and mutation. Slices, interpolation and structured error handling keep the Python side comfortable, while the result stays predictable even when many processes share the machine.</p>
       </article>
       <article class="square">
         <span class="idx">02</span>
@@ -88,7 +88,7 @@
         <span class="idx">03</span>
         <h3>Great stdlib</h3>
         <p class="sub">methods without ceremony</p>
-        <p class="desc">The standard library is small, deliberate and pleasant to reach for: core values gain OOP-style methods that read naturally and never mutate their receiver. It is a closed, predictable surface, backed by the BEAM, and it refuses at compile time what it does not support.</p>
+        <p class="desc">The standard library is small, deliberate and pleasant to reach for: core values gain OOP-style methods that read naturally and never mutate their receiver, while processes and applications get handle methods of their own. It is a closed, predictable surface, backed by the BEAM, and it refuses at compile time what it does not support.</p>
       </article>
       <article class="square">
         <span class="idx">04</span>
@@ -102,7 +102,7 @@
   <section class="stdlib" id="stdlib">
     <div class="std-head">
       <h2>The stdlib, <span class="muted">OOP style</span></h2>
-      <p class="std-note">Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard library: non-mutating methods on strings, lists, tuples and maps, backed by OTP. The examples below are real Eel; unknown methods and wrong arities are compile errors.</p>
+      <p class="std-note">Eel has no classes or user-defined methods. OOP styling is a closed feature of the standard library: non-mutating methods on strings, lists, tuples and maps, plus handle methods on processes and applications covering links, monitors, messages, environment and lifecycle. The examples below are real Eel; unknown methods and wrong arities are compile errors.</p>
     </div>
 
     <div class="std-grid">
@@ -111,10 +111,12 @@
         <ul>
           <li><span class="std-code"><code>&quot;  Eel  &quot;.strip().lower()</code></span><span>trims the padding, then lowercases the result</span></li>
           <li><span class="std-code"><code>&quot;one,two,three&quot;.split(&quot;,&quot;)</code></span><span>splits a string into a list</span></li>
+          <li><span class="std-code"><code>&quot;a,b,c,d&quot;.split(&quot;,&quot;, 2)</code></span><span>stops after the second cut</span></li>
+          <li><span class="std-code"><code>&quot;hello&quot;.find(&quot;l&quot;)</code></span><span>index of the first match; <code>rfind</code> searches from the end</span></li>
+          <li><span class="std-code"><code>&quot;a=b=c&quot;.partition(&quot;=&quot;)</code></span><span>splits once around the first separator</span></li>
+          <li><span class="std-code"><code>&quot;xxhelloxx&quot;.strip(&quot;x&quot;)</code></span><span>trims the listed characters from both ends</span></li>
+          <li><span class="std-code"><code>&quot;hello&quot;.to_atom()</code></span><span>turns a string into an atom</span></li>
           <li><span class="std-code"><code>&quot;-&quot;.join([&quot;Eel&quot;, &quot;on&quot;, &quot;BEAM&quot;])</code></span><span>joins the parts with hyphens</span></li>
-          <li><span class="std-code"><code>&quot;hello&quot;.startswith(&quot;he&quot;)</code></span><span>tests for a prefix; <code>endswith</code> checks the other end</span></li>
-          <li><span class="std-code"><code>&quot;mississippi&quot;.replace(&quot;ss&quot;, &quot;SS&quot;)</code></span><span>replaces every occurrence, not only the first</span></li>
-          <li><span class="std-code"><code>&quot;one\ntwo\r\nthree&quot;.splitlines()</code></span><span>turns newline-separated text into a list of lines</span></li>
         </ul>
       </div>
       <div class="std-block">
@@ -132,12 +134,16 @@
         <h3 class="std-label">Lists and tuples</h3>
         <ul>
           <li><span class="std-code"><code>[1, 2, 3].map(lambda x: x * x)</code></span><span>returns a new list of squares</span></li>
-          <li><span class="std-code"><code>[&quot;eel&quot;, &quot;beam&quot;].map(lambda s: s.upper())</code></span><span>runs a method on every element</span></li>
-          <li><span class="std-code"><code>[&quot;a&quot;, &quot;bb&quot;, &quot;ccc&quot;].map(lambda s: len(s))</code></span><span>builtins work inside the lambda too</span></li>
+          <li><span class="std-code"><code>[3, 1, 2, 1].filter(lambda x: x &gt; 1)</code></span><span>keeps only the matching elements</span></li>
+          <li><span class="std-code"><code>[3, 1, 2, 1].sort()</code></span><span>returns a sorted copy; <code>sort_desc</code> goes the other way</span></li>
+          <li><span class="std-code"><code>[&quot;bbb&quot;, &quot;a&quot;, &quot;cc&quot;].sort(lambda s: len(s))</code></span><span>sorts by a key function</span></li>
+          <li><span class="std-code"><code>[&quot;a&quot;, &quot;b&quot;, &quot;c&quot;].join(&quot;-&quot;)</code></span><span>joins a list into one string</span></li>
+          <li><span class="std-code"><code>[1, [2, [3, []]], 4].flatten()</code></span><span>flattens nested lists</span></li>
+          <li><span class="std-code"><code>[1, 2, 1, 3, 2].unique()</code></span><span>drops duplicates, keeping first occurrences</span></li>
           <li><span class="std-code"><code>[1, 2, 1].count(1)</code></span><span>returns 2</span></li>
           <li><span class="std-code"><code>[1, 1.0, 1].count(1)</code></span><span>also 2: counting compares terms exactly</span></li>
-          <li><span class="std-code"><code>(Ok, Error, Ok).count(Ok)</code></span><span>returns 2; tuples count but do not map</span></li>
-          <li><span class="std-code"><code>[1, 2].map(lambda x: (x, x + 1))</code></span><span>turns each item into a tuple</span></li>
+          <li><span class="std-code"><code>(Ok, Error, Ok).count(Ok)</code></span><span>returns 2</span></li>
+          <li><span class="std-code"><code>(3, 1, 2, 1).map(lambda x: x * 10)</code></span><span>tuples have methods too</span></li>
         </ul>
       </div>
     </div>
@@ -177,22 +183,24 @@
         <div class="jp-cell">
           <div class="jp-input">
             <span class="jp-in" aria-hidden="true">In [3]</span>
-            <pre>[<span class="n">1</span>, <span class="n">2</span>, <span class="n">3</span>].map(<span class="k">lambda</span> x: x * <span class="n">10</span>)</pre>
+            <pre>f<span class="s">&quot;{greet(&#x27;nb&#x27;)}: {[1, 2, 3][::-1]}&quot;</span></pre>
           </div>
           <div class="jp-output">
             <span class="jp-out" aria-hidden="true">Out[3]</span>
-            <pre>[10,20,30]</pre>
+            <pre>&lt;&lt;&quot;Hello, nb: [3, 2, 1]&quot;&gt;&gt;</pre>
           </div>
         </div>
         <div class="jp-cell">
           <div class="jp-input">
             <span class="jp-in" aria-hidden="true">In [4]</span>
-            <pre>xs = [<span class="n">1</span>, <span class="n">2</span>, <span class="n">3</span>, <span class="n">4</span>]
-xs.map(<span class="k">lambda</span> x: x * x)</pre>
+            <pre>try:
+    [<span class="n">1</span>, <span class="n">2</span>][<span class="n">5</span>]
+except BadIndex <span class="k">as</span> e:
+    e</pre>
           </div>
           <div class="jp-output">
             <span class="jp-out" aria-hidden="true">Out[4]</span>
-            <pre>[1,4,9,16]</pre>
+            <pre>{bad_index,5}</pre>
           </div>
         </div>
         <div class="jp-cell">
