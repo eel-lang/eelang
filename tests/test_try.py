@@ -83,6 +83,26 @@ def same_name_in_both_branches():
 
 
 @needs_erl
+def test_camel_case_error_kind_aliases_are_resolved():
+    src = """
+def slash():
+    try:
+        1 / 0
+    except BadArith:
+        "caught"
+
+def missing():
+    try:
+        [1].index(9)
+    except Notfound as e:
+        e
+"""
+    assert run_module(src, ["m:slash()", "m:missing()"]) == [
+        '<<"caught">>', "{not_found,9}",
+    ]
+
+
+@needs_erl
 def test_handlers_are_checked_in_order_and_unmatched_errors_escape():
     src = """
 def ordered():
@@ -378,6 +398,64 @@ def handler_tail():
     ]) == ["2", "1", "5"]
 
 
+@needs_erl
+def test_local_function_arity_survives_try_and_if():
+    src = """
+def through_try(c):
+    try:
+        if c:
+            1 / 0
+        def h(x):
+            x + 1
+    except Badarith:
+        def h(x):
+            x + 2
+    g = h / 1
+    g(10)
+
+def through_if(c):
+    if c:
+        def h(x):
+            x + 1
+    else:
+        def h(x):
+            x + 2
+    g = h / 1
+    g(10)
+"""
+    assert run_module(src, [
+        "m:through_try(false)", "m:through_try(true)",
+        "m:through_if(true)", "m:through_if(false)",
+    ]) == ["11", "12", "11", "12"]
+
+
+@needs_erl
+def test_finally_is_skipped_when_the_process_is_killed():
+    src = """
+def child(parent):
+    try:
+        send(parent, Ready)
+        sleep(2000)
+    finally:
+        send(parent, Finally)
+
+def killed():
+    me = self()
+    p = spawn(lambda: child(me))
+    match receive():
+        case Ready:
+            p.kill()
+            match receive():
+                case Finally:
+                    "ran"
+                case Timeout(200):
+                    "skipped"
+        case Timeout(500):
+            "no-ready"
+"""
+    assert run_module(src, ["m:killed()"]) == ['<<"skipped">>']
+
+
 def test_except_clause_selectors_aliases_and_except_star_are_validated():
     bad_selectors = [
         "def f():\n    try:\n        1\n    except x:\n        2\n",
@@ -402,6 +480,11 @@ def test_except_clause_selectors_aliases_and_except_star_are_validated():
     with pytest.raises(EelError, match="exception alias is lowercase"):
         compile_source(
             "def f():\n    try:\n        1\n    except Badarith as E:\n        2\n",
+            "src/m.eel", "m",
+        )
+    with pytest.raises(EelError, match="unknown error kind"):
+        compile_source(
+            "def f():\n    try:\n        1\n    except Oops:\n        2\n",
             "src/m.eel", "m",
         )
     # Parentheses do not turn the atom kind into a variable.

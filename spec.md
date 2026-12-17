@@ -257,7 +257,9 @@
   игнорируется. `else` выполняется только после нормального завершения try-тела;
   ошибки из `else` теми же обработчиками не ловятся. `finally` выполняется на всех
   выходах, включая необработанную ошибку, `exit` и `throw`; ошибка из `finally`
-  заменяет исходную. `except*` и пользовательский `raise` не поддерживаются.
+  заменяет исходную. Речь идёт о выходах внутри процесса: при убийстве процесса
+  внешним сигналом (`pid.kill()`, смерть по линку без `trap_exit`) `finally`, как
+  и в BEAM, не выполняется. `except*` и пользовательский `raise` не поддерживаются.
 - `try/except` перехватывает только Erlang-ошибки (`error`). `exit` и `throw` не
   перехватываются, но `finally` выполняется; необработанная ошибка после `finally`
   выбрасывается заново с исходными классом и stacktrace.
@@ -267,9 +269,13 @@
   `{badarith, …}`, `BadIndex` → `{bad_index, 5}`). `Error` — catch-all для любых
   ошибок. Несколько видов задаются tuple или `|`: `except (Badarith, BadIndex):`,
   `except Badarith | BadIndex:`. Переменные, литералы, вызовы и прочие выражения в
-  селекторе — ошибка компиляции. Обработчики проверяются сверху вниз, первый
-  подошедший выполняет тело; если ни один не подошёл, ошибка распространяется дальше.
-  Bare `except:` обязан быть последним.
+  селекторе — ошибка компиляции. Допустимы только известные виды ошибок (список
+  `ERROR_KINDS` в компиляторе; см. также ошибки §6); неизвестное имя — ошибка
+  компиляции. CamelCase-написание известного вида без учёта подчёркиваний
+  принимается как алиас (`BadArith` → `badarith`, `Notfound` → `not_found`).
+  Обработчики проверяются сверху вниз, первый подошедший выполняет тело; если ни
+  один не подошёл, ошибка распространяется дальше. Bare `except:` обязан быть
+  последним.
 - `except Kind as e:` связывает `e` с полной причиной ошибки: `badarith` для `1/0`,
   `{bad_index, 5}` для `[1][5]`. Имя alias — lowercase; связывание идёт по обычным
   правилам `=` (если имя уже связано до try, alias — match против него).
@@ -323,10 +329,12 @@
   `spawn_eel/1`, `spawn_link_eel/1`, `spawn_monitor_eel/1`, `whereis_name/1`,
   `sleep/1`, `exit_current/1`, `app/1`, `apps/0`, `print/1`, `str/1`
   (+ внутренние `str_tuple/1`, `str_map/1`). `count/2` считает элементы `=:=` для
-  list/tuple. `method/3` — runtime-диспетчер новых методов (арность и имя уже
+  list/tuple. `method/3` — runtime-диспетчер всех stdlib-методов (арность и имя уже
   проверены компилятором): он проверяет тип receiver и для ошибки отдаёт
-  `{bad_receiver, Method, Value}`. Старые строковые/словарные методы компилируются
-  в вызовы OTP/инлайн, как раньше.
+  `{bad_receiver, Method, Value}`; неверные типы аргументов дают
+  `{bad_argument, Method, Value}`. Все методы (включая строковые и словарные)
+  компилируются в этот вызов, чтобы порядок вычисления receiver и аргументов был
+  одинаковым.
 - `spawn_eel/1`, `spawn_link_eel/1`, `spawn_monitor_eel/1` — builtins `spawn`,
   `spawn_link`, `spawn_monitor`: запоминают pid родителя в process dictionary
   ребёнка (для `get_parent()`). `whereis_name/1` возвращает `nil` вместо
@@ -409,16 +417,16 @@
   Методы pid и application — намеренное исключение: они выполняют действия
   (`link`, `monitor`, `exit`, `set_env`, `start`, …).
 - Общие имена диспетчеризуются по типу receiver: `map` (list → list, tuple → tuple,
-  dict → dict), `count` (list/tuple), `join` (`str.join(parts)` и `parts.join(sep)`),
-  `index` (list/tuple), `reverse` (list/tuple), `sort` (list/tuple, `key` только у
-  list), `get` (dict).
+  dict → dict), `count` (list/tuple), `index` (list/tuple), `reverse` (list/tuple),
+  `sort` (list/tuple, `key` только у list), `get` (dict).
 - list: `map(f)`, `count(x)` (элементы `=:=`), `filter(f)` (Python truthiness `f(x)`),
   `sort()` / `sort(key)` — новый устойчивый список по `<` языка (ключ вычисляется
   один раз), `sort_desc()` / `sort_desc(key)` — то же по убыванию (устойчиво),
   `reverse()`, `index(x)` (первый индекс с `=:=`; нет — runtime `{not_found, x}`),
   `flatten()` (рекурсивно, только списки), `unique()` (`=:=`, порядок первых
-  вхождений), `join(sep)` (список строк → строка).
-- tuple: `count(x)`, `map(f)` → tuple, `index(x)`, `reverse()`, `sort()`.
+  вхождений).
+- tuple: `count(x)`, `map(f)` → tuple, `index(x)`, `reverse()`, `sort()`,
+  `sort_desc()`.
 - dict/map: `map(f)` (`f`: key, value → новое значение), `keys()`, `values()`,
   `items()`, `get(k)`, `get(k, d)`.
 - str (binary), индексы и длины — в символах: `startswith(s)`, `endswith(s)`,
@@ -427,12 +435,17 @@
   - `find(sub)`, `rfind(sub)` — индекс первого/последнего вхождения или `-1`
     (пустая подстрока: `0`/длина строки);
   - `partition(sep)`, `rpartition(sep)` — `(до, sep, после)` по первому/последнему
-    вхождению; если вхождения нет — `(s, "", "")` (пустой `sep` — ошибка);
+    вхождению; если вхождения нет, `partition` даёт `(s, "", "")`, а `rpartition` —
+    `("", "", s)` (как в Python; пустой `sep` — ошибка);
   - `split(sep, maxsplit)` — не больше `maxsplit` разрезов (`maxsplit < 0` — без
-    ограничения, `0` → `[s]`); `rsplit(sep)`;
+    ограничения, `0` → `[s]`); `rsplit()`, `rsplit(sep)`, `rsplit(sep, maxsplit)` —
+    то же с правого конца (`rsplit(sep, 1)` режет только по последнему вхождению);
+    `split("")` и `split("", maxsplit)` — `{bad_argument, split, …}`;
   - `strip(chars)`, `lstrip(chars)`, `rstrip(chars)` — резать любой символ из
     перечисленных в `chars` (а не только пробелы);
-  - `to_atom()` — строка → атом (`binary_to_atom`; атомы в рантайме не очищаются).
+  - `to_atom()` — строка → уже существующий атом (`binary_to_existing_atom`; новый
+    атом не создаётся, иначе `{bad_argument, to_atom, String}`). Это сознательно
+    исключает исчерпание atom table из пользовательских строк.
 - pid — информация: `is_alive()`; `get_info()` (словарь полей `process_info`:
   статус, память, текущая функция, mailbox и т.д.; у мёртвого — `None`);
   `get_status()` (`Running`/`Waiting`/… — атомы); `get_name()` (зарегистрированное
@@ -448,24 +461,31 @@
   `trap_exit(flag)`, `is_trapping_exit()`, `register(name)` (занятое имя — падение).
   `link`/`unlink`/`monitor`/`demonitor`/`trap_exit` действуют на вызывающий процесс:
   receiver обязан быть `self()`, иначе `{bad_receiver, ...}`.
+  Неверные типы аргументов (`unlink`, `monitor`, `demonitor`, `send_after`,
+  `register` и т.п.) дают `{bad_argument, Method, Value}`.
   Сообщение о смерти по линку при `trap_exit(True)` — `(Exit, from, reason)`;
-  монитора — `(Down, ref, Process, p, reason)`. Обычные действия возвращают `True`.
+  монитора — `(Down, ref, Process, p, reason)`. Проверка `trap_exit` и доставка
+  сигнала не атомарны: при одновременном переключении `trap_exit` возможна гонка,
+  это известное ограничение обходного механизма линков. Обычные действия
+  возвращают `True`.
 - application: значение-приложение — `{eel_app, Name}`, его делает builtin
   `app(Name)` (Name — атом: `app(Kernel)`); `apps()` — запущенные приложения
   списком `(name, description, version)` (description/version — строки).
   - `get_env(key)` → значение или `None`; `get_env(key, default)`; `get_env()` —
-    вся конфигурация словарём; `set_env(key, value)`; `unset_env(key)`;
+    вся конфигурация словарём; `set_env(key, value)`; `unset_env(key)`; ключ — атом,
+    иначе `{bad_argument, Method, Key}`;
   - `is_loaded()`, `is_running()`; `load()`, `unload()`; `start()` (зависимости
     должны быть уже запущены; уже запущено — не ошибка); `ensure_started()`
     (запускает вместе с зависимостями); `stop()` (не было запущено — не ошибка).
     Действия возвращают `True`; настоящая ошибка — runtime
     `{application_error, Op, App, Reason}`; `load`/`unload` идемпотентны;
-  - `get_key(key)` (ключ спецификации `.app`: `Modules`, `Registered`,
+  - `get_key(key)` (атом-ключ спецификации `.app`: `Modules`, `Registered`,
     `Applications`, `Vsn`, … или `None`); `get_keys()` — вся спецификация словарём;
     `get_version()`, `get_description()` (строки), `get_modules()`, `get_deps()`;
     `get_dir()` — каталог в code path (для плоской eel-сборки — ebin с `.app`);
     `get_master()` — pid application master или `None`; `get_processes()` — pid
-    процессов приложения (master + обход supervisor-дерева; `[]`, если не запущено).
+    процессов приложения (master + обход supervisor-дерева; `[]`, если не запущено
+    или у приложения нет `mod`/master, как у библиотечного `eel_rt`).
 - Map merge — `Maps.merge(m1, m2)`; метода `merge` нет.
 - `li.map(f)` и `Lists.map(f, li)` — один и тот же вызов.
 
@@ -703,6 +723,11 @@ oracle, rejection-тестов и документации; конструкци
   после try (§3.1).
 - try-тело с `else` не является tail position: `return` в нём запрещён; `return` в
   `finally` запрещён всегда (§3.1).
+- `try` понижается в локальные fun с упаковкой экспортов в tuple, поэтому вызов в
+  хвосте try-тела не является хвостовым: глубокая рекурсия внутри try растёт по
+  стеку, в отличие от рекурсии вне try (§3.1).
+- `sort()`, `sort_desc()` и `reverse()` возвращают новый список и не мутируют
+  исходный, в отличие от Python (§6).
 
 ## 12. Отложено
 

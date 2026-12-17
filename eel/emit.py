@@ -27,7 +27,7 @@ from .frontend import (
     pattern_bracket,
     snake_case,
 )
-from .analysis import TYPE_GUARDS
+from .analysis import KNOWN_METHODS, TYPE_GUARDS
 from .term import Atom
 
 COMPILE_OPTS = [
@@ -39,39 +39,6 @@ COMPILE_OPTS = [
     Atom("nowarn_shadow_vars"),
     Atom("nowarn_ignored"),
 ]
-
-_STR_METHODS = {
-    ("startswith", 1), ("endswith", 1), ("lower", 0), ("upper", 0),
-    ("strip", 0), ("lstrip", 0), ("rstrip", 0), ("split", 0), ("split", 1),
-    ("replace", 2), ("splitlines", 0),
-}
-
-#: Methods dispatched by ``eel_rt:method/3``: all of the process and application
-#: methods, plus the stdlib methods whose runtime type check is done there (the
-#: new list/tuple/string methods and the names shared by several receiver types).
-_GENERIC_METHODS = {
-    ("map", 1), ("count", 1), ("join", 1),
-    ("filter", 1), ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
-    ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0),
-    ("find", 1), ("rfind", 1), ("partition", 1), ("rpartition", 1),
-    ("rsplit", 1), ("split", 2), ("strip", 1), ("lstrip", 1), ("rstrip", 1),
-    ("to_atom", 0),
-    ("is_alive", 0), ("get_info", 0), ("get_status", 0), ("get_name", 0),
-    ("get_dict", 0), ("get_parent", 0), ("get_links", 0),
-    ("link", 1), ("unlink", 1),
-    ("monitor", 1), ("demonitor", 1), ("demonitor", 2),
-    ("get_monitors", 0), ("get_monitored_by", 0),
-    ("send", 1), ("send_after", 2), ("exit", 1), ("kill", 0),
-    ("trap_exit", 1), ("is_trapping_exit", 0), ("register", 1),
-    ("get_env", 0), ("get_env", 1), ("get_env", 2),
-    ("set_env", 2), ("unset_env", 1),
-    ("is_loaded", 0), ("is_running", 0),
-    ("start", 0), ("ensure_started", 0), ("stop", 0), ("load", 0), ("unload", 0),
-    ("get_key", 1), ("get_keys", 0), ("get_version", 0), ("get_description", 0),
-    ("get_modules", 0), ("get_deps", 0), ("get_dir", 0), ("get_master", 0),
-    ("get_processes", 0),
-}
-
 
 def variable_name(name: str) -> Atom:
     """``x`` → ``X``, ``new_map`` → ``New_map``."""
@@ -1047,7 +1014,7 @@ class Emitter:
         if name == "whereis":
             return remote_call(line, "eel_rt", "whereis_name", args)
         if name == "exit":
-            return remote_call(line, "erlang", "exit", args)
+            return remote_call(line, "eel_rt", "exit_current", args)
         if name == "sleep":
             return remote_call(line, "eel_rt", "sleep", args)
         if name == "app":
@@ -1070,138 +1037,14 @@ class Emitter:
         line = node.lineno
         arity = len(args)
         recv = self.emit_expr(node.func.value)
-        if (name, arity) in _GENERIC_METHODS:
+        if (name, arity) in KNOWN_METHODS:
             return remote_call(
                 line, "eel_rt", "method",
                 [atom(line, name), recv, list_(line, args)],
             )
-        if name == "keys" and arity == 0:
-            return self.as_type(
-                line, recv, "keys", "is_map",
-                lambda v: remote_call(line, "maps", "keys", [v]),
-            )
-        if name == "values" and arity == 0:
-            return self.as_type(
-                line, recv, "values", "is_map",
-                lambda v: remote_call(line, "maps", "values", [v]),
-            )
-        if name == "items" and arity == 0:
-            return self.as_type(
-                line, recv, "items", "is_map",
-                lambda v: remote_call(line, "maps", "to_list", [v]),
-            )
-        if name == "get" and arity in (1, 2):
-            default = args[1] if arity == 2 else atom(line, "nil")
-            return self.as_type(
-                line, recv, "get", "is_map",
-                lambda v: remote_call(
-                    line, "maps", "get", [args[0], v, default]
-                ),
-            )
-        if (name, arity) in _STR_METHODS:
-            if name == "splitlines":
-                return self.as_type(
-                    line, recv, name, "is_binary", self.splitlines_form
-                )
-            return self.as_type(
-                line, recv, name, "is_binary",
-                self.string_method_builder(name, args, line),
-            )
         raise EelError(
             f"method {name}/{arity} is not supported (standard library only)", line
         )
-
-    def as_type(self, line: int, recv: tuple, method: str, checker: str, build) -> tuple:
-        binder = self.fresh("m")
-        other = self.fresh("r")
-        guards = [[remote_call(line, "erlang", checker, [var(line, binder)])]]
-        return case_(line, recv, [
-            clause(line, [var(line, binder)], guards, [build(var(line, binder))]),
-            clause(line, [var(line, other)], [],
-                   [self.bad_receiver(line, method, var(line, other))]),
-        ])
-
-    def bad_receiver(self, line: int, method: str, value: tuple) -> tuple:
-        return remote_call(line, "erlang", "error", [
-            tuple_(line, [atom(line, "bad_receiver"), atom(line, method), value])
-        ])
-
-    def string_method_builder(self, name: str, args: list, line: int):
-        def size(form):
-            return remote_call(line, "erlang", "byte_size", [form])
-
-        if name == "startswith":
-            return lambda v: op(
-                line, "=/=",
-                remote_call(line, "string", "prefix", [v, args[0]]),
-                atom(line, "nomatch"),
-            )
-        if name == "endswith":
-            def build_endswith(v):
-                tail = remote_call(
-                    line, "binary", "part",
-                    [v, op(line, "-", size(v), size(args[0])), size(args[0])],
-                )
-                return op(
-                    line, "andalso",
-                    op(line, ">=", size(v), size(args[0])),
-                    op(line, "=:=", tail, args[0]),
-                )
-            return build_endswith
-        if name == "lower":
-            return lambda v: remote_call(line, "string", "lowercase", [v])
-        if name == "upper":
-            return lambda v: remote_call(line, "string", "uppercase", [v])
-        # Python's whitespace for str.strip/split is only " \t\n\r\f\v".
-        ws = (Atom("string"), line, " \t\n\r\f\v")
-        if name == "strip":
-            return lambda v: remote_call(
-                line, "string", "trim", [v, atom(line, "both"), ws]
-            )
-        if name == "lstrip":
-            return lambda v: remote_call(
-                line, "string", "trim", [v, atom(line, "leading"), ws]
-            )
-        if name == "rstrip":
-            return lambda v: remote_call(
-                line, "string", "trim", [v, atom(line, "trailing"), ws]
-            )
-        if name == "split":
-            if len(args) == 0:
-                return lambda v: remote_call(
-                    line, "string", "lexemes", [v, ws]
-                )
-            return lambda v: remote_call(
-                line, "string", "split", [v, args[0], atom(line, "all")]
-            )
-        if name == "replace":
-            return lambda v: remote_call(
-                line, "binary", "replace",
-                [v, args[0], args[1], list_(line, [atom(line, "global")])],
-            )
-        raise CompilerBug(f"no builder for string method {name}")
-
-    def splitlines_form(self, v: tuple) -> tuple:
-        line = v[1]
-        empty = empty_bin(line)
-        parts, tail = self.fresh("p"), self.fresh("l")
-        split = remote_call(line, "binary", "split", [
-            v,
-            list_(line, [bin_(line, "\r\n"), bin_(line, "\n"), bin_(line, "\r")]),
-            list_(line, [atom(line, "global")]),
-        ])
-        drop_last = case_(line, remote_call(line, "lists", "last", [var(line, parts)]), [
-            clause(line, [empty], [],
-                   [remote_call(line, "lists", "droplast", [var(line, parts)])]),
-            clause(line, [var(line, tail)], [], [var(line, parts)]),
-        ])
-        non_empty = case_(line, split, [clause(
-            line, [var(line, parts)], [], [drop_last]
-        )])
-        return case_(line, v, [
-            clause(line, [empty], [], [list_(line, [])]),
-            clause(line, [var(line, "_")], [], [non_empty]),
-        ])
 
     # --- comprehensions ---
 

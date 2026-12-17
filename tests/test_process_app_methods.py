@@ -386,7 +386,8 @@ def runtime_app():
     a = app(EelRt)
     fresh = a.is_loaded() == False and a.is_running() == False
     loaded = a.load() and a.is_loaded() and a.get_version() != None
-    started = a.start() and a.is_running()
+    started = (a.start() and a.is_running()
+               and a.get_master() == None and a.get_processes() == [])
     listed = [row for row in apps() if row[0] == EelRt]
     stopped = a.stop() and a.is_running() == False
     (fresh and loaded and started and len(listed) == 1 and stopped)
