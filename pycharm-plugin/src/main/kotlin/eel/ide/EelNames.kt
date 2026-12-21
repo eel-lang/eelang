@@ -41,6 +41,16 @@ internal object EelNames {
     /** The type patterns: `case int():` checks the type and binds nothing. */
     val TYPE_CHECKERS = listOf("int", "float", "bool", "str", "list", "tuple", "dict")
 
+    /** Error-kind atoms accepted by `except Kind:` — `ERROR_KINDS` in `eel/frontend.py`. */
+    val ERROR_KINDS = setOf(
+        "badarg", "badarith", "badmatch", "function_clause", "undef", "badfun",
+        "badmap", "badkey", "badrecord", "badbool", "system_limit", "noproc",
+        "timeout", "case_clause", "if_clause", "try_clause",
+        "bad_argument", "bad_receiver", "bad_compare", "bad_generator", "bad_index",
+        "not_found", "application_error", "link_server_down", "link_server_timeout",
+        "link_server_start_failed",
+    )
+
     /** `Ok`, `MyError`: a capitalized name is an atom literal. */
     fun isAtom(name: String?): Boolean =
         name != null && name[0].isUpperCase() && name != TIMEOUT && name !in PYTHON_CONSTANTS
@@ -50,6 +60,15 @@ internal object EelNames {
         val first = name.replace(Regex("(.)([A-Z][a-z]+)"), "\$1_\$2")
         val second = first.replace(Regex("([a-z0-9])([A-Z])"), "\$1_\$2")
         return second.replace(Regex("_+"), "_").lowercase()
+    }
+
+    /** The compiler's error-kind resolution, accepting camel-case aliases; null when unknown. */
+    fun resolveErrorKind(name: String): String? {
+        val kind = snakeCase(name)
+        if (kind in ERROR_KINDS) return kind
+        val flat = kind.replace("_", "")
+        val matches = ERROR_KINDS.filter { it.replace("_", "") == flat }
+        return if (matches.size == 1) matches[0] else null
     }
 
     /** `http_server` -> `HttpServer`; the suggestion the compiler puts in its module-name error. */

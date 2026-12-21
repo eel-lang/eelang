@@ -38,20 +38,22 @@ _STR_METHODS = {
     ("startswith", 1), ("endswith", 1), ("lower", 0), ("upper", 0),
     ("strip", 0), ("lstrip", 0), ("rstrip", 0), ("split", 0), ("split", 1),
     ("join", 1), ("replace", 2), ("splitlines", 0),
-    ("strip", 1), ("lstrip", 1), ("rstrip", 1), ("split", 2), ("rsplit", 1),
+    ("strip", 1), ("lstrip", 1), ("rstrip", 1), ("split", 2),
+    ("rsplit", 0), ("rsplit", 1), ("rsplit", 2),
     ("find", 1), ("rfind", 1), ("partition", 1), ("rpartition", 1),
     ("to_atom", 0),
 }
 _LIST_METHODS = {
     ("map", 1), ("count", 1), ("filter", 1),
     ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
-    ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0), ("join", 1),
+    ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0),
 }
 _MAP_METHODS = {
     ("keys", 0), ("values", 0), ("items", 0), ("get", 1), ("get", 2),
 }
 _TUPLE_METHODS = {
     ("count", 1), ("map", 1), ("index", 1), ("reverse", 0), ("sort", 0),
+    ("sort_desc", 0),
 }
 _PID_METHODS = {
     ("is_alive", 0), ("get_info", 0), ("get_status", 0), ("get_name", 0),
@@ -75,6 +77,7 @@ _METHOD_TABLES = (
     _STR_METHODS, _LIST_METHODS, _MAP_METHODS, _TUPLE_METHODS, _PID_METHODS,
     _APP_METHODS,
 )
+KNOWN_METHODS = frozenset().union(*_METHOD_TABLES)
 
 
 def listing(name: str, arities) -> str:
@@ -236,16 +239,16 @@ class Analyzer:
             names |= path.bound | path.maybe
         scope.bound = common
         scope.maybe = names - common
-        for name in list(scope.fun_arities):
-            if name not in common:
-                del scope.fun_arities[name]
+        new_arities = {}
+        for name in common:
+            values = {path.fun_arities.get(name) for path in paths}
+            if len(values) != 1:
                 continue
-            arities = {path.fun_arities.get(name) for path in paths}
-            if len(arities) != 1:
-                del scope.fun_arities[name]
-            elif None in arities:
+            if None in values:
                 # the name came from an enclosing scope in some branch: no local fact
-                del scope.fun_arities[name]
+                continue
+            new_arities[name] = next(iter(values))
+        scope.fun_arities = new_arities
 
     # --- module functions and decorators ---
 

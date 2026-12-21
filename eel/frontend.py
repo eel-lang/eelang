@@ -35,6 +35,18 @@ _EXCEPT_HINT = (
     "or a tuple of error kinds"
 )
 
+#: The error-kind atoms that can be named in an ``except`` selector.  The
+#: runtime raises these directly or as the first element of a reason tuple;
+#: ``Error`` is handled separately as the catch-all selector.
+ERROR_KINDS = frozenset({
+    "badarg", "badarith", "badmatch", "function_clause", "undef", "badfun",
+    "badmap", "badkey", "badrecord", "badbool", "system_limit", "noproc",
+    "timeout", "case_clause", "if_clause", "try_clause",
+    "bad_argument", "bad_receiver", "bad_compare", "bad_generator", "bad_index",
+    "not_found", "application_error", "link_server_down", "link_server_timeout",
+    "link_server_start_failed",
+})
+
 #: The pattern-assignment marker: `{"k": x} = expr` is rewritten into
 #: `__eel_match__({"k": x}, expr)`, because CPython rejects a dict literal as a target.
 MATCH_MARKER = "__eel_match__"
@@ -815,10 +827,27 @@ def exception_kinds(node: ast.expr | None) -> tuple[str, ...]:
         return tuple(kinds)
     if isinstance(node, ast.Name):
         name = node.id
+        if name == "Error":
+            return ("error",)
         if (
             name[:1].isupper()
             and name not in _KEPT
             and name not in RESERVED_NAMES
         ):
-            return (snake_case(name),)
+            return (resolve_error_kind(name, getattr(node, "lineno", 1)),)
     raise EelError(_EXCEPT_HINT, getattr(node, "lineno", 1))
+
+
+def resolve_error_kind(name: str, line: int = 1) -> str:
+    """Canonical error-kind atom for a selector name, accepting camel-case aliases."""
+    kind = snake_case(name)
+    if kind in ERROR_KINDS:
+        return kind
+    flat = kind.replace("_", "")
+    matches = [known for known in ERROR_KINDS if known.replace("_", "") == flat]
+    if len(matches) == 1:
+        return matches[0]
+    known = ", ".join(sorted(ERROR_KINDS))
+    raise EelError(
+        f"unknown error kind {name!r} (known kinds: {known})", line
+    )

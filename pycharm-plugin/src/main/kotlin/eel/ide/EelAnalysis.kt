@@ -921,6 +921,12 @@ private class EelAnalyzer(private val file: PyFile) {
                     name in EelNames.RESERVED_NAMES
                 ) {
                     report(expression, EXCEPT_HINT)
+                } else if (name != "Error" && EelNames.resolveErrorKind(name) == null) {
+                    report(
+                        expression,
+                        "unknown error kind '$name' (known kinds: " +
+                            EelNames.ERROR_KINDS.sorted().joinToString(", ") + ")",
+                    )
                 }
             }
             else -> report(expression, EXCEPT_HINT)
@@ -2196,7 +2202,8 @@ private class EelAnalyzer(private val file: PyFile) {
             "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
             "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,
             "join" to 1, "replace" to 2, "splitlines" to 0,
-            "strip" to 1, "lstrip" to 1, "rstrip" to 1, "split" to 2, "rsplit" to 1,
+            "strip" to 1, "lstrip" to 1, "rstrip" to 1, "split" to 2,
+            "rsplit" to 0, "rsplit" to 1, "rsplit" to 2,
             "find" to 1, "rfind" to 1, "partition" to 1, "rpartition" to 1,
             "to_atom" to 0,
             "map" to 1, "count" to 1, "filter" to 1,

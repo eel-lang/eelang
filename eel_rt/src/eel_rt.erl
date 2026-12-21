@@ -294,28 +294,39 @@ count_list([E | Rest], Y, N) ->
 %%
 %% The compiler has the closed whitelist of (name, arity) pairs; the receiver's
 %% type is still checked here, by matching.  A receiver of the wrong type gives
-%% the same {bad_receiver, Method, Value} error the inline string/map dispatch
-%% in emit.py gives.  Methods of processes and applications are effectful on
-%% purpose: they are the one exception to the non-mutating rule.
+%% {bad_receiver, Method, Value}.  Methods of processes and applications are
+%% effectful on purpose: they are the one exception to the non-mutating rule.
+%%
+%% All method calls go through this dispatcher, so the receiver is always
+%% checked after the arguments are evaluated in exactly the same way.
 
-method(map, Recv, [Fun]) when is_list(Recv) -> lists:map(Fun, Recv);
-method(map, Recv, [Fun]) when is_map(Recv) -> maps:map(Fun, Recv);
+method(map, Recv, [Fun]) when is_list(Recv) ->
+    require_fun(map, Fun, 1),
+    lists:map(Fun, Recv);
+method(map, Recv, [Fun]) when is_map(Recv) ->
+    require_fun(map, Fun, 2),
+    maps:map(Fun, Recv);
 method(map, Recv, [Fun]) when is_tuple(Recv) ->
+    require_fun(map, Fun, 1),
     list_to_tuple(lists:map(Fun, tuple_to_list(Recv)));
 method(count, Recv, [Value]) when is_list(Recv); is_tuple(Recv) ->
     count(Recv, Value);
 method(join, Recv, [Arg]) when is_binary(Recv) -> join(Recv, Arg);
-method(join, Recv, [Sep]) when is_list(Recv) -> join(Sep, Recv);
 
 %% lists
 method(filter, Recv, [Fun]) when is_list(Recv) ->
+    require_fun(filter, Fun, 1),
     lists:filter(fun(X) -> truthy(Fun(X)) end, Recv);
 method(sort, Recv, []) when is_list(Recv) ->
     sort_list(Recv, fun(X) -> X end, asc);
-method(sort, Recv, [Key]) when is_list(Recv) -> sort_list(Recv, Key, asc);
+method(sort, Recv, [Key]) when is_list(Recv) ->
+    require_fun(sort, Key, 1),
+    sort_list(Recv, Key, asc);
 method(sort_desc, Recv, []) when is_list(Recv) ->
     sort_list(Recv, fun(X) -> X end, desc);
-method(sort_desc, Recv, [Key]) when is_list(Recv) -> sort_list(Recv, Key, desc);
+method(sort_desc, Recv, [Key]) when is_list(Recv) ->
+    require_fun(sort_desc, Key, 1),
+    sort_list(Recv, Key, desc);
 method(reverse, Recv, []) when is_list(Recv) -> lists:reverse(Recv);
 method(index, Recv, [Value]) when is_list(Recv) -> index_found(Recv, Value);
 method(flatten, Recv, []) when is_list(Recv) -> flatten_list(Recv);
@@ -328,22 +339,52 @@ method(reverse, Recv, []) when is_tuple(Recv) ->
     list_to_tuple(lists:reverse(tuple_to_list(Recv)));
 method(sort, Recv, []) when is_tuple(Recv) ->
     list_to_tuple(sort_list(tuple_to_list(Recv), fun(X) -> X end, asc));
+method(sort_desc, Recv, []) when is_tuple(Recv) ->
+    list_to_tuple(sort_list(tuple_to_list(Recv), fun(X) -> X end, desc));
 
 %% strings (indexes and lengths are in characters)
+method(startswith, Recv, [Prefix]) when is_binary(Recv) ->
+    str_startswith(Recv, Prefix);
+method(endswith, Recv, [Suffix]) when is_binary(Recv) ->
+    str_endswith(Recv, Suffix);
+method(lower, Recv, []) when is_binary(Recv) -> string:lowercase(Recv);
+method(upper, Recv, []) when is_binary(Recv) -> string:uppercase(Recv);
+method(strip, Recv, []) when is_binary(Recv) ->
+    str_strip(Recv, <<" \t\n\r\f\v">>, both);
+method(lstrip, Recv, []) when is_binary(Recv) ->
+    str_strip(Recv, <<" \t\n\r\f\v">>, leading);
+method(rstrip, Recv, []) when is_binary(Recv) ->
+    str_strip(Recv, <<" \t\n\r\f\v">>, trailing);
 method(find, Recv, [Sub]) when is_binary(Recv) -> str_find(Recv, Sub);
 method(rfind, Recv, [Sub]) when is_binary(Recv) -> str_rfind(Recv, Sub);
 method(partition, Recv, [Sep]) when is_binary(Recv) ->
     str_partition(Recv, Sep, first);
 method(rpartition, Recv, [Sep]) when is_binary(Recv) ->
     str_partition(Recv, Sep, last);
-method(rsplit, Recv, [Sep]) when is_binary(Recv) -> str_split(Recv, Sep, -1);
+method(split, Recv, []) when is_binary(Recv) -> str_split_ws(Recv);
+method(split, Recv, [Sep]) when is_binary(Recv) -> str_split(Recv, Sep, -1);
+method(rsplit, Recv, []) when is_binary(Recv) -> str_split_ws(Recv);
+method(rsplit, Recv, [Sep]) when is_binary(Recv) -> str_rsplit(Recv, Sep, -1);
+method(rsplit, Recv, [Sep, Max]) when is_binary(Recv) ->
+    str_rsplit(Recv, Sep, Max);
 method(split, Recv, [Sep, Max]) when is_binary(Recv) -> str_split(Recv, Sep, Max);
+method(replace, Recv, [Old, New]) when is_binary(Recv) ->
+    str_replace(Recv, Old, New);
+method(splitlines, Recv, []) when is_binary(Recv) -> str_splitlines(Recv);
 method(strip, Recv, [Chars]) when is_binary(Recv) -> str_strip(Recv, Chars, both);
 method(lstrip, Recv, [Chars]) when is_binary(Recv) ->
     str_strip(Recv, Chars, leading);
 method(rstrip, Recv, [Chars]) when is_binary(Recv) ->
     str_strip(Recv, Chars, trailing);
-method(to_atom, Recv, []) when is_binary(Recv) -> binary_to_atom(Recv, utf8);
+method(to_atom, Recv, []) when is_binary(Recv) -> str_to_atom(Recv);
+
+%% dict/map
+method(keys, Recv, []) when is_map(Recv) -> maps:keys(Recv);
+method(values, Recv, []) when is_map(Recv) -> maps:values(Recv);
+method(items, Recv, []) when is_map(Recv) -> maps:to_list(Recv);
+method(get, Recv, [Key]) when is_map(Recv) -> maps:get(Key, Recv, nil);
+method(get, Recv, [Key, Default]) when is_map(Recv) ->
+    maps:get(Key, Recv, Default);
 
 %% process information
 method(is_alive, Pid, []) when is_pid(Pid) -> erlang:is_process_alive(Pid);
@@ -380,21 +421,22 @@ method(link, Pid, [Other]) when is_pid(Pid) ->
     link_virtual(Pid, Other);
 method(unlink, Pid, [Other]) when is_pid(Pid) ->
     require_self(unlink, Pid),
-    case is_pid(Other) of
-        true -> unlink_virtual(Pid, Other);
-        false -> ok
-    end,
+    require_pid(unlink, Other),
+    unlink_virtual(Pid, Other),
     erlang:unlink(Other),
     true;
 method(monitor, Pid, [Target]) when is_pid(Pid) ->
     require_self(monitor, Pid),
+    require_pid(monitor, Target),
     erlang:monitor(process, Target, [{tag, down}]);
 method(demonitor, Pid, [Ref]) when is_pid(Pid) ->
     require_self(demonitor, Pid),
+    require_ref(demonitor, Ref),
     erlang:demonitor(Ref),
     true;
 method(demonitor, Pid, [Ref, Flush]) when is_pid(Pid) ->
     require_self(demonitor, Pid),
+    require_ref(demonitor, Ref),
     case truthy(Flush) of
         true -> erlang:demonitor(Ref, [flush]);
         false -> erlang:demonitor(Ref)
@@ -412,6 +454,7 @@ method(get_monitored_by, Pid, []) when is_pid(Pid) ->
     end;
 method(send, Pid, [Msg]) when is_pid(Pid) -> erlang:send(Pid, Msg);
 method(send_after, Pid, [Time, Msg]) when is_pid(Pid) ->
+    require_nonneg_integer(send_after, Time),
     erlang:send_after(Time, Pid, Msg);
 method(exit, Pid, [Reason]) when is_pid(Pid) ->
     deliver_exit(Pid, self(), Reason),
@@ -429,8 +472,12 @@ method(is_trapping_exit, Pid, []) when is_pid(Pid) ->
         undefined -> false
     end;
 method(register, Pid, [Name]) when is_pid(Pid) ->
-    erlang:register(Name, Pid),
-    true;
+    require_atom(register, Name),
+    try erlang:register(Name, Pid) of
+        true -> true
+    catch
+        error:badarg -> erlang:error({bad_argument, register, Name})
+    end;
 
 %% applications: an application is a {eel_app, Name} handle made by app(Name)
 method(get_env, {eel_app, App}, []) ->
@@ -439,8 +486,10 @@ method(get_env, {eel_app, App}, [Key]) -> app_get_env(App, Key);
 method(get_env, {eel_app, App}, [Key, Default]) ->
     app_get_env_default(App, Key, Default);
 method(set_env, {eel_app, App}, [Key, Value]) ->
+    require_atom(set_env, Key),
     app_result(set_env, App, application:set_env(App, Key, Value));
 method(unset_env, {eel_app, App}, [Key]) ->
+    require_atom(unset_env, Key),
     app_result(unset_env, App, application:unset_env(App, Key));
 method(is_loaded, {eel_app, App}, []) ->
     lists:keymember(App, 1, application:loaded_applications());
@@ -531,6 +580,51 @@ str_rfind(Recv, Sub) when is_binary(Sub) ->
     rfind_index(unicode:characters_to_list(Recv), unicode:characters_to_list(Sub));
 str_rfind(_Recv, Sub) -> erlang:error({bad_argument, rfind, Sub}).
 
+str_startswith(Recv, Prefix) when is_binary(Prefix) ->
+    string:prefix(Recv, Prefix) =/= nomatch;
+str_startswith(_Recv, Prefix) ->
+    erlang:error({bad_argument, startswith, Prefix}).
+
+str_endswith(Recv, Suffix) when is_binary(Suffix) ->
+    LenR = byte_size(Recv),
+    LenS = byte_size(Suffix),
+    LenR >= LenS andalso binary:part(Recv, LenR - LenS, LenS) =:= Suffix;
+str_endswith(_Recv, Suffix) ->
+    erlang:error({bad_argument, endswith, Suffix}).
+
+str_replace(Recv, Old, New) when is_binary(Old), is_binary(New) ->
+    case Old of
+        <<>> ->
+            Chars = unicode:characters_to_list(Recv),
+            NewChars = unicode:characters_to_list(New),
+            unicode:characters_to_binary(
+                [NewChars | [[Char, NewChars] || Char <- Chars]]
+            );
+        _ ->
+            binary:replace(Recv, Old, New, [global])
+    end;
+str_replace(_Recv, Old, New) ->
+    erlang:error({bad_argument, replace, [Old, New]}).
+
+str_splitlines(<<>>) -> [];
+str_splitlines(Recv) ->
+    Parts = binary:split(
+        Recv, [<<"\r\n">>, <<"\n">>, <<"\r">>], [global]
+    ),
+    case lists:last(Parts) of
+        <<>> -> lists:droplast(Parts);
+        _ -> Parts
+    end.
+
+str_split_ws(Recv) ->
+    string:lexemes(Recv, " \t\n\r\f\v").
+
+str_to_atom(Recv) ->
+    try binary_to_existing_atom(Recv, utf8)
+    catch
+        error:badarg -> erlang:error({bad_argument, to_atom, Recv})
+    end.
+
 find_index(Hay, Needle) -> find_index(Hay, Needle, 0).
 
 find_index(Hay, Needle, Pos) ->
@@ -571,7 +665,8 @@ str_partition(Recv, Sep, Which) when is_binary(Sep), Sep =/= <<>> ->
         last -> rfind_index(Hay, Needle)
     end,
     case Index of
-        -1 -> {Recv, <<>>, <<>>};
+        -1 when Which =:= first -> {Recv, <<>>, <<>>};
+        -1 -> {<<>>, <<>>, Recv};
         _ ->
             Before = unicode:characters_to_binary(lists:sublist(Hay, Index)),
             After = unicode:characters_to_binary(
@@ -579,8 +674,9 @@ str_partition(Recv, Sep, Which) when is_binary(Sep), Sep =/= <<>> ->
             ),
             {Before, Sep, After}
     end;
-str_partition(_Recv, Sep, _Which) ->
-    erlang:error({bad_argument, partition, Sep}).
+str_partition(_Recv, Sep, Which) ->
+    Method = case Which of first -> partition; last -> rpartition end,
+    erlang:error({bad_argument, Method, Sep}).
 
 str_split(Recv, Sep, Max) when is_binary(Sep), Sep =/= <<>>, is_integer(Max) ->
     Chars = unicode:characters_to_list(Recv),
@@ -603,6 +699,25 @@ split_first(Chars, Needle) ->
         Index ->
             {lists:sublist(Chars, Index),
              lists:nthtail(Index + erlang:length(Needle), Chars)}
+    end.
+
+str_rsplit(Recv, Sep, Max)
+        when is_binary(Sep), Sep =/= <<>>, is_integer(Max) ->
+    Chars = unicode:characters_to_list(Recv),
+    Needle = unicode:characters_to_list(Sep),
+    Parts = rsplit_chars(Chars, Needle, Max, []),
+    [unicode:characters_to_binary(Part) || Part <- Parts];
+str_rsplit(_Recv, Sep, Max) ->
+    erlang:error({bad_argument, rsplit, [Sep, Max]}).
+
+rsplit_chars(Chars, _Needle, 0, Acc) -> [Chars | Acc];
+rsplit_chars(Chars, Needle, Max, Acc) ->
+    case rfind_index(Chars, Needle) of
+        -1 -> [Chars | Acc];
+        Index ->
+            Before = lists:sublist(Chars, Index),
+            After = lists:nthtail(Index + erlang:length(Needle), Chars),
+            rsplit_chars(Before, Needle, Max - 1, [After | Acc])
     end.
 
 str_strip(Recv, Chars, Dir) when is_binary(Chars) ->
@@ -631,6 +746,24 @@ require_self(Method, Pid) ->
         true -> ok;
         false -> erlang:error({bad_receiver, Method, Pid})
     end.
+
+require_atom(_Method, Value) when is_atom(Value) -> ok;
+require_atom(Method, Value) -> erlang:error({bad_argument, Method, Value}).
+
+require_pid(_Method, Value) when is_pid(Value) -> ok;
+require_pid(Method, Value) -> erlang:error({bad_argument, Method, Value}).
+
+require_ref(_Method, Value) when is_reference(Value) -> ok;
+require_ref(Method, Value) -> erlang:error({bad_argument, Method, Value}).
+
+require_nonneg_integer(_Method, Value)
+        when is_integer(Value), Value >= 0 -> ok;
+require_nonneg_integer(Method, Value) ->
+    erlang:error({bad_argument, Method, Value}).
+
+require_fun(_Method, Value, Arity) when is_function(Value, Arity) -> ok;
+require_fun(Method, Value, _Arity) ->
+    erlang:error({bad_argument, Method, Value}).
 
 process_item(Pid, Item) ->
     case erlang:process_info(Pid, Item) of
@@ -682,29 +815,32 @@ spawn_eel(Fun) -> erlang:error({bad_argument, spawn, Fun}).
 
 %% The child waits for the go message until its link or monitor is in place,
 %% so a child that dies immediately cannot slip past it.
-spawn_link_eel(Fun) when is_function(Fun, 0) ->
-    Parent = self(),
-    Child = erlang:spawn(fun() ->
+spawn_waiting(Parent, Fun) ->
+    erlang:spawn(fun() ->
         receive
             {'$eel_go', Parent} ->
                 put('$eel_parent', Parent),
                 Fun()
         end
-    end),
-    link_virtual(Parent, Child),
-    Child ! {'$eel_go', Parent},
-    Child;
+    end).
+
+spawn_link_eel(Fun) when is_function(Fun, 0) ->
+    Parent = self(),
+    Child = spawn_waiting(Parent, Fun),
+    try
+        link_virtual(Parent, Child),
+        Child ! {'$eel_go', Parent},
+        Child
+    catch
+        Class:Reason:Stack ->
+            erlang:exit(Child, kill),
+            erlang:raise(Class, Reason, Stack)
+    end;
 spawn_link_eel(Fun) -> erlang:error({bad_argument, spawn_link, Fun}).
 
 spawn_monitor_eel(Fun) when is_function(Fun, 0) ->
     Parent = self(),
-    Child = erlang:spawn(fun() ->
-        receive
-            {'$eel_go', Parent} ->
-                put('$eel_parent', Parent),
-                Fun()
-        end
-    end),
+    Child = spawn_waiting(Parent, Fun),
     Ref = erlang:monitor(process, Child, [{tag, down}]),
     Child ! {'$eel_go', Parent},
     {Child, Ref};
@@ -739,12 +875,16 @@ filter_link_server(Pids) ->
 link_virtual(Pid, Other) when is_pid(Other) ->
     case link_server_call({link, Pid, Other}) of
         ok -> true;
-        dead -> deliver_exit(Pid, Other, noproc), true
+        dead -> deliver_exit(Pid, Other, noproc), true;
+        bad_request -> erlang:error({bad_argument, link, Other})
     end;
 link_virtual(_Pid, Other) -> erlang:error({bad_argument, link, Other}).
 
 unlink_virtual(Pid, Other) ->
-    link_server_call({unlink, Pid, Other}).
+    case link_server_call({unlink, Pid, Other}) of
+        ok -> ok;
+        bad_request -> erlang:error({bad_argument, unlink, Other})
+    end.
 
 link_server_call(Request) ->
     Server = ensure_link_server(),
@@ -757,11 +897,22 @@ link_server_call(Request) ->
             Reply;
         {'DOWN', MonitorRef, process, Server, Reason} ->
             erlang:error({link_server_down, Reason})
+    after 5000 ->
+        erlang:demonitor(MonitorRef, [flush]),
+        erlang:error({link_server_timeout, Request})
     end.
 
-ensure_link_server() ->
+ensure_link_server() -> ensure_link_server(5).
+
+ensure_link_server(0) ->
+    erlang:error(link_server_start_failed);
+ensure_link_server(Attempts) ->
     case erlang:whereis(?LINK_SERVER) of
-        undefined -> start_link_server();
+        undefined ->
+            case start_link_server() of
+                {ok, Candidate} -> Candidate;
+                retry -> ensure_link_server(Attempts - 1)
+            end;
         Pid -> Pid
     end.
 
@@ -779,8 +930,8 @@ start_link_server() ->
         end
     end),
     receive
-        {?LINK_SERVER, Candidate, started} -> Candidate;
-        {?LINK_SERVER, Candidate, lost} -> ensure_link_server()
+        {?LINK_SERVER, Candidate, started} -> {ok, Candidate};
+        {?LINK_SERVER, Candidate, lost} -> retry
     after 5000 ->
         exit(Candidate, kill),
         erlang:error(link_server_start_failed)
@@ -788,20 +939,30 @@ start_link_server() ->
 
 link_server_loop(Monitors) ->
     receive
-        {link_call, From, Ref, {link, A, B}} ->
+        {link_call, From, Ref, {link, A, B}}
+                when is_pid(From), From =:= A, is_pid(B) ->
             {Reply, Monitors1} = link_server_link(A, B, Monitors),
             From ! {link_reply, Ref, Reply},
             link_server_loop(Monitors1);
-        {link_call, From, Ref, {unlink, A, B}} ->
+        {link_call, From, Ref, {unlink, A, B}}
+                when is_pid(From), From =:= A, is_pid(B) ->
             ets:delete_object(?LINKS_TABLE, {A, B}),
             ets:delete_object(?LINKS_TABLE, {B, A}),
             Monitors1 = maybe_drop_monitor(B, maybe_drop_monitor(A, Monitors)),
             From ! {link_reply, Ref, ok},
             link_server_loop(Monitors1);
+        {link_call, From, Ref, _Request} ->
+            case is_pid(From) of
+                true -> From ! {link_reply, Ref, bad_request};
+                false -> ok
+            end,
+            link_server_loop(Monitors);
         {'DOWN', MonitorRef, process, Pid, Reason} ->
             link_server_loop(
                 link_server_down(Pid, MonitorRef, Reason, Monitors)
-            )
+            );
+        _Other ->
+            link_server_loop(Monitors)
     end.
 
 link_server_link(A, A, Monitors) -> {ok, Monitors};
@@ -860,6 +1021,9 @@ link_server_down(Pid, MonitorRef, Reason, Monitors) ->
 
 deliver_exit(Pid, _From, kill) -> erlang:exit(Pid, kill);
 deliver_exit(Pid, From, Reason) ->
+    %% An exit signal has no custom tag, so trapping processes get an ordinary
+    %% {'exit', ...} message.  The check and the delivery cannot be atomic: a
+    %% concurrent trap_exit change is a documented race of this workaround.
     case erlang:process_info(Pid, trap_exit) of
         {trap_exit, true} -> erlang:send(Pid, {'exit', From, Reason});
         {trap_exit, false} -> erlang:exit(Pid, Reason);
@@ -895,12 +1059,14 @@ to_binary(Bin) when is_binary(Bin) -> Bin;
 to_binary(Chars) -> unicode:characters_to_binary(Chars).
 
 app_get_env(App, Key) ->
+    require_atom(get_env, Key),
     case application:get_env(App, Key) of
         {ok, Value} -> Value;
         undefined -> nil
     end.
 
 app_get_env_default(App, Key, Default) ->
+    require_atom(get_env, Key),
     case application:get_env(App, Key) of
         {ok, Value} -> Value;
         undefined -> Default
@@ -946,6 +1112,7 @@ app_unload(App) ->
     end.
 
 app_get_key(App, Key) ->
+    require_atom(get_key, Key),
     case application:get_key(App, Key) of
         {ok, Value} -> app_value(Key, Value);
         undefined -> nil
@@ -978,17 +1145,20 @@ app_get_dir(App) ->
     end.
 
 app_get_master(App) ->
-    case application_controller:get_master(App) of
-        undefined -> nil;
-        Pid -> Pid
+    case lists:keyfind(App, 1, running_apps()) of
+        {App, Pid} when is_pid(Pid) -> Pid;
+        _ -> nil
     end.
 
 app_get_processes(App) ->
-    case application_controller:get_master(App) of
-        undefined -> [];
+    case app_get_master(App) of
+        nil -> [];
         Master ->
             [Master | lists:flatmap(fun tree_processes/1, app_roots(Master))]
     end.
+
+running_apps() ->
+    proplists:get_value(running, application:info(), []).
 
 app_roots(Master) ->
     try application_master:get_child(Master) of
@@ -1010,11 +1180,25 @@ child_processes({_Id, Child, _Type, _Modules}) when is_pid(Child) -> [Child];
 child_processes(_) -> [].
 
 supervisor_children(Pid) ->
-    try gen_server:call(Pid, which_children, 200) of
-        Children when is_list(Children) -> Children;
-        _ -> not_supervisor
-    catch
-        _:_ -> not_supervisor
+    case looks_like_supervisor(Pid) of
+        false -> not_supervisor;
+        true ->
+            try gen_server:call(Pid, which_children, 1000) of
+                Children when is_list(Children) -> Children;
+                _ -> not_supervisor
+            catch
+                _:_ -> not_supervisor
+            end
+    end.
+
+looks_like_supervisor(Pid) ->
+    case erlang:process_info(Pid, dictionary) of
+        {dictionary, Dict} ->
+            case lists:keyfind('$initial_call', 1, Dict) of
+                {_, {supervisor, _, _}} -> true;
+                _ -> false
+            end;
+        _ -> false
     end.
 
 %% --- print and the Python-like value display ---

@@ -23,6 +23,8 @@
   pattern names are rejected, `Timeout` only as the last clause of `match receive():`
 - guards stay Erlang guards (no calls, `in`, indexing, comprehensions, `%`, `//`, `**`, unary `+`)
 - stdlib method whitelist with arity checks; unknown methods are errors
+- `except` selectors: camel-case aliases of known error kinds are accepted, unknown kinds are
+  reported; method whitelist covers `rsplit()`, `rsplit(sep, maxsplit)` and tuple `sort_desc()`
 - completion offers only eel's own names; the Python inspections are told what eel means
 - the `repr/1` builtin is completed and its arity is checked like the compiler's
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays

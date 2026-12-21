@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import pathlib
+import re
+
 import pytest
 
-from eel import analysis, emit
+from eel import analysis
 from eel.compiler import compile_source
 from eel.errors import EelError
 from platform_support import eval_module, needs_erl, run_module
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 STRINGS = """
@@ -22,14 +27,24 @@ def partitioning():
     ("a=b=c".partition("=") == ("a", "=", "b=c")
      and "a=b=c".rpartition("=") == ("a=b", "=", "c")
      and "abc".partition("-") == ("abc", "", "")
-     and "abc".rpartition("-") == ("abc", "", ""))
+     and "abc".rpartition("-") == ("", "", "abc"))
 
 def splitting():
     ("a,b,c,d".split(",", 2) == ["a", "b", "c,d"]
      and "a,b,c,d".split(",", 0) == ["a,b,c,d"]
+     and "a,b,c,d".split(",", -1) == ["a", "b", "c", "d"]
      and "a,b".split(",", -1) == ["a", "b"]
      and "a,b,c".rsplit(",") == ["a", "b", "c"]
-     and "a,,b".split(",", 1) == ["a", ",b"])
+     and "a,b,c".rsplit(",", 1) == ["a,b", "c"]
+     and "a,b,c".rsplit(",", 2) == ["a", "b", "c"]
+     and "a,b".rsplit(",", 0) == ["a,b"]
+     and "  a  b ".split() == ["a", "b"]
+     and "  a  b ".rsplit() == ["a", "b"]
+     and "a,,b".split(",", 1) == ["a", ",b"]
+     and "a,,b".rsplit(",", 1) == ["a,", "b"]
+     and "a,b,".rsplit(",", 1) == ["a,b", ""]
+     and "".split() == []
+     and "".rsplit() == [])
 
 def stripping():
     ("xxhelloxx".strip("x") == "hello"
@@ -38,6 +53,11 @@ def stripping():
      and "abcba".strip("ab") == "c"
      and "--привет--".strip("-") == "привет"
      and "aabb".strip("") == "aabb")
+
+def replacing():
+    ("abc".replace("", "-") == "-a-b-c-"
+     and "abc".replace("b", "X") == "aXc"
+     and "".replace("", "x") == "x")
 
 def to_atom():
     "hello".to_atom() == Hello and "my_atom".to_atom() == MyAtom
@@ -71,8 +91,6 @@ def lists_more():
      and [1, [2, [3, []], 4]].flatten() == [1, 2, 3, 4]
      and [1, 2, 1, 3, 2].unique() == [1, 2, 3]
      and len([1, 1.0, 1].unique()) == 2
-     and ["a", "b", "c"].join("-") == "a-b-c"
-     and [].join(",") == ""
      and "-".join(["a", "b"]) == "a-b")
 
 def tuples():
@@ -81,6 +99,7 @@ def tuples():
      and t.index(2) == 2
      and t.reverse() == (1, 2, 1, 3)
      and t.sort() == (1, 1, 2, 3)
+     and t.sort_desc() == (3, 2, 1, 1)
      and t == (3, 1, 2, 1)
      and t.count(1) == 2
      and (1, 2).map(lambda x: x + 1) == (2, 3))
@@ -91,8 +110,8 @@ def tuples():
 def test_extended_string_methods():
     assert run_module(STRINGS, [
         "m:search()", "m:partitioning()", "m:splitting()",
-        "m:stripping()", "m:to_atom()",
-    ]) == ["true"] * 5
+        "m:stripping()", "m:replacing()", "m:to_atom()",
+    ]) == ["true"] * 6
 
 
 @needs_erl
@@ -111,6 +130,7 @@ def test_index_not_found_and_wrong_receivers_are_runtime_errors():
         ("def f():\n    (1).filter(lambda x: x)\n", "bad_receiver"),
         ("def f():\n    (1).sort()\n", "bad_receiver"),
         ("def f():\n    (1, 2).sort(lambda x: x)\n", "bad_receiver"),
+        ("def f():\n    [\"a\", \"b\"].join(\"-\")\n", "bad_receiver"),
         ("def f():\n    \"a\".get_info()\n", "bad_receiver"),
         ("def f():\n    (1).is_alive()\n", "bad_receiver"),
         ("def f():\n    (1).get_env()\n", "bad_receiver"),
@@ -124,26 +144,79 @@ def test_index_not_found_and_wrong_receivers_are_runtime_errors():
 @needs_erl
 def test_split_and_strip_need_their_argument_types():
     for source in [
+        "def f():\n    \"a,b\".split(\"\")\n",
         "def f():\n    \"a,b\".split(\"\", 1)\n",
         "def f():\n    \"a,b\".split(\",\", \"x\")\n",
+        "def f():\n    \"a,b\".rsplit(\"\")\n",
+        "def f():\n    \"a,b\".rsplit(\",\", \"x\")\n",
         "def f():\n    \"abc\".strip(1)\n",
+        "def f():\n    \"abc\".replace(1, \"x\")\n",
     ]:
         code, _out, err = eval_module(source, ["m:f()"])
         assert code != 0, source
         assert "bad_argument" in err, (source, err)
 
 
-def test_the_compiler_and_emitter_whitelists_cover_each_other():
-    """Every whitelisted method has an emitter path (inline or eel_rt:method/3)."""
-    whitelist = set().union(
-        analysis._STR_METHODS, analysis._LIST_METHODS,
-        analysis._MAP_METHODS, analysis._TUPLE_METHODS,
-        analysis._PID_METHODS, analysis._APP_METHODS,
-    )
-    inline = set(emit._STR_METHODS) | {
-        ("keys", 0), ("values", 0), ("items", 0), ("get", 1), ("get", 2),
+@needs_erl
+def test_new_methods_normalise_bad_argument_types():
+    cases = [
+        ("def f():\n    [1].map(1)\n", "bad_argument"),
+        ("def f():\n    [1].filter(1)\n", "bad_argument"),
+        ("def f():\n    [1].sort(1)\n", "bad_argument"),
+        ("def f():\n    self().link(1)\n", "bad_argument"),
+        ("def f():\n    self().unlink(1)\n", "bad_argument"),
+        ("def f():\n    self().monitor(1)\n", "bad_argument"),
+        ("def f():\n    self().demonitor(1)\n", "bad_argument"),
+        ("def f():\n    self().send_after(\"x\", 1)\n", "bad_argument"),
+        ("def f():\n    self().register(1)\n", "bad_argument"),
+        ("def f():\n    app(Kernel).get_env(\"net_ticktime\")\n", "bad_argument"),
+        ("def f():\n    app(Kernel).get_key(\"vsn\")\n", "bad_argument"),
+        ("def f():\n    app(Kernel).set_env(\"k\", 1)\n", "bad_argument"),
+        ("def f():\n    app(Kernel).unset_env(\"k\")\n", "bad_argument"),
+        ("def f():\n    \"unknown_eel_atom_for_to_atom\".to_atom()\n", "bad_argument"),
+    ]
+    for source, tag in cases:
+        code, _out, err = eval_module(source, ["m:f()"])
+        assert code != 0, source
+        assert tag in err, (source, err)
+
+
+def test_whitelists_and_plugin_table_stay_in_sync():
+    whitelist = set(analysis.KNOWN_METHODS)
+
+    runtime = (ROOT / "eel_rt" / "src" / "eel_rt.erl").read_text(encoding="utf-8")
+    runtime_pairs = set()
+    for line in runtime.splitlines():
+        match = re.match(r"^method\(([a-z_]+),.*\[([^\]]*)\]\)", line)
+        if match is None:
+            continue
+        args = match.group(2).strip()
+        arity = 0 if not args else args.count(",") + 1
+        runtime_pairs.add((match.group(1), arity))
+    assert whitelist == runtime_pairs
+
+    plugin = (
+        ROOT / "pycharm-plugin" / "src" / "main" / "kotlin" / "eel" / "ide"
+        / "EelAnalysis.kt"
+    ).read_text(encoding="utf-8")
+    plugin_pairs = {
+        (match.group(1), int(match.group(2)))
+        for match in re.finditer(r'"([a-z_]+)"\s+to\s+(\d+)', plugin)
     }
-    assert whitelist == inline | emit._GENERIC_METHODS
+    assert whitelist == plugin_pairs
+
+
+def test_error_kind_registry_matches_plugin():
+    from eel import frontend
+
+    names = (
+        ROOT / "pycharm-plugin" / "src" / "main" / "kotlin" / "eel" / "ide"
+        / "EelNames.kt"
+    ).read_text(encoding="utf-8")
+    start = names.index("val ERROR_KINDS = setOf(")
+    end = names.index(")", start)
+    plugin = set(re.findall(r'"([a-z_]+)"', names[start:end]))
+    assert plugin == set(frontend.ERROR_KINDS)
 
 
 @needs_erl
