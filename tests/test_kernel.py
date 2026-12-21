@@ -301,6 +301,92 @@ def test_the_kernel_runs_a_cell_over_the_jupyter_protocol(tmp_path, monkeypatch)
 
 
 @needs_erl
+def test_runner_waits_for_a_lazily_saved_cell(tmp_path):
+    """PyCharm sends no cellId and saves the edited cell after execute_request.
+
+    With a save grace period the runner re-reads the notebook and still identifies the
+    target by an exact, unique match once the frontend writes its source to disk.
+    """
+    import threading
+    import time
+
+    from eel.kernel import Runner
+
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"), ("reader", "x + 1"))
+    runner = Runner(notebook=str(nb.path), save_wait=5.0)
+    try:
+        def save_edited_cell():
+            time.sleep(0.1)
+            nb.put("a", "x = 41")
+
+        saver = threading.Thread(target=save_edited_cell)
+        saver.start()
+        try:
+            assert runner.run("x = 41") == ("ok", "", "41")
+        finally:
+            saver.join(5)
+        assert runner.run("x + 1") == ("ok", "", "42")
+    finally:
+        runner.close()
+
+
+@needs_erl
+def test_runner_save_wait_does_not_guess_a_target(tmp_path):
+    import time
+
+    from eel.kernel import Runner
+
+    nb = _notebook(tmp_path, ("a", "x = 1"))
+    runner = Runner(notebook=str(nb.path), save_wait=0.05)
+    try:
+        started = time.monotonic()
+        status, _printed, value = runner.run("never_saved = 1")
+        assert status == "error"
+        assert "cannot identify the executed cell" in value
+        assert time.monotonic() - started >= 0.04
+        assert runner.session.names == set()
+    finally:
+        runner.close()
+
+
+def test_silent_helper_cells_do_not_wait_for_a_save():
+    """PyCharm's variable-view helpers are not notebook cells and must not be stalled."""
+    pytest.importorskip("ipykernel")
+    import logging
+    from types import SimpleNamespace
+
+    from eel.kernel import _kernel_class
+
+    kernel_class = _kernel_class()
+    kernel = kernel_class.__new__(kernel_class)
+    kernel.execution_count = 0
+    kernel.log = logging.getLogger("eel.test.kernel")
+    kernel.log.disabled = True
+    kernel.send_response = lambda socket, kind, content: None
+    kernel.iopub_socket = None
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+
+    class FakeRunner:
+        save_wait = 30.0
+
+        def __init__(self):
+            self.seen = []
+
+        def run(self, code, cell_id=None, *, execution_count=None):
+            self.seen.append(self.save_wait)
+            return "ok", "", ""
+
+    runner = FakeRunner()
+    kernel.runner = runner
+    assert kernel.do_execute("helper()", silent=True)["status"] == "ok"
+    assert runner.seen == [0.0]
+    assert runner.save_wait == 30.0
+    assert kernel.do_execute("1 + 1", silent=False)["status"] == "ok"
+    assert runner.seen == [0.0, 30.0]
+    assert runner.save_wait == 30.0
+
+
+@needs_erl
 def test_interrupt_kills_the_cell_but_not_the_session(tmp_path, start_runner):
     import threading
     import time

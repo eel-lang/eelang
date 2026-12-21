@@ -39,12 +39,16 @@ class Runner:
     is enough to execute a cell that was not saved yet.
     """
 
-    def __init__(self, notebook: str | None = None):
+    def __init__(self, notebook: str | None = None, *, save_wait: float = 0.0):
         from .notebook import NotebookSession
         from .repl import ErlangRepl
 
         self.session = NotebookSession(notebook)
         self.repl = ErlangRepl()
+        #: How long a cell without cellId may wait for the frontend to save its source
+        #: into the notebook.  The kernel enables this for real cells (PyCharm saves
+        #: lazily); Runner users get an immediate answer by default.
+        self.save_wait = max(0.0, float(save_wait))
         #: The last execution number this Runner saw.  The kernel passes its own
         #: ipykernel `execution_count`; standalone users get a Jupyter-like counter.
         self.execution_count = 0
@@ -74,7 +78,9 @@ class Runner:
 
         number = self._number(execution_count)
         try:
-            prepared = self.session.prepare(code, cell_id, number)
+            prepared = self.session.prepare(
+                code, cell_id, number, save_wait=self.save_wait
+            )
         except EelError as exc:
             return "error", "", error_text(exc)
         except SyntaxError as exc:
@@ -165,6 +171,23 @@ class Runner:
         self.repl.close()
 
 
+def _save_wait_seconds() -> float:
+    """The save grace period of a real kernel process.
+
+    PyCharm sends no cellId and does not save a notebook before executing one of its
+    cells.  A non-silent execution therefore waits up to this many seconds for the
+    exact code to appear in the saved notebook (PyCharm's idle autosave normally does
+    that within seconds).  ``EEL_SAVE_WAIT`` overrides the default; 0 disables the wait.
+    """
+    raw = os.environ.get("EEL_SAVE_WAIT")
+    if raw is None:
+        return 20.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 20.0
+
+
 def _kernel_class():
     """Build the Kernel subclass; ipykernel is imported only when a kernel is actually run."""
     from ipykernel.kernelbase import Kernel
@@ -184,7 +207,7 @@ def _kernel_class():
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self.runner = Runner()
+            self.runner = Runner(save_wait=_save_wait_seconds())
             from .debug import EelDebugBridge
 
             self.debug_bridge = EelDebugBridge(
@@ -222,7 +245,12 @@ def _kernel_class():
                 return {"status": "ok", "execution_count": self.execution_count,
                         "payload": [], "user_expressions": {}}
             try:
-                status, printed, value = self._run_cell(code, cell_id)
+                # Silent helper cells (PyCharm's variable-view initialization, debug
+                # glue) are not notebook cells: waiting for them to appear in the saved
+                # document would only stall the kernel.
+                status, printed, value = self._run_cell(
+                    code, cell_id, save_wait=0.0 if silent else None
+                )
             except Exception as exc:  # the front-end must always get a reply
                 # A reply is the only way the front-end learns that the cell is over: an
                 # exception escaping `do_execute` leaves it waiting on a kernel that is
@@ -252,21 +280,29 @@ def _kernel_class():
             return {"status": "ok", "execution_count": self.execution_count,
                     "payload": [], "user_expressions": {}}
 
-        def _run_cell(self, code, cell_id):
+        def _run_cell(self, code, cell_id, *, save_wait=None):
             """The cell's (status, printed, value), by the plain or the debug path."""
             cell = self.debug_bridge.cell_for(code)
             self.debug_bridge._log(
                 f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
                 f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
             )
-            if cell is not None:
-                return self.runner.run_debug(
-                    code, cell, self.debug_bridge, cell_id=cell_id,
-                    execution_count=self.execution_count,
+            change_wait = save_wait is not None and hasattr(self.runner, "save_wait")
+            previous_wait = getattr(self.runner, "save_wait", None)
+            if change_wait:
+                self.runner.save_wait = save_wait
+            try:
+                if cell is not None:
+                    return self.runner.run_debug(
+                        code, cell, self.debug_bridge, cell_id=cell_id,
+                        execution_count=self.execution_count,
+                    )
+                return self.runner.run(
+                    code, cell_id=cell_id, execution_count=self.execution_count
                 )
-            return self.runner.run(
-                code, cell_id=cell_id, execution_count=self.execution_count
-            )
+            finally:
+                if change_wait:
+                    self.runner.save_wait = previous_wait
 
         async def do_debug_request(self, msg):
             """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.

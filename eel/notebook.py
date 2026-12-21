@@ -29,6 +29,7 @@ import contextlib
 import json
 import os
 import pathlib
+import time
 
 from . import analysis, checks, frontend
 from .cell import cell_defs, cell_form, mentioned_names, parse_cell, synthetic_function
@@ -434,35 +435,46 @@ class NotebookSession:
         self._scan_cache[source] = scan
         return scan
 
-    def _target_id(self, code: str, cell_id: str | None) -> str:
+    def _target_id(self, code: str, cell_id: str | None,
+                   save_wait: float = 0.0) -> str:
         if cell_id is not None:
             # The frontend knows the cell identity; the saved document is irrelevant
             # (the cell may be unsaved, edited or even no longer in the notebook).
             return cell_id
-        cells = self._read_cells()
-        matches = [cell for cell in cells if same_code(cell.source, code)]
-        if not matches:
-            raise EelError(
-                "cannot identify the executed cell: no code cell has the executed "
-                "source; pass the cell id or save the notebook"
-            )
-        if len(matches) > 1:
-            raise EelError(
-                f"cannot identify the executed cell: {_cell_list(matches)} have the "
-                "same source"
-            )
-        target = matches[0]
-        if not target.id:
-            raise EelError(
-                f"executed cell (code cell {target.ordinal}) has no id"
-            )
-        return target.id
+        deadline = time.monotonic() + save_wait
+        while True:
+            cells = self._read_cells()
+            matches = [cell for cell in cells if same_code(cell.source, code)]
+            if not matches:
+                # PyCharm does not send metadata.cellId, and its editor saves the
+                # notebook lazily: the execute_request may arrive before the new
+                # source is on disk.  Give the frontend a moment to save it; the
+                # target is still identified by an exact, unique code match.
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.2, remaining))
+                    continue
+                raise EelError(
+                    "cannot identify the executed cell: no code cell has the executed "
+                    "source; pass the cell id or save the notebook"
+                )
+            if len(matches) > 1:
+                raise EelError(
+                    f"cannot identify the executed cell: {_cell_list(matches)} have the "
+                    "same source"
+                )
+            target = matches[0]
+            if not target.id:
+                raise EelError(
+                    f"executed cell (code cell {target.ordinal}) has no id"
+                )
+            return target.id
 
     # --- the checks before an execution ---
 
     def prepare(self, code: str, cell_id: str | None,
-                execution_count: int) -> PreparedCell:
-        target = self._target_id(code, cell_id)
+                execution_count: int, *, save_wait: float = 0.0) -> PreparedCell:
+        target = self._target_id(code, cell_id, save_wait)
         self.numbers[target] = execution_count
         scan = self._scan(code)
         conflicts = []
