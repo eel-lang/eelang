@@ -12,3 +12,4 @@ erl_crash.dump
 gleam/
 *.egg-info/
 _build/
+.jupyter-runtime/

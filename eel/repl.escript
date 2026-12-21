@@ -106,9 +106,9 @@ session(Self, Bindings, Reader, Worker, CellModules) ->
             end;
         {done, _CellPid, {ok, Value, NewBindings}, Out} ->
             flush_out(Out),
-            %% The value is base64 of the pretty-printed term: ~p may contain line
-            %% breaks (maps, long lists), and the reply protocol is one line per reply.
-            Text = unicode:characters_to_binary(io_lib:format("~p", [Value])),
+            %% The value is base64 of its Python-style repr, which may contain line
+            %% breaks (long strings), and the reply protocol is one line per reply.
+            Text = eel_rt:repr(Value),
             io:put_chars("OKV " ++ binary_to_list(base64:encode(Text)) ++ "\n"),
             session(Self, NewBindings, Reader, none, CellModules);
         {done, _CellPid, {error, Other}, Out} ->

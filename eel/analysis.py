@@ -94,10 +94,15 @@ class Scope:
         # known); ordinary variables (parameters, lambda assignments) stay ordinary
         # division operands.
         self.fun_arities: dict[str, int] = {}
+        # A local `def` body scope remembers its own name and whether the def is
+        # decorated.  Copies made for branches keep this, so a lookup through any
+        # nested scope can tell that it found that same local function.
+        self.own_function: tuple[str, bool] | None = None
 
     def copy(self) -> "Scope":
         other = Scope(self.bound, self.maybe, self.parent)
         other.fun_arities = dict(self.fun_arities)
+        other.own_function = self.own_function
         return other
 
 
@@ -130,17 +135,31 @@ class Analyzer:
     def lookup_var(self, scope: Scope, name: str, line: int) -> str | None:
         """``local`` / ``captured`` when the name is a variable, None otherwise."""
         if name in scope.bound:
+            self.check_decorated_local_recursion(scope, name, line)
             return "local"
         if name in scope.maybe:
             self.unsafe(name, line)
         s = scope.parent
         while s is not None:
             if name in s.bound:
+                self.check_decorated_local_recursion(s, name, line)
                 return "captured"
             if name in s.maybe:
                 self.unsafe(name, line)
             s = s.parent
         return None
+
+    def check_decorated_local_recursion(
+        self, scope: Scope, name: str, line: int
+    ) -> None:
+        """Reject a self-reference from the body of a decorated local `def`."""
+        own = scope.own_function
+        if own is not None and own == (name, True):
+            raise EelError(
+                "decorated local function cannot be recursive — "
+                "recursion would bypass its decorators",
+                line,
+            )
 
     def variable_exists(self, scope: Scope, name: str) -> str | None:
         if name in scope.bound:
@@ -354,6 +373,7 @@ class Analyzer:
         if own_name is not None:
             scope.bound.add(own_name)
             scope.fun_arities[own_name] = len(params)
+            scope.own_function = (own_name, bool(node.decorator_list))
         cell_functions = getattr(self.module, "cell_functions", None)
         if top and cell_functions:
             for name, arity in cell_functions.items():
@@ -1180,7 +1200,11 @@ class Analyzer:
         line = node.lineno
         op = node.op
         if not isinstance(
-            op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
+            op,
+            (
+                ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+                ast.Pow, ast.BitOr,
+            ),
         ):
             raise EelError(f"operator {type(op).__name__} is not supported", line)
 
@@ -1392,6 +1416,9 @@ class Analyzer:
                 raise EelError(
                     f"print takes exactly one argument, got {arity}", line
                 )
+        elif name == "repr":
+            if arity != 1:
+                raise EelError(f"repr takes one argument, got {arity}", line)
         elif name == "zip":
             if arity != 2:
                 raise EelError(

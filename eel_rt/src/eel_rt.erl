@@ -13,7 +13,7 @@
 -define(LINKS_TABLE, eel_links).
 
 -export([
-    truthy/1, add/2, lt/2, le/2, gt/2, ge/2,
+    truthy/1, add/2, merge/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
     not_/1,
     iter/1, range/3, zip/2, enumerate/2, join/2,
@@ -21,7 +21,7 @@
     method/3,
     spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
     whereis_name/1, sleep/1, exit_current/1, app/1, apps/0,
-    print/1, str/1, str_tuple/1, str_map/1
+    print/1, str/1, str_tuple/1, str_map/1, repr/1
 ]).
 
 %% --- truthiness (Python's rule) ---
@@ -42,6 +42,11 @@ add(A, B) when is_number(A), is_number(B) -> A + B;
 add(A, B) when is_binary(A), is_binary(B) -> <<A/binary, B/binary>>;
 add(A, B) when is_list(A), is_list(B) -> A ++ B;
 add(A, B) -> erlang:error({bad_argument, add, [A, B]}).
+
+%% `a | b` — Python's dict union: a new map, `b` wins on equal keys. Sets do not
+%% exist in eel, so any other pair of operands is an error.
+merge(A, B) when is_map(A), is_map(B) -> maps:merge(A, B);
+merge(A, B) -> erlang:error({bad_argument, merge, [A, B]}).
 
 %% ordering, as in Python: numbers with numbers, strings with strings, lists and tuples
 %% element by element (a missing element is smaller: [1] < [1, 2]); anything else crashes
@@ -1050,3 +1055,257 @@ str_map(M) ->
     [<<"{">>, join_items(Items), <<"}">>].
 
 join_items(Items) -> lists:join(<<", ">>, Items).
+
+%% --- Python-style repr for notebook values and the `repr` builtin ---
+
+%% `repr/1` always returns one flat UTF-8 binary: unlike `str/1` it is a value
+%% (`repr(xs) == "[1, 'a']"`), not just something to feed to io:format.
+repr(X) ->
+    try
+        unicode:characters_to_binary(repr_iodata(X))
+    catch
+        _:_ -> unicode:characters_to_binary(io_lib:format("~p", [X]))
+    end.
+
+repr_iodata(X) when is_binary(X) -> repr_string(X);
+repr_iodata(true) -> <<"True">>;
+repr_iodata(false) -> <<"False">>;
+repr_iodata(nil) -> <<"None">>;
+repr_iodata(X) when is_atom(X) -> repr_atom(X);
+repr_iodata(X) when is_integer(X) -> integer_to_binary(X);
+repr_iodata(X) when is_float(X) -> repr_float(X);
+repr_iodata(X) when is_list(X) ->
+    [<<"[">>, join_items([repr_iodata(I) || I <- X]), <<"]">>];
+repr_iodata(X) when is_tuple(X) -> repr_tuple(X);
+repr_iodata(X) when is_map(X) -> repr_map(X);
+repr_iodata(X) -> io_lib:format("~p", [X]).
+
+repr_tuple(T) when tuple_size(T) =:= 0 -> <<"()">>;
+repr_tuple(T) when tuple_size(T) =:= 1 ->
+    [<<"(">>, repr_iodata(element(1, T)), <<",)">>];
+repr_tuple(T) ->
+    Items = [repr_iodata(element(I, T)) || I <- lists:seq(1, tuple_size(T))],
+    [<<"(">>, join_items(Items), <<")">>].
+
+repr_map(M) ->
+    %% Erlang maps have no insertion order (Python dicts do); keep maps:to_list/1's
+    %% order rather than inventing a text sort for the rendered keys.
+    Items = [
+        [repr_iodata(K), <<": ">>, repr_iodata(V)]
+        || {K, V} <- maps:to_list(M)
+    ],
+    [<<"{">>, join_items(Items), <<"}">>].
+
+%% Python's repr chooses single quotes unless that would need escaping a quote
+%% that could instead be the delimiter, and keeps printable Unicode as is.
+repr_string(Bin) ->
+    case unicode:characters_to_list(Bin) of
+        Chars when is_list(Chars) -> repr_string_chars(Chars);
+        _ -> io_lib:format("~p", [Bin])
+    end.
+
+repr_string_chars(Chars) ->
+    Quote = case lists:member($', Chars) andalso not lists:member($", Chars) of
+        true -> $";
+        false -> $'
+    end,
+    [<<Quote>>, [repr_char(C, Quote) || C <- Chars], <<Quote>>].
+
+repr_char($\\, _Quote) -> <<"\\\\">>;
+repr_char(Quote, Quote) -> <<$\\, Quote>>;
+repr_char($\n, _Quote) -> <<"\\n">>;
+repr_char($\r, _Quote) -> <<"\\r">>;
+repr_char($\t, _Quote) -> <<"\\t">>;
+repr_char(C, _Quote) when C >= 32, C < 127 -> <<C>>;
+repr_char(C, _Quote) ->
+    case unicode_printable(C) of
+        true -> <<C/utf8>>;
+        false -> repr_escape(C)
+    end.
+
+repr_escape(C) when C < 256 -> [<<"\\x">>, repr_hex(C, 2)];
+repr_escape(C) when C < 65536 -> [<<"\\u">>, repr_hex(C, 4)];
+repr_escape(C) -> [<<"\\U">>, repr_hex(C, 8)].
+
+repr_hex(C, Width) ->
+    Digits = string:lowercase(integer_to_list(C, 16)),
+    [lists:duplicate(Width - erlang:length(Digits), $0), Digits].
+
+%% Python str.isprintable(): everything except the C* categories, Zl/Zp and
+%% all separators other than an ordinary space.
+unicode_printable(C) ->
+    case unicode_util:category(C) of
+        {separator, space} -> C =:= 32;
+        {separator, _} -> false;
+        {other, control} -> false;
+        {other, format} -> false;
+        {other, private} -> false;
+        {other, not_assigned} -> false;
+        {other, surrogate} -> false;
+        _ -> true
+    end.
+
+%% Atoms are written as their capitalized Eel spelling: Ok, MyError, True.
+%% If a name has no unambiguous CamelCase spelling (a_b, x_y_z), the
+%% underscore-preserving capitalized form is tried next (A_B, X_Y_Z); an atom
+%% that has no Eel literal falls back to Erlang syntax.
+repr_atom(A) ->
+    Chars = unicode:characters_to_list(atom_to_binary(A, utf8)),
+    case is_snake_atom(Chars) of
+        true ->
+            Parts = string:split(Chars, "_", all),
+            Camel = lists:append([capitalize_part(P) || P <- Parts]),
+            case snake_case_chars(Camel) =:= Chars
+                 andalso is_eel_atom_spelling(Camel)
+                 andalso not is_python_constant_spelling(Camel) of
+                true -> Camel;
+                false ->
+                    Underscored = lists:flatten(
+                        lists:join("_", [capitalize_part(P) || P <- Parts])
+                    ),
+                    case snake_case_chars(Underscored) =:= Chars
+                         andalso is_eel_atom_spelling(Underscored)
+                         andalso not is_python_constant_spelling(Underscored) of
+                        true -> Underscored;
+                        false -> io_lib:format("~p", [A])
+                    end
+            end;
+        false -> io_lib:format("~p", [A])
+    end.
+
+is_snake_atom([C | Rest]) ->
+    is_identifier_start(C) andalso is_snake_atom_rest(Rest);
+is_snake_atom(_) -> false.
+
+is_python_constant_spelling("True") -> true;
+is_python_constant_spelling("False") -> true;
+is_python_constant_spelling("None") -> true;
+is_python_constant_spelling(_) -> false.
+
+is_identifier_start(C) ->
+    case unicode_util:category(C) of
+        {letter, _} -> true;
+        _ -> false
+    end.
+
+is_snake_atom_rest([]) -> true;
+is_snake_atom_rest([C | Rest]) ->
+    is_identifier_continue(C) andalso is_snake_atom_rest(Rest).
+
+is_identifier_continue(C) when C =:= $_ -> true;
+is_identifier_continue(C) ->
+    case unicode_util:category(C) of
+        {letter, _} -> true;
+        {mark, _} -> true;
+        {number, decimal} -> true;
+        _ -> false
+    end.
+
+%% A capitalized identifier is an Eel atom literal. Python's str.isupper() is
+%% false for titlecase letters, so this check accepts only Lu as the first character.
+is_eel_atom_spelling([C | Rest]) ->
+    is_uppercase_letter(C) andalso is_snake_atom_rest(Rest);
+is_eel_atom_spelling(_) -> false.
+
+is_uppercase_letter(C) ->
+    case unicode_util:category(C) of
+        {letter, uppercase} -> true;
+        _ -> false
+    end.
+
+capitalize_part([]) -> [];
+capitalize_part([C | Rest]) when C >= $a, C =< $z -> [C - 32 | Rest];
+capitalize_part([C | Rest]) -> string:uppercase([C]) ++ Rest.
+
+%% The same conversion as frontend.snake_case/1: used only to check that the
+%% chosen spelling really decodes back to the atom.
+snake_case_chars(Chars) ->
+    collapse_underscores(string:lowercase(insert_word_breaks(Chars))).
+
+insert_word_breaks([]) -> [];
+insert_word_breaks([C | Rest]) -> [C | insert_word_breaks_after(C, Rest)].
+
+insert_word_breaks_after(_Prev, []) -> [];
+insert_word_breaks_after(Prev, [C | Rest] = All) ->
+    Boundary = is_upper_ascii(C) andalso
+        (is_lower_or_digit(Prev) orelse starts_lower(Rest)),
+    case Boundary of
+        true -> [$_ | insert_word_breaks(All)];
+        false -> [C | insert_word_breaks_after(C, Rest)]
+    end.
+
+is_upper_ascii(C) -> C >= $A andalso C =< $Z.
+is_lower_or_digit(C) ->
+    (C >= $a andalso C =< $z) orelse (C >= $0 andalso C =< $9).
+starts_lower([C | _]) -> C >= $a andalso C =< $z;
+starts_lower([]) -> false.
+
+collapse_underscores(Chars) -> collapse_underscores(Chars, false, []).
+
+collapse_underscores([], _PrevUnderscore, Acc) -> lists:reverse(Acc);
+collapse_underscores([$_ | Rest], true, Acc) ->
+    collapse_underscores(Rest, true, Acc);
+collapse_underscores([$_ | Rest], false, Acc) ->
+    collapse_underscores(Rest, true, [$_ | Acc]);
+collapse_underscores([C | Rest], _PrevUnderscore, Acc) ->
+    collapse_underscores(Rest, false, [C | Acc]).
+
+%% Python float repr: the shortest round-trip digits (the same ones
+%% float_to_binary/2 gives) with Python's layout: scientific notation for
+%% decimal exponents below -4 or at least 16, always `1.0` for whole floats
+%% that are written in fixed notation.
+repr_float(Float) ->
+    Text = binary_to_list(float_to_binary(Float, [short])),
+    {Sign, Rest0} = case Text of
+        [$- | R] -> {"-", R};
+        _ -> {"", Text}
+    end,
+    {Mantissa, Exp} = case string:split(Rest0, "e") of
+        [M] -> {M, 0};
+        [M, E] -> {M, list_to_integer(E)}
+    end,
+    {IntPart, FracPart} = case string:split(Mantissa, ".") of
+        [I] -> {I, ""};
+        [I, F] -> {I, F}
+    end,
+    {Digits1, Point1} = strip_leading_zeros(
+        IntPart ++ FracPart, erlang:length(IntPart), 0
+    ),
+    Digits = string:trim(Digits1, trailing, "0"),
+    case Digits of
+        "" -> Sign ++ "0.0";
+        _ ->
+            Exp10 = Point1 - 1 + Exp,
+            if Exp10 < -4 orelse Exp10 >= 16 ->
+                    Sign ++ scientific_mantissa(Digits)
+                        ++ "e" ++ exponent_text(Exp10);
+               true ->
+                    fixed_float(Sign, Digits, Exp10)
+            end
+    end.
+
+strip_leading_zeros([$0 | Rest], Point, N) ->
+    strip_leading_zeros(Rest, Point, N + 1);
+strip_leading_zeros(Rest, Point, N) -> {Rest, Point - N}.
+
+scientific_mantissa([D]) -> [D];
+scientific_mantissa([D | Rest]) -> [D, $. | Rest].
+
+exponent_text(E) when E < 0 ->
+    "-" ++ pad_exponent(integer_to_list(-E));
+exponent_text(E) -> "+" ++ pad_exponent(integer_to_list(E)).
+
+pad_exponent([_, _ | _] = Digits) -> Digits;
+pad_exponent(Digits) -> [$0 | Digits].
+
+fixed_float(Sign, Digits, E) when E >= 0 ->
+    N = erlang:length(Digits),
+    if E + 1 >= N ->
+            Sign ++ Digits
+                ++ lists:duplicate(E + 1 - N, $0) ++ ".0";
+       true ->
+            {Head, Tail} = lists:split(E + 1, Digits),
+            Sign ++ Head ++ "." ++ Tail
+    end;
+fixed_float(Sign, Digits, E) ->
+    Sign ++ "0." ++ lists:duplicate(-E - 1, $0) ++ Digits.

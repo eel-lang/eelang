@@ -47,7 +47,7 @@ TIMEOUT_ONLY = "Timeout is only allowed inside `match receive():`"
 
 #: Built-in functions: available until the user defines the name themselves.
 BUILTINS = frozenset({
-    "print", "zip", "enumerate", "range", "len", "send", "self", "spawn",
+    "print", "repr", "zip", "enumerate", "range", "len", "send", "self", "spawn",
     "spawn_link", "spawn_monitor", "whereis", "exit", "sleep", "app", "apps",
 })
 

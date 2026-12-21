@@ -115,17 +115,23 @@ def test_a_runtime_error_is_reported(tmp_path, start_runner):
 
 
 @needs_erl
-def test_atoms_and_containers_display_in_eel_syntax(tmp_path, start_runner):
+def test_values_display_in_python_repr(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
         ("a", "Ok"),
         ("b", "(Ok, 1)"),
         ("c", '{"a": 1}'),
+        ("d", '"hello"'),
+        ("e", '[1, "a", True, None]'),
+        ("f", "None"),
     )
     runner = start_runner(nb)
-    assert run_cell(runner, nb, "a")[2] == "ok"
-    assert run_cell(runner, nb, "b")[2] == "{ok,1}"
-    assert run_cell(runner, nb, "c")[2] == '#{<<"a">> => 1}'
+    assert run_cell(runner, nb, "a")[2] == "Ok"
+    assert run_cell(runner, nb, "b")[2] == "(Ok, 1)"
+    assert run_cell(runner, nb, "c")[2] == "{'a': 1}"
+    assert run_cell(runner, nb, "d")[2] == "'hello'"
+    assert run_cell(runner, nb, "e")[2] == "[1, 'a', True, None]"
+    assert run_cell(runner, nb, "f")[2] == ""
 
 
 def test_the_kernel_declares_python_as_its_language():
@@ -351,6 +357,59 @@ def test_install_kernel_into_an_environment_puts_it_where_that_environment_reads
     assert spec["argv"][1:] == ["-m", "eel.kernel", "-f", "{connection_file}"]
     manager = KernelSpecManager(kernel_dirs=[str(tmp_path / "share" / "jupyter" / "kernels")])
     assert "eel" in manager.find_kernel_specs()
+
+
+def test_install_kernel_verifies_that_jupyter_sees_the_installed_kernel(tmp_path, capsys):
+    from eel.__main__ import main
+
+    assert main(["install-kernel", "--prefix", str(tmp_path)]) == 0
+    assert f"kernelspec: {tmp_path}" in capsys.readouterr().out
+
+
+def test_install_kernel_reports_broken_jupyter_launcher(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from eel import kernel
+    from eel.__main__ import main
+
+    commands = []
+
+    def broken_run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="error: uv trampoline failed to canonicalize script path\n",
+        )
+
+    monkeypatch.setattr(kernel.subprocess, "run", broken_run)
+    assert main(["install-kernel", "--prefix", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert f"kernelspec: {tmp_path}" in captured.out
+    assert "uv trampoline failed to canonicalize script path" in captured.err
+    assert "jupyter kernelspec list" in captured.err
+    assert commands[0][1:] == ["-m", "jupyter", "kernelspec", "list", "--json"]
+
+
+def test_install_kernel_reports_a_shadowing_eel_kernelspec(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from eel import kernel
+    from eel.__main__ import main
+
+    other = tmp_path / "other-kernel"
+    listing = {"kernelspecs": {"eel": {"resource_dir": str(other)}}}
+    monkeypatch.setattr(
+        kernel.subprocess,
+        "run",
+        lambda command, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(listing), stderr=""
+        ),
+    )
+    assert main(["install-kernel", "--prefix", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert str(other) in captured.err
+    assert "not to the kernelspec just installed" in captured.err
 
 
 @needs_erl

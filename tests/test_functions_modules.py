@@ -319,34 +319,77 @@ def outer(n):
         x + 1
 
     (g(1), h(1), k(1))
-
-def recursive():
-    def wrappers(f):
-        def wrapped(x):
-            f(x) + 1
-        wrapped
-
-    @wrappers
-    def fact(n):
-        if n > 0:
-            n * fact(n - 1)
-        else:
-            1
-
-    fact(3)
 """
     # Decorators are applied bottom-up when outer() runs: g = twice(factory(10)(g));
     # k uses a local variable as the decorator.
-    assert run_module(src, ["m:outer(10)", "m:recursive()"]) == [
-        "{210,2,4}",
-        "7",
-    ]
+    assert run_module(src, ["m:outer(10)"]) == ["{210,2,4}"]
 
     forms = compile_source(src, "src/m.eel", "m")
     names = [f[2] for f in forms if f[0] == Atom("function")]
     assert Atom("eel_on_load") not in names
     on_load = [f for f in forms if f[0] == Atom("attribute") and f[2] == Atom("on_load")]
     assert not on_load
+
+
+def test_decorated_local_function_cannot_be_recursive():
+    for source in [
+        "def dec(f):\n"
+        "    f\n"
+        "def outer():\n"
+        "    @dec\n"
+        "    def fact(n):\n"
+        "        if n > 0:\n"
+        "            fact(n - 1)\n"
+        "        else:\n"
+        "            1\n"
+        "    fact(3)\n",
+        "def dec(f):\n"
+        "    f\n"
+        "def outer():\n"
+        "    @dec\n"
+        "    def fact(n):\n"
+        "        g = fact/1\n"
+        "        g(n - 1)\n"
+        "    fact(3)\n",
+        "def dec(f):\n"
+        "    f\n"
+        "def outer(c):\n"
+        "    @dec\n"
+        "    def fact(n):\n"
+        "        if c:\n"
+        "            g = lambda x: fact(x)\n"
+        "            g(n - 1)\n"
+        "        else:\n"
+        "            1\n"
+        "    fact(3)\n",
+    ]:
+        with pytest.raises(
+            EelError,
+            match="decorated local function cannot be recursive",
+        ):
+            compile_source(source, "src/m.eel", "m")
+
+
+@needs_erl
+def test_top_level_decorated_recursion_still_goes_through_decorators():
+    src = """
+def trace(f):
+    def wrapped(n):
+        print("call")
+        f(n)
+    wrapped
+
+@trace
+def fact(n):
+    if n > 0:
+        n * fact(n - 1)
+    else:
+        1
+
+def go():
+    fact(3)
+"""
+    assert run_module(src, ["m:go()"]) == ["call", "call", "call", "call", "6"]
 
 
 @needs_erl

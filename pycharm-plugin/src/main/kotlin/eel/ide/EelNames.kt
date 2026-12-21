@@ -18,9 +18,9 @@ internal object EelNames {
     /** The marker the compiler rewrites an atom key of a case mapping into. */
     const val ATOM_KEY_MARKER = "__eel_key__"
 
-    /** The functions the compiler provides: `BUILTINS` in `eel/emit.py`, callable by name only. */
+    /** The functions the compiler provides: `BUILTINS` in `eel/frontend.py`, callable by name only. */
     val BUILTIN_FUNCTIONS = setOf(
-        "print", "zip", "enumerate", "range", "len", "send", "self", "spawn",
+        "print", "repr", "zip", "enumerate", "range", "len", "send", "self", "spawn",
         "spawn_link", "spawn_monitor", "whereis", "exit", "sleep", "app", "apps",
     )
 

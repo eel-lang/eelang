@@ -453,6 +453,6 @@ def test_try_exports_values_from_notebook_cells(tmp_path):
     try:
         run_ok(runner, nb, "cell", "7")
         nb.put("next", "try:\n    y = x + 1\nfinally:\n    z = 2\n(y, z)")
-        run_ok(runner, nb, "next", "{8,2}")
+        run_ok(runner, nb, "next", "(8, 2)")
     finally:
         runner.close()

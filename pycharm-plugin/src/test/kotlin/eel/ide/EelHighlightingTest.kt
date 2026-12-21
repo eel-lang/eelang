@@ -141,6 +141,13 @@ class EelHighlightingTest : BasePlatformTestCase() {
         def h(x):
             x
 
+        @dec
+        def factorial(n):
+            if n > 0:
+                n * factorial(n - 1)
+            else:
+                1
+
         @Lists.reverse
         def k(x):
             x
@@ -160,6 +167,12 @@ class EelHighlightingTest : BasePlatformTestCase() {
             @d
             def h(x):
                 x
+
+            def fact(n):
+                if n > 0:
+                    n * fact(n - 1)
+                else:
+                    1
 
             (g(1), h(1))
         """,
@@ -357,7 +370,6 @@ class EelHighlightingTest : BasePlatformTestCase() {
         assertMessage("identity comparisons (is/is not) are not supported", "def f(a, b):\n    a is not b")
         assertMessage("operator Invert is not supported", "def f(a):\n    ~a")
         assertMessage("operator BitAnd is not supported", "def f(a, b):\n    a & b")
-        assertMessage("operator BitOr is not supported", "def f(a, b):\n    a | b")
         assertMessage("operator BitXor is not supported", "def f(a, b):\n    a ^ b")
         assertMessage("operator LShift is not supported", "def f(a, b):\n    a << b")
         assertMessage("comparison chains are not supported yet", "def f(a, b, c):\n    a < b < c")
@@ -368,6 +380,14 @@ class EelHighlightingTest : BasePlatformTestCase() {
         assertMessage("starred expressions are not supported", "def f(xs):\n    (1, *xs)")
         assertMessage("unpacking in a list literal is not supported", "def f(xs):\n    [1, *xs]")
     }
+
+    fun test_valid_dict_union() = checkValid(
+        """
+        def merge(a, b):
+            merged = a | b | {"x": 1}
+            merged | {}
+        """,
+    )
 
     fun test_assignment_forms() {
         assertMessage("chained assignment a = b = … is not supported", "def f():\n    a = b = 1")
@@ -565,6 +585,21 @@ class EelHighlightingTest : BasePlatformTestCase() {
         )
     }
 
+    fun test_repr_builtin() {
+        checkValid(
+            """
+            def f(x):
+                repr(x)
+            """,
+        )
+        assertMessage("repr takes one argument, got 2", "def f(x):\n    repr(x, x)")
+        assertMessage(
+            "builtin 'repr' is not a value — wrap it in a lambda",
+            "def f():\n    g = repr\n    g",
+        )
+        assertMessage("builtin 'repr' is not a decorator", "@repr\ndef f():\n    1")
+    }
+
     fun test_reserved_and_function_names() {
         assertMessage(
             "capitalized names are atoms — a function name is lowercase",
@@ -723,6 +758,10 @@ class EelHighlightingTest : BasePlatformTestCase() {
             "a guard cannot compute",
             "def f(x):\n    match x:\n        case y if +y:\n            1\n        case _:\n            0",
         )
+        assertMessage(
+            "a guard cannot compute",
+            "def f(x):\n    match x:\n        case d if d | {}:\n            1\n        case _:\n            0",
+        )
     }
 
     // ---- decorators --------------------------------------------------------------------------
@@ -765,6 +804,14 @@ class EelHighlightingTest : BasePlatformTestCase() {
         assertMessage(
             "named arguments are not supported",
             "@trace(level=1)\ndef f():\n    1",
+        )
+        assertMessage(
+            "decorated local function cannot be recursive — recursion would bypass its decorators",
+            "def dec(f):\n    f\ndef outer():\n    @dec\n    def fact(n):\n        if n > 0:\n            fact(n - 1)\n        else:\n            1\n    fact(3)",
+        )
+        assertMessage(
+            "decorated local function cannot be recursive — recursion would bypass its decorators",
+            "def dec(f):\n    f\ndef outer():\n    @dec\n    def fact(n):\n        g = fact/1\n        g(n - 1)\n    fact(3)",
         )
     }
 

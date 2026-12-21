@@ -6,14 +6,17 @@
 ### Added
 - `.eel` files: their own language, file type and PSI file on top of the Python plugin's parser
 - new-era eel rules: no loops, classes, mutation (`|=`/`+=`), sets, bytes,
-  starred expressions, walrus, `is`/`is not`, bitwise operators or comparison chains
+  starred expressions, walrus, `is`/`is not`, bitwise operators (except dictionary union `|`)
+  or comparison chains
 - `try/except/else/finally` with error-kind selectors, an `as` alias and the compiler's
   all-paths scope rules; `except*` and a non-final bare `except:` stay errors
 - slices and f-strings (interpolation only; conversions and format specifiers stay errors)
 - flat modules with canonical CapWords names: `from Lists import map`, `Lists.map(...)`; `import`,
   hierarchical and relative imports are errors, module names and import aliases are validated
 - function values only with explicit arity (`f/N`, `Lists.map/N`, `map/N`); module functions
-  overload by arity; decorators on top-level and local `def`s, checked for arity and existence
+  overload by arity; decorators on top-level and local `def`s, checked for arity and existence;
+  a decorated local `def` cannot be recursive (recursion would bypass its decorators), while
+  a recursive decorated module-level `def` is allowed
 - single-binding names and all-paths checking (`unsafe variable`), pattern rules, comprehension
   target freshness, reserved names, and imported-name collisions
 - `match`/`case`: a single plain branch needs `=`, type and or-patterns are allowed, duplicate
@@ -21,6 +24,7 @@
 - guards stay Erlang guards (no calls, `in`, indexing, comprehensions, `%`, `//`, `**`, unary `+`)
 - stdlib method whitelist with arity checks; unknown methods are errors
 - completion offers only eel's own names; the Python inspections are told what eel means
+- the `repr/1` builtin is completed and its arity is checked like the compiler's
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays
   Python; cell analysis is position-independent and approximates the executed workspace
   with the union of all cells' definitely-bound declarations; a cell's own declarations

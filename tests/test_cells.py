@@ -362,7 +362,7 @@ def test_imports_are_fixed_only_after_successful_execution(tmp_path, start_runne
     runner = start_runner(nb)
     _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "b", "[2, 3]")
 
 
 def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start_runner):
@@ -374,15 +374,15 @@ def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "b", "[2, 3]")
 
     # same alias, new target; a is saved but not executed
     nb.put("a", "from Lists import reverse as map")
-    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "b", "[2, 3]")
 
     # executing a fixes the new target: map is now lists:reverse/1
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "c", "[3,2,1]")
+    run_ok(runner, nb, "c", "[3, 2, 1]")
 
 
 def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_runner):
@@ -393,9 +393,9 @@ def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "b", "[2, 3]")
     nb.put("a", "x = 1")  # the alias declaration is gone, a was not executed
-    run_ok(runner, nb, "b", "[2,3]")
+    run_ok(runner, nb, "b", "[2, 3]")
     run_ok(runner, nb, "a", "1")
     _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
 
@@ -416,7 +416,7 @@ def test_reexecution_replaces_a_value_with_an_import_alias_and_back(
     nb.put("a", "from Lists import map as x")
     run_ok(runner, nb, "a", "")
     assert not repl_has_binding(runner.repl, "x")  # the old value binding is gone
-    run_ok(runner, nb, "c", "[2,3]")
+    run_ok(runner, nb, "c", "[2, 3]")
 
     nb.put("a", "x = 5")
     run_ok(runner, nb, "a", "5")
@@ -1068,6 +1068,30 @@ def test_decorated_cell_def_is_replaced_and_a_failed_decorator_rolls_back(
     nb.put("f", "h(1)")
     _error(run_cell(runner, nb, "e"), "badarity")
     _error(run_cell(runner, nb, "f"), "name 'h'")
+
+
+def test_decorated_recursive_cell_def_is_rejected(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("d", "def dec(f):\n    f"),
+        (
+            "a",
+            "@dec\n"
+            "def fact(n):\n"
+            "    if n > 0:\n"
+            "        fact(n - 1)\n"
+            "    else:\n"
+            "        1",
+        ),
+        ("b", "fact(1)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "d")
+    _error(
+        run_cell(runner, nb, "a"),
+        "decorated local function cannot be recursive",
+    )
+    _error(run_cell(runner, nb, "b"), "name 'fact'")
 
 
 # --- 29. diagnostics --------------------------------------------------------------------------

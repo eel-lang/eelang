@@ -849,6 +849,8 @@ class Emitter:
                 return remote_call(line, "eel_rt", "mod", [left, right])
             if isinstance(node.op, ast.Pow):
                 return remote_call(line, "eel_rt", "pow", [left, right])
+            if isinstance(node.op, ast.BitOr):
+                return remote_call(line, "eel_rt", "merge", [left, right])
             raise EelError(
                 f"operator {type(node.op).__name__} is not supported", line
             )
@@ -1027,6 +1029,8 @@ class Emitter:
     def builtin_form(self, name: str, args: list, line: int) -> tuple:
         if name == "print":
             return remote_call(line, "eel_rt", "print", args)
+        if name == "repr":
+            return remote_call(line, "eel_rt", "repr", args)
         if name == "zip":
             return remote_call(line, "eel_rt", "zip", args)
         if name == "enumerate":

@@ -163,7 +163,10 @@ def _run(args) -> int:
         return _error("erl is not found — install Erlang/OTP or add its bin to PATH")
     arguments = ", ".join(_erl_binary(a) for a in args.arguments)
     call = f"{args.module}:{args.function}({arguments})"
-    script = f'io:format("~p~n", [{call}]), halt().'
+    script = (
+        f'Text = eel_rt:repr({call}), '
+        'io:format("~ts~n", [Text]), halt().'
+    )
     out = subprocess.run(
         [erl, "-noshell", "-pa", str(ebin), "-eval", script]
     )
@@ -172,12 +175,17 @@ def _run(args) -> int:
 
 def _install_kernel(prefix: str | None = None) -> int:
     try:
-        from .kernel import install_kernelspec
+        from .kernel import install_kernelspec, kernelspec_problems, kernelspec_warnings
         path = install_kernelspec(prefix)
     except ImportError as exc:  # ipykernel/jupyter_core are optional
         return _error(f"{exc} — pip install ipykernel")
     print(f"kernelspec: {path}")
-    return 0
+    problems = kernelspec_problems(path, prefix)
+    for problem in problems:
+        print(f"eel: {problem}", file=sys.stderr)
+    for warning in kernelspec_warnings():
+        print(f"eel: warning: {warning}", file=sys.stderr)
+    return 1 if problems else 0
 
 
 def _shell(args) -> int:
@@ -225,7 +233,7 @@ def _shell(args) -> int:
                     print(f"eel: {value}", file=sys.stderr)
             else:
                 session.commit()
-                if not only_definitions and value != "nil":
+                if not only_definitions and value != "None":
                     print(value)
     finally:
         repl.close()

@@ -106,10 +106,10 @@ def test_build_and_run(tmp_path):
     assert (ebin / "eel_rt.beam").exists()
     run = cli("run", str(project), "hello", "hello")
     assert run.returncode == 0
-    assert run.stdout.strip() == '<<"hi">>'
+    assert run.stdout.strip() == "'hi'"
     run2 = cli("run", str(project), "hello", "echo", "привет")
     assert run2.returncode == 0
-    assert '<<"привет"/utf8>>' in run2.stdout or "<<" in run2.stdout
+    assert "привет" in run2.stdout and "<<" not in run2.stdout
     # --force and --no-daemon are accepted no-ops
     assert cli("build", str(project), "--force", "--no-daemon").returncode == 0
 

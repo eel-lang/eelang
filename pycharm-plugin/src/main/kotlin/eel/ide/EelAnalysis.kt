@@ -133,12 +133,15 @@ private class Scope(val parent: Scope?) {
     val bound = mutableSetOf<String>()
     val maybe = mutableSetOf<String>()
     val funArities = mutableMapOf<String, Int>()
+    /** The own name of a decorated local `def`; a read of it in the body is recursion. */
+    var decoratedOwnName: String? = null
 
     fun copy(): Scope {
         val other = Scope(parent)
         other.bound.addAll(bound)
         other.maybe.addAll(maybe)
         other.funArities.putAll(funArities)
+        other.decoratedOwnName = decoratedOwnName
         return other
     }
 }
@@ -478,13 +481,19 @@ private class EelAnalyzer(private val file: PyFile) {
             } == true
         }
 
-    private fun analyzeFunction(function: PyFunction, parent: Scope?, ownName: String?) {
+    private fun analyzeFunction(
+        function: PyFunction,
+        parent: Scope?,
+        ownName: String?,
+        decorated: Boolean = false,
+    ) {
         val parameters = validateParameters(function.parameterList, function, ownName)
         val scope = Scope(parent)
         for (name in parameters) if (name != "_") scope.bound.add(name)
         if (ownName != null) {
             scope.bound.add(ownName)
             scope.funArities[ownName] = functionArity(function)
+            if (decorated) scope.decoratedOwnName = ownName
         }
         analyzeBlock(function.statementList?.statements?.toList().orEmpty(), scope, tail = true)
     }
@@ -670,7 +679,12 @@ private class EelAnalyzer(private val file: PyFile) {
             val fresh = bindPatternName(name, scope, target)
             if (fresh) scope.funArities[name] = functionArity(function)
         }
-        analyzeFunction(function, scope, name)
+        analyzeFunction(
+            function,
+            scope,
+            name,
+            decorated = !decorators.isNullOrEmpty(),
+        )
     }
 
     private fun analyzeAssignment(statement: PyAssignmentStatement, scope: Scope) {
@@ -1630,7 +1644,7 @@ private class EelAnalyzer(private val file: PyFile) {
             return
         }
         if (op == "/" && analyzeFunctionReference(expr, scope)) return
-        if (op in ARITHMETIC_OPERATORS) {
+        if (op in BINARY_OPERATORS) {
             analyzeExpr(left, scope)
             analyzeExpr(right, scope)
             return
@@ -2018,14 +2032,20 @@ private class EelAnalyzer(private val file: PyFile) {
     }
 
     private fun lookupVar(scope: Scope, name: String, target: PsiElement): String? {
-        if (name in scope.bound) return "local"
+        if (name in scope.bound) {
+            rejectDecoratedLocalRecursion(scope, name, target)
+            return "local"
+        }
         if (name in scope.maybe) {
             report(target, "unsafe variable '$name'")
             return "local"
         }
         var outer = scope.parent
         while (outer != null) {
-            if (name in outer.bound) return "captured"
+            if (name in outer.bound) {
+                rejectDecoratedLocalRecursion(outer, name, target)
+                return "captured"
+            }
             if (name in outer.maybe) {
                 report(target, "unsafe variable '$name'")
                 return "captured"
@@ -2033,6 +2053,15 @@ private class EelAnalyzer(private val file: PyFile) {
             outer = outer.parent
         }
         return null
+    }
+
+    private fun rejectDecoratedLocalRecursion(scope: Scope, name: String, target: PsiElement) {
+        if (scope.decoratedOwnName == name) {
+            report(
+                target,
+                "decorated local function cannot be recursive — recursion would bypass its decorators",
+            )
+        }
     }
 
     private fun variableExists(scope: Scope, name: String): String? {
@@ -2102,6 +2131,7 @@ private class EelAnalyzer(private val file: PyFile) {
     private fun checkBuiltinArity(name: String, arity: Int, target: PsiElement) {
         val message = when (name) {
             "print" -> if (arity != 1) "print takes exactly one argument, got $arity" else null
+            "repr" -> if (arity != 1) "repr takes one argument, got $arity" else null
             "zip" -> if (arity != 2) "zip takes exactly two lists, got $arity" else null
             "enumerate" -> if (arity !in 1..2) "enumerate takes one or two arguments, got $arity" else null
             "len" -> if (arity != 1) "len takes one argument, got $arity" else null
@@ -2161,7 +2191,7 @@ private class EelAnalyzer(private val file: PyFile) {
 
     private companion object {
         val COMPARISON_OPERATORS = setOf("==", "!=", "<", "<=", ">", ">=", "in", "notin", "is", "isnot")
-        val ARITHMETIC_OPERATORS = setOf("+", "-", "*", "/", "//", "%", "**")
+        val BINARY_OPERATORS = setOf("+", "-", "*", "/", "//", "%", "**", "|")
         val METHODS = setOf(
             "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
             "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,

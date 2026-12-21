@@ -9,6 +9,12 @@ See `spec.md`.
     python -m eel shell
     python -m eel install-kernel [--prefix ENV]
 
+`install-kernel` runs the target environment's `jupyter kernelspec list` after writing
+the kernelspec and reports a broken Jupyter launcher, an `eel` kernelspec shadowed by
+another location, missing JupyterLab, or an unwritable runtime directory. In PyCharm
+the IDE-Managed Server must use the JupyterLab execution mode: IPyKernel mode ignores
+custom kernelspecs.
+
 Cells and the Jupyter kernel are the second stage:
 
 - the cell and kernel model is specified in [cells-spec.md](cells-spec.md): the
@@ -33,3 +39,8 @@ Cells and the Jupyter kernel are the second stage:
   cell that defined it is edited, re-run or deleted;
 - `eel.kernel` is the ipykernel subclass (`language_info.name == "python"`), and
   `eel.debug` bridges PyCharm's Jupyter DAP (`debug_request`) to `edb dap` for Debug Cell.
+- a cell result (like `eel run` output) uses Python-style `repr`: strings are quoted,
+  atoms use their capitalized Eel spelling, and containers use Python brackets and
+  punctuation (`'hello'`, `(Ok, 1)`, `{'a': 1}`); `print` keeps the `str` view.
+  Dictionary key order follows the Erlang map (`maps:to_list/1`), not Python insertion
+  order, and is not guaranteed.

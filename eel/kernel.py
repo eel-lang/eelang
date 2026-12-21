@@ -11,8 +11,14 @@ Everything that is not Jupyter machinery lives in `Runner`, which the tests driv
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
+import json
+import os
 import pathlib
+import subprocess
+import sys
+import tempfile
 import threading
 
 from . import __version__
@@ -125,7 +131,7 @@ class Runner:
         except (EelError, RuntimeError) as exc:
             return "error", "", f"eel runtime error: {exc}"
         self.session.commit(prepared, compiled)
-        if compiled.only_definitions or value == "nil":
+        if compiled.only_definitions or value == "None":
             value = ""
         return "ok", printed, value
 
@@ -346,3 +352,100 @@ def install_kernelspec(prefix=None) -> pathlib.Path:
     text = json.dumps(spec, indent=1) + chr(10)
     (directory / "kernel.json").write_text(text, encoding="utf-8")
     return directory
+
+
+def _jupyter_python(prefix: str | None) -> str:
+    """The interpreter whose ``jupyter`` command should see the installed kernelspec."""
+    if prefix is not None:
+        root = pathlib.Path(prefix)
+        for candidate in (
+            root / "Scripts" / "python.exe", root / "bin" / "python", root / "python.exe"
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return sys.executable
+
+
+def kernelspec_problems(installed: pathlib.Path, prefix: str | None = None) -> list[str]:
+    """Reasons a Jupyter frontend cannot use the kernelspec just installed.
+
+    This deliberately runs the ``jupyter kernelspec list --json`` command instead of
+    checking the files in-process: broken console-script launchers (a uv venv copied
+    from another path, for example) are only visible when the real command is executed.
+    An empty list means Jupyter resolves ``eel`` to *installed*.
+    """
+    env = os.environ.copy()
+    if prefix is not None:
+        share = str(pathlib.Path(prefix) / "share" / "jupyter")
+        env["JUPYTER_PATH"] = os.pathsep.join(
+            [share] + ([env["JUPYTER_PATH"]] if env.get("JUPYTER_PATH") else [])
+        )
+    command = [
+        _jupyter_python(prefix), "-m", "jupyter", "kernelspec", "list", "--json"
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f"cannot run `jupyter kernelspec list` using {command[0]}: {exc}"]
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        return [
+            f"`jupyter kernelspec list` failed (exit {result.returncode}): {detail}",
+            "Jupyter will not see the kernel. If the message above mentions a broken "
+            "launcher or trampoline, reinstall jupyter_core and jupyter_client in this "
+            "environment (for example: uv pip install --reinstall jupyter-core jupyter-client).",
+        ]
+    try:
+        listing = json.loads(result.stdout)
+        kernels = listing.get("kernelspecs", listing)
+        entry = kernels.get("eel")
+    except (ValueError, AttributeError) as exc:
+        return [
+            f"cannot parse `jupyter kernelspec list --json`: {exc}: "
+            f"{result.stdout[:200]!r}"
+        ]
+    if not entry:
+        return [f"`jupyter kernelspec list` does not contain 'eel' after installing {installed}"]
+    found = entry.get("resource_dir") if isinstance(entry, dict) else None
+    if found is not None and pathlib.Path(found).resolve() != pathlib.Path(installed).resolve():
+        return [f"Jupyter resolves 'eel' to {found}, not to the kernelspec just installed at {installed}"]
+    return []
+
+
+def kernelspec_warnings() -> list[str]:
+    """Environment issues that commonly make a valid kernelspec unusable in a frontend."""
+    warnings: list[str] = []
+    try:
+        if importlib.util.find_spec("jupyterlab") is None:
+            warnings.append(
+                "jupyterlab is not installed in this environment; PyCharm's IDE-Managed "
+                "Server ignores custom kernelspecs in IPyKernel mode. Install jupyterlab "
+                "and choose JupyterLab as the server execution mode."
+            )
+    except (ImportError, ValueError):
+        pass
+    try:
+        from jupyter_core.paths import jupyter_runtime_dir
+
+        runtime = pathlib.Path(jupyter_runtime_dir())
+    except (ImportError, OSError) as exc:
+        warnings.append(f"cannot determine the Jupyter runtime directory ({exc})")
+        return warnings
+    try:
+        runtime.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=runtime, prefix=".eel-install-check-"):
+            pass
+    except OSError as exc:
+        warnings.append(
+            f"the Jupyter runtime directory {runtime} is not writable ({exc}); "
+            "JupyterLab may fail to start. Point JUPYTER_RUNTIME_DIR at a writable directory."
+        )
+    return warnings

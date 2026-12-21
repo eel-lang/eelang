@@ -31,6 +31,15 @@ add_test_() ->
         ?_assertError({bad_argument, add, [1, <<"a">>]}, eel_rt:add(1, <<"a">>))
     ].
 
+merge_test_() ->
+    [
+        ?_assertEqual(#{x => 7, y => 1}, eel_rt:merge(#{x => 6, y => 1}, #{x => 7})),
+        ?_assertEqual(#{x => 1}, eel_rt:merge(#{}, #{x => 1})),
+        ?_assertEqual(#{}, eel_rt:merge(#{}, #{})),
+        ?_assertError({bad_argument, merge, [#{x := 1}, []]},
+                      eel_rt:merge(#{x => 1}, []))
+    ].
+
 mod_test_() ->
     [
         ?_assertEqual(1, eel_rt:mod(7, 3)),
@@ -118,6 +127,46 @@ display_test_() ->
         ?_assertEqual(<<"(1, 2)">>, iolist_to_binary(eel_rt:str({1, 2}))),
         ?_assertEqual(<<"[1, a]">>, iolist_to_binary(eel_rt:str([1, <<"a">>])))
     ].
+
+repr_test_() ->
+    [
+        ?_assertEqual(<<"Ok">>, eel_rt:repr(ok)),
+        ?_assertEqual(<<"MyError">>, eel_rt:repr(my_error)),
+        ?_assertEqual(<<"A_B">>, eel_rt:repr(a_b)),
+        ?_assertEqual(<<"none">>, eel_rt:repr(none)),
+        ?_assertEqual(<<"True">>, eel_rt:repr(true)),
+        ?_assertEqual(<<"False">>, eel_rt:repr(false)),
+        ?_assertEqual(<<"None">>, eel_rt:repr(nil)),
+        ?_assertEqual(<<"'hello'">>, eel_rt:repr(<<"hello">>)),
+        ?_assertEqual(<<"\"it's\"">>, eel_rt:repr(<<"it's">>)),
+        ?_assertEqual(<<"'a\\'b\"c'">>, eel_rt:repr(<<"a'b\"c">>)),
+        ?_assertEqual(<<"'a\\\\b\\n'">>, eel_rt:repr(<<"a\\b\n">>)),
+        ?_assertEqual(<<"'\\x01\\x7f'">>, eel_rt:repr(<<1, 127>>)),
+        ?_assertEqual(<<"'привет'"/utf8>>, eel_rt:repr(<<"привет"/utf8>>)),
+        ?_assertEqual(<<"Привет"/utf8>>, eel_rt:repr('привет')),
+        ?_assertEqual(<<"Привет_Мир"/utf8>>, eel_rt:repr('привет_мир')),
+        ?_assertEqual(<<"Œuvre"/utf8>>, eel_rt:repr('œuvre')),
+        ?_assertEqual(<<"[1, 'a', True]">>,
+                      eel_rt:repr([1, <<"a">>, true])),
+        ?_assertEqual(<<"(Ok, 1)">>, eel_rt:repr({ok, 1})),
+        ?_assertEqual(<<"(Ok,)">>, eel_rt:repr({ok})),
+        ?_assertEqual(<<"()">>, eel_rt:repr({})),
+        ?_assertEqual(<<"{'a': 1}">>, eel_rt:repr(#{<<"a">> => 1})),
+        ?_assertEqual(<<"{}">>, eel_rt:repr(#{})),
+        ?_assertEqual(<<"1.0">>, eel_rt:repr(1.0)),
+        ?_assertEqual(<<"1e+20">>, eel_rt:repr(1.0e20)),
+        ?_assertEqual(<<"1e-05">>, eel_rt:repr(1.0e-5)),
+        ?_assertEqual(<<"0.0001">>, eel_rt:repr(1.0e-4))
+    ].
+
+repr_map_order_test() ->
+    Map = #{10 => <<"a">>, 2 => <<"b">>},
+    Items = [
+        [eel_rt:repr(K), <<": ">>, eel_rt:repr(V)]
+        || {K, V} <- maps:to_list(Map)
+    ],
+    Expected = iolist_to_binary([<<"{">>, lists:join(<<", ">>, Items), <<"}">>]),
+    ?assertEqual(Expected, eel_rt:repr(Map)).
 
 count_test_() ->
     [

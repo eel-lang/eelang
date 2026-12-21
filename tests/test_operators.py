@@ -40,6 +40,33 @@ def minus_mult():
 
 
 @needs_erl
+def test_dict_union_merges_like_python():
+    src = """
+def merge():
+    a = {"x": 6, "y": 1}
+    b = {"x": 7, "z": 2}
+    m = a | b
+    (m["x"], m["y"], m["z"], "z" in a, "y" in b, a["x"], b["x"])
+
+def chained():
+    m = {"a": 1} | {"b": 2} | {"a": 3}
+    (m["a"], m["b"], len(m))
+
+def empty_and_nested():
+    a = {} | {"nested": {"x": 1}}
+    b = {"nested": {"x": 1}} | {"nested": {"y": 2}}
+    (a["nested"]["x"], len(a), b["nested"]["y"], "x" in b["nested"])
+"""
+    assert run_module(src, ["m:merge()", "m:chained()", "m:empty_and_nested()"]) == [
+        "{7,1,2,false,false,6,7}",
+        "{3,2,2}",
+        "{1,1,2,false}",
+    ]
+    code, _out, err = eval_module("def f():\n    [1] | [2]\n", ["m:f()"])
+    assert code != 0 and "bad_argument" in err
+
+
+@needs_erl
 def test_equality_strict_ordering_and_in():
     src = """
 def eq():
@@ -98,6 +125,39 @@ def length():
     )
     with pytest.raises(EelError, match="print takes exactly one"):
         compile_source("def f():\n    print(1, 2)\n", "src/m.eel", "m")
+
+
+@needs_erl
+def test_repr_builtin_is_python_style():
+    src = r'''
+def values():
+    (repr(Ok) == "Ok",
+     repr(MyError) == "MyError",
+     repr(True) == "True",
+     repr(None) == "None",
+     repr("hello") == "'hello'",
+     repr("it's") == '"it\'s"',
+     repr([1, "a", Ok]) == "[1, 'a', Ok]",
+     repr((1,)) == "(1,)",
+     repr({"a": 1}) == "{'a': 1}",
+     repr("a\nb") == "'a\\nb'")
+'''
+    assert run_module(src, ["m:values()"]) == [
+        "{true,true,true,true,true,true,true,true,true,true}"
+    ]
+    with pytest.raises(EelError, match="repr takes one"):
+        compile_source("def f():\n    repr(1, 2)\n", "src/m.eel", "m")
+
+
+@needs_erl
+def test_repr_uses_unicode_eel_atom_spelling():
+    src = """
+def values():
+    (repr(Привет) == "Привет",
+     repr(Привет_Мир) == "Привет_Мир",
+     repr(Œuvre) == "Œuvre")
+"""
+    assert run_module(src, ["m:values()"]) == ["{true,true,true}"]
 
 
 @needs_erl

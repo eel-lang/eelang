@@ -31,7 +31,7 @@ differently, and what eel does not have:
   try/handlers as unsafe, and only names bound on every completion path leave the statement;
 - errors for syntax eel forbids: loops, classes, `del`, `with`, `global`, `nonlocal`,
   `assert`, `raise`, `yield`, async functions, sets, template strings, bytes, starred
-  expressions, walrus, `is`/`is not`, bitwise operators, comparison chains, complex and
+  expressions, walrus, `is`/`is not`, bitwise operators (except dictionary union `|`), comparison chains, complex and
   ellipsis literals, and augmented assignment (including `|=`);
 - pattern rules: a single plain `case` branch is an error (use `=`); type patterns and
   or-patterns are allowed; duplicate names in `case` patterns are errors; `case Timeout(ms):`
@@ -43,7 +43,8 @@ differently, and what eel does not have:
   `count`, `keys`, `get`, `split`, `replace`); unknown methods and wrong arities are errors;
 - decorators on top-level and local `def`s; a decorator is a name (including a local
   variable, parameter or nested `def`), `Module.function` or a call of them, checked for
-  arity/existence where it is known;
+  arity/existence where it is known; a decorated local `def` cannot be recursive (recursion
+  would bypass its decorators), while a recursive decorated module-level `def` is allowed;
 - Jupyter notebooks run by the eel kernel follow [cells-spec.md](../cells-spec.md):
   the successfully executed cells in the runtime are the source of truth, so a cell sees
   every successfully executed cell regardless of position and unexecuted cells of the
@@ -58,7 +59,7 @@ differently, and what eel does not have:
   analysis approximates the executed workspace with the union of all cells'
   definitely-bound declarations; cell position does not matter;
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
-  builtins (`print`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
+  builtins (`print`, `repr`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;
 - the Python inspections are told what eel means: a body's last value is the body's value,
   discarded values / unused bindings / rebinding are not warnings, a literal or keyword on the
