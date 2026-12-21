@@ -44,7 +44,7 @@ private class CachedKernel(val stamp: Long, val name: String?)
  * file on disk is the source. Reading it runs on every highlighting pass, so the answer is kept
  * by the file's modification stamp.
  */
-private fun VirtualFile.runsEelKernel(): Boolean {
+internal fun VirtualFile.runsEelKernel(): Boolean {
     if (extension != NOTEBOOK_EXTENSION) return false
     val cached = getUserData(KERNEL_KEY)
     if (cached != null && cached.stamp == modificationStamp) return cached.name == EEL_KERNEL

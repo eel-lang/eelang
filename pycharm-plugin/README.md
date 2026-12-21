@@ -58,6 +58,12 @@ differently, and what eel does not have:
   replace a binding either. The IDE does not see the kernel session, so its notebook
   analysis approximates the executed workspace with the union of all cells'
   definitely-bound declarations; cell position does not matter;
+- executing a real cell of an eel notebook first saves the document. PyCharm sends no
+  `cellId` and normally saves a notebook only lazily, so the eel kernel could not match an
+  edited cell's source against the saved `.ipynb`; the `jupyterRuntimeListener` saves it
+  before the execute request is submitted (Run Cell, Run All and Debug Cell included).
+  Silent service tasks and notebooks of other kernels are left alone. The kernel's
+  `EEL_SAVE_WAIT` grace period (20 seconds by default) covers the rest of the save race;
 - completion offers only eel's own names — parameters, locals, module functions, imports, the
   builtins (`print`, `repr`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
   atoms spelled in the file — never Python's builtins and exceptions;
@@ -134,7 +140,10 @@ expected vs. actual highlighting for a failing test, are in `build/test-results/
 | `EelScope.kt` | what a scope binds, for completion |
 | `EelImportResolver.kt` | `from Lists import map` → `src/lists.eel`, so navigation reaches the flat module |
 | `EelCompletionContributor.kt` | completion offers eel's own names only, and stops the Python contributors |
+| `EelJupyterExecutionListener.kt` | before an eel cell is executed, saves the notebook so the kernel's source match sees the current code |
 
 Everything is registered for the Python language and asks `isEel()` first, so one code path
 serves `.eel` files and notebook cells. The one thing that must be registered in the Python
 plugin's own namespace is the inspection extension: `<extensions defaultExtensionNs="Pythonid">`.
+The Jupyter execution listener is optional and lives in its own optional-dependency config
+`META-INF/eel-jupyter.xml`, so the plugin still loads in a PyCharm without the Jupyter plugin.

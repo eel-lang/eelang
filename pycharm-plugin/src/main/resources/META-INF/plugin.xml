@@ -19,6 +19,8 @@
   <!-- the Community Python plugin is the base of the Professional one, so this works in both -->
   <depends>com.intellij.modules.platform</depends>
   <depends>PythonCore</depends>
+  <!-- Jupyter is bundled with PyCharm Professional; keep it optional for Community. -->
+  <depends optional="true" config-file="eel-jupyter.xml">intellij.jupyter</depends>
   <extensions defaultExtensionNs="com.intellij">
     <!-- eel is a dialect of Python: the file type, the language and the parser definition
              give .eel files their own identity, everything else comes from the Python plugin -->

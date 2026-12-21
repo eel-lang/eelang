@@ -1,0 +1,5 @@
+<idea-plugin>
+  <extensions defaultExtensionNs="com.intellij.jupyter.core">
+    <jupyterRuntimeListener implementation="eel.ide.EelJupyterExecutionListener"/>
+  </extensions>
+</idea-plugin>

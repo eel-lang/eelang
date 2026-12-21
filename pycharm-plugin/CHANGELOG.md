@@ -32,3 +32,5 @@
   with the union of all cells' definitely-bound declarations; a cell's own declarations
   are fresh, and duplicate declarations in different cells are execution-time ownership
   conflicts rather than static language errors
+- executing a cell of an eel notebook saves the document first, so the kernel can identify
+  an edited cell by its source without waiting for PyCharm's lazy autosave

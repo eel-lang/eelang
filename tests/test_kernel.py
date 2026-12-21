@@ -314,6 +314,8 @@ def test_runner_waits_for_a_lazily_saved_cell(tmp_path):
 
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"), ("reader", "x + 1"))
     runner = Runner(notebook=str(nb.path), save_wait=5.0)
+    wait_notices = []
+    runner.on_save_wait = wait_notices.append
     try:
         def save_edited_cell():
             time.sleep(0.1)
@@ -325,6 +327,8 @@ def test_runner_waits_for_a_lazily_saved_cell(tmp_path):
             assert runner.run("x = 41") == ("ok", "", "41")
         finally:
             saver.join(5)
+        assert len(wait_notices) == 1
+        assert 0 < wait_notices[0] <= 5
         assert runner.run("x + 1") == ("ok", "", "42")
     finally:
         runner.close()

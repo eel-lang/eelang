@@ -29,10 +29,11 @@ Cells and the Jupyter kernel are the second stage:
   read. Without `cellId` (nbclient) the target is identified by an exact code match in
   the saved notebook. The notebook path comes from `EEL_NOTEBOOK`, the launcher's
   explicit path, or jupyter_server's `JPY_SESSION_NAME` fallback; the kernel never writes
-  the `.ipynb`. PyCharm sends no `cellId` and saves its notebook lazily: a real cell
-  without a saved match waits up to `EEL_SAVE_WAIT` seconds (default 20, `0` disables)
-  for the exact source to appear. `Ctrl+S` before running avoids the wait and is needed
-  when PyCharm's autosave is off. Silent helper cells never wait;
+  the `.ipynb`. PyCharm sends no `cellId` and saves its notebook lazily; the Eel plugin
+  saves an eel notebook before it submits a cell. If the plugin is not installed or the
+  save has not reached disk yet, a real cell without a saved match waits up to
+  `EEL_SAVE_WAIT` seconds (default 20, `0` disables) for the exact source to appear;
+  `Ctrl+S` before running avoids the wait. Silent helper cells never wait;
 - editing a cell without executing it, or deleting it from the notebook, does not remove
   its runtime names; a failed or interrupted run leaves the runtime unchanged. Only a
   successful re-execution of the owning cell (or a kernel restart) removes names;

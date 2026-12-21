@@ -436,14 +436,15 @@ class NotebookSession:
         return scan
 
     def _target_id(self, code: str, cell_id: str | None,
-                   save_wait: float = 0.0) -> str:
+                   save_wait: float = 0.0, on_wait=None) -> str:
         if cell_id is not None:
             # The frontend knows the cell identity; the saved document is irrelevant
             # (the cell may be unsaved, edited or even no longer in the notebook).
             return cell_id
         deadline = time.monotonic() + save_wait
+        cells = self._read_cells()
+        notified = False
         while True:
-            cells = self._read_cells()
             matches = [cell for cell in cells if same_code(cell.source, code)]
             if not matches:
                 # PyCharm does not send metadata.cellId, and its editor saves the
@@ -452,7 +453,17 @@ class NotebookSession:
                 # target is still identified by an exact, unique code match.
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
+                    if on_wait is not None and not notified:
+                        on_wait(remaining)
+                        notified = True
                     time.sleep(min(0.2, remaining))
+                    try:
+                        cells = self._read_cells()
+                    except EelError:
+                        # a non-atomic save can be observed for a moment as invalid
+                        # JSON or as a missing file; retry until the deadline
+                        if time.monotonic() >= deadline:
+                            raise
                     continue
                 raise EelError(
                     "cannot identify the executed cell: no code cell has the executed "
@@ -473,8 +484,9 @@ class NotebookSession:
     # --- the checks before an execution ---
 
     def prepare(self, code: str, cell_id: str | None,
-                execution_count: int, *, save_wait: float = 0.0) -> PreparedCell:
-        target = self._target_id(code, cell_id, save_wait)
+                execution_count: int, *, save_wait: float = 0.0,
+                on_wait=None) -> PreparedCell:
+        target = self._target_id(code, cell_id, save_wait, on_wait)
         self.numbers[target] = execution_count
         scan = self._scan(code)
         conflicts = []

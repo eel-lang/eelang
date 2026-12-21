@@ -49,6 +49,8 @@ class Runner:
         #: into the notebook.  The kernel enables this for real cells (PyCharm saves
         #: lazily); Runner users get an immediate answer by default.
         self.save_wait = max(0.0, float(save_wait))
+        #: Optional callable(seconds) used once when a save wait starts.
+        self.on_save_wait = None
         #: The last execution number this Runner saw.  The kernel passes its own
         #: ipykernel `execution_count`; standalone users get a Jupyter-like counter.
         self.execution_count = 0
@@ -79,7 +81,8 @@ class Runner:
         number = self._number(execution_count)
         try:
             prepared = self.session.prepare(
-                code, cell_id, number, save_wait=self.save_wait
+                code, cell_id, number, save_wait=self.save_wait,
+                on_wait=self.on_save_wait,
             )
         except EelError as exc:
             return "error", "", error_text(exc)
@@ -208,6 +211,7 @@ def _kernel_class():
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             self.runner = Runner(save_wait=_save_wait_seconds())
+            self.runner.on_save_wait = self._notice_save_wait
             from .debug import EelDebugBridge
 
             self.debug_bridge = EelDebugBridge(
@@ -221,6 +225,20 @@ def _kernel_class():
             import signal
 
             signal.signal(signal.SIGINT, self._sigint)
+
+        def _notice_save_wait(self, seconds: float) -> None:
+            try:
+                self.send_response(self.iopub_socket, "stream", {
+                    "name": "stderr",
+                    "text": (
+                        "eel: the executed source is not in the saved notebook yet; "
+                        f"waiting up to {seconds:.0f} s for it to be saved "
+                        "(Ctrl+S saves immediately)\n"
+                    ),
+                })
+            except Exception:
+                # a notification is optional; the execution itself must go on
+                pass
 
         def _sigint(self, _signum, _frame):
             # While the debugger holds the node frozen (a stop/pause is active) a stdin

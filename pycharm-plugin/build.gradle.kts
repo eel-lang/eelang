@@ -24,6 +24,8 @@ dependencies {
         local(pycharmHome)
         // the Python plugin (the Community one; PyCharm Professional's Python plugin builds on it)
         bundledPlugin("PythonCore")
+        // Jupyter execution listener: saves an eel notebook before its cell is sent to the kernel
+        bundledPlugin("intellij.jupyter")
         testFramework(TestFrameworkType.Platform)
         // the IntelliJ Plugin Verifier CLI, used by `./gradlew verifyPlugin`
         pluginVerifier()
