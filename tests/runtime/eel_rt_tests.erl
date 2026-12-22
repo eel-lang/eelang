@@ -121,11 +121,32 @@ slice_test_() ->
 
 display_test_() ->
     [
-        ?_assertEqual(<<"ok">>, eel_rt:str(ok)),
+        ?_assertEqual(<<"hello">>, eel_rt:str(<<"hello">>)),
+        ?_assertEqual(<<"Ok">>, eel_rt:str(ok)),
         ?_assertEqual(<<"True">>, eel_rt:str(true)),
         ?_assertEqual(<<"None">>, eel_rt:str(nil)),
-        ?_assertEqual(<<"(1, 2)">>, iolist_to_binary(eel_rt:str({1, 2}))),
-        ?_assertEqual(<<"[1, a]">>, iolist_to_binary(eel_rt:str([1, <<"a">>])))
+        ?_assertEqual(<<"(1, 2)">>, eel_rt:str({1, 2})),
+        ?_assertEqual(<<"[1, 'a']">>, eel_rt:str([1, <<"a">>])),
+        ?_assertEqual(<<"(Ok, 'a')">>, eel_rt:str({ok, <<"a">>})),
+        ?_assertEqual(<<"{'a': 1}">>, eel_rt:str(#{<<"a">> => 1})),
+        ?_assertEqual(<<"3.5">>, eel_rt:str(3.5)),
+        ?_assertEqual(<<"1e+20">>, eel_rt:str(1.0e20)),
+        %% a string is shown as it is; anything else exactly as repr shows it
+        ?_assertEqual(
+            eel_rt:repr({ok, [<<"a">>], #{1 => 2}, 2.5, nil}),
+            eel_rt:str({ok, [<<"a">>], #{1 => 2}, 2.5, nil})
+        ),
+        %% print writes the same text: to the captured output of a cell
+        ?_assertEqual(
+            <<"{Ok: [1, 'a']}\n">>,
+            begin
+                put(eel_out, []),
+                eel_rt:print(#{ok => [1, <<"a">>]}),
+                Out = unicode:characters_to_binary(lists:reverse(get(eel_out))),
+                erase(eel_out),
+                Out
+            end
+        )
     ].
 
 repr_test_() ->

@@ -99,13 +99,17 @@ class Scope:
         self.fun_arities: dict[str, int] = {}
         # A local `def` body scope remembers its own name and whether the def is
         # decorated.  Copies made for branches keep this, so a lookup through any
-        # nested scope can tell that it found that same local function.
+        # nested scope can tell that it found that same local function.  A def at the
+        # top level of a cell is compiled the same way, but the user wrote a cell-level
+        # function, so its error message says so (and where recursion is allowed).
         self.own_function: tuple[str, bool] | None = None
+        self.own_def_is_cell_level: bool = False
 
     def copy(self) -> "Scope":
         other = Scope(self.bound, self.maybe, self.parent)
         other.fun_arities = dict(self.fun_arities)
         other.own_function = self.own_function
+        other.own_def_is_cell_level = self.own_def_is_cell_level
         return other
 
 
@@ -155,14 +159,25 @@ class Analyzer:
     def check_decorated_local_recursion(
         self, scope: Scope, name: str, line: int
     ) -> None:
-        """Reject a self-reference from the body of a decorated local `def`."""
+        """Reject a self-reference from the body of a decorated local `def`.
+
+        A `def` at the top level of a cell is compiled as a local one, so the rule
+        holds there too; only the message differs: the user wrote a cell function.
+        """
         own = scope.own_function
-        if own is not None and own == (name, True):
+        if own is None or own != (name, True):
+            return
+        if scope.own_def_is_cell_level:
             raise EelError(
-                "decorated local function cannot be recursive — "
-                "recursion would bypass its decorators",
+                "a decorated function cannot be recursive in a cell — recursion "
+                "would bypass its decorators; move it to a module",
                 line,
             )
+        raise EelError(
+            "decorated local function cannot be recursive — "
+            "recursion would bypass its decorators",
+            line,
+        )
 
     def variable_exists(self, scope: Scope, name: str) -> str | None:
         if name in scope.bound:
@@ -377,6 +392,12 @@ class Analyzer:
             scope.bound.add(own_name)
             scope.fun_arities[own_name] = len(params)
             scope.own_function = (own_name, bool(node.decorator_list))
+            # the cell's own body scope has no parent, like a module function's; only
+            # a cell marks itself with the functions of the cells executed before it
+            scope.own_def_is_cell_level = (
+                parent is not None and parent.parent is None
+                and hasattr(self.module, "cell_functions")
+            )
         cell_functions = getattr(self.module, "cell_functions", None)
         if top and cell_functions:
             for name, arity in cell_functions.items():

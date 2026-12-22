@@ -163,10 +163,31 @@ def _run(args) -> int:
         return _error("erl is not found — install Erlang/OTP or add its bin to PATH")
     arguments = ", ".join(_erl_binary(a) for a in args.arguments)
     call = f"{args.module}:{args.function}({arguments})"
-    script = (
-        f'Text = eel_rt:repr({call}), '
-        'io:format("~ts~n", [Text]), halt().'
-    )
+    # A runtime error is caught here: an uncaught one would end `erl -eval` with
+    # "Runtime terminating during boot", a crash dump in the current directory and
+    # the same exit code anyway.  The reason is shown as the REPL shows it, with the
+    # frame of the module that was run where the error passed last.
+    script = f"""
+try
+    Text = eel_rt:repr({call}),
+    io:format("~ts~n", [Text]),
+    halt(0)
+catch
+    Class:Reason:Stack ->
+        Where = case lists:keyfind({args.module}, 1, Stack) of
+            false ->
+                "";
+            {{_, F, A, Info}} ->
+                io_lib:format(" in ~s:~s/~p (~ts:~p)",
+                              [{args.module}, F, A,
+                               proplists:get_value(file, Info, ""),
+                               proplists:get_value(line, Info, 0)])
+        end,
+        io:format(standard_error, "eel: runtime error: ~ts~ts~n",
+                  [io_lib:format("~p", [{{Class, Reason}}]), Where]),
+        halt(1)
+end.
+"""
     out = subprocess.run(
         [erl, "-noshell", "-pa", str(ebin), "-eval", script]
     )
@@ -183,7 +204,7 @@ def _install_kernel(prefix: str | None = None) -> int:
     problems = kernelspec_problems(path, prefix)
     for problem in problems:
         print(f"eel: {problem}", file=sys.stderr)
-    for warning in kernelspec_warnings():
+    for warning in kernelspec_warnings(prefix):
         print(f"eel: warning: {warning}", file=sys.stderr)
     return 1 if problems else 0
 

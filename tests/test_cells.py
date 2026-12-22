@@ -2,8 +2,10 @@
 
 The runtime's successfully executed cells are the source of truth; a cell sees every
 successfully executed cell regardless of position; declarations are fresh; a new cell
-cannot declare a name held by another executed cell; re-executing the owning cell
-replaces its record only after success.  See `cells-spec.md`.
+cannot declare a name held by another executed cell.  Only the last successfully
+executed cell may be executed again with its own names: re-executing it replaces its
+record only after success, while every earlier cell is frozen until the kernel is
+restarted.  See `cells-spec.md`.
 """
 
 from __future__ import annotations
@@ -139,6 +141,79 @@ def test_new_cell_cannot_define_a_live_function_or_variable(tmp_path, start_runn
     _error(run_cell(runner, nb, "b"), "name 'f'", "already defined in cell 1", "id a")
 
 
+def test_only_the_last_cell_can_redeclare_its_names(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")  # b is now the last cell; a is frozen
+
+    nb.put("a", "x = 2")
+    _error(run_cell(runner, nb, "a"),
+           "name 'x'", "already defined in cell 3", "id a",
+           "no longer the last executed cell", "restart the notebook")
+
+    # the last cell itself can still be edited and executed with its names
+    nb.put("b", "x + 2")
+    run_ok(runner, nb, "b", "3")
+
+    # after a kernel restart the frozen cell runs with its new code
+    restarted = start_runner(nb)
+    run_ok(restarted, nb, "a", "2")
+    run_ok(restarted, nb, "b", "4")
+
+
+def test_a_new_cell_cannot_take_the_last_cells_name(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"), ("c", "x = 3"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    _error(run_cell(runner, nb, "c"),
+           "name 'x'", "already defined in cell 1", "id a",
+           "restart the notebook")
+
+
+def test_non_last_cell_cannot_drop_its_names(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    nb.put("a", "y = 1")  # x is not redeclared, but it is still a change of a
+    _error(run_cell(runner, nb, "a"),
+           "name 'x'", "no longer the last executed cell", "restart the notebook")
+
+
+def test_failed_execution_does_not_change_the_last_cell(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 / 0"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    _error(run_cell(runner, nb, "b"), "badarith")  # b fails and is not the last
+    nb.put("a", "x = 2")
+    run_ok(runner, nb, "a", "2")  # a is still the last successfully executed cell
+
+
+def test_any_successful_cell_freezes_the_previous_last(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    nb.put("a", "x = 2")
+    _error(run_cell(runner, nb, "a"),
+           "no longer the last executed cell", "restart the notebook")
+
+
+def test_non_last_cell_without_live_names_can_declare_fresh_names(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "1 + 1"), ("b", "y = 2"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "b", "2")
+    nb.put("a", "x = 1")
+    run_ok(runner, nb, "a", "1")  # fresh name, so a may run and becomes last
+    _error(run_cell(runner, nb, "b"),
+           "name 'y'", "no longer the last executed cell", "restart the notebook")
+
+
 # --- 4. only definitely-bound names are declarations -----------------------------------------
 
 
@@ -202,9 +277,13 @@ def test_redeclaring_owner_is_fresh_and_replaces_other_cells_view(tmp_path, star
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
-    run_ok(runner, nb, "b", "1")
     nb.put("a", "x = 2")
-    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "a", "2")  # a is still the last cell
+    run_ok(runner, nb, "b", "2")
+    # once b has run, a is frozen: changing x needs a restart
+    nb.put("a", "x = 3")
+    _error(run_cell(runner, nb, "a"),
+           "name 'x'", "no longer the last executed cell", "restart the notebook")
     run_ok(runner, nb, "b", "2")
 
 
@@ -258,8 +337,14 @@ def test_edit_without_execution_keeps_the_old_value(tmp_path, start_runner):
     run_ok(runner, nb, "a", "1")
     nb.put("a", "x = 2")  # saved, not executed
     run_ok(runner, nb, "b", "1")
-    run_ok(runner, nb, "a", "2")
-    run_ok(runner, nb, "b", "2")
+    # b has run, so the saved edit of a can only be applied after a restart
+    _error(run_cell(runner, nb, "a"),
+           "no longer the last executed cell", "restart the notebook")
+    run_ok(runner, nb, "b", "1")
+
+    restarted = start_runner(nb)
+    run_ok(restarted, nb, "a", "2")
+    run_ok(restarted, nb, "b", "2")
 
 
 # --- 8. removing a declaration removes the live binding only after execution -----------------
@@ -274,12 +359,10 @@ def test_removing_a_declaration_without_execution_keeps_it(tmp_path, start_runne
     nb.put("a", "y = 1")  # x disappeared from the code, a was not executed
     run_ok(runner, nb, "b", "1")  # x is still live: runtime is the source of truth
     assert repl_has_binding(runner.repl, "x")
-
-    run_ok(runner, nb, "a", "1")  # a succeeds and replaces its record
-    assert not repl_has_binding(runner.repl, "x")
-    assert repl_has_binding(runner.repl, "y")
-    nb.put("c", "x")
-    _error(run_cell(runner, nb, "c"), "name 'x' is not defined")
+    assert not repl_has_binding(runner.repl, "y")
+    # a is no longer the last cell, so it cannot drop x without a restart
+    _error(run_cell(runner, nb, "a"),
+           "name 'x'", "no longer the last executed cell", "restart the notebook")
 
 
 def test_deleting_the_owner_keeps_its_names_until_reexecution(tmp_path, start_runner):
@@ -344,10 +427,10 @@ def test_a_new_owner_starts_from_scratch(tmp_path, start_runner):
     restarted = start_runner(nb)
     _error(run_cell(restarted, nb, "b"), "name 'x' is not defined")
     run_ok(restarted, nb, "c", "5")
-    run_ok(restarted, nb, "b", "5")
     nb.put("c", "x = x + 1")
     _error(run_cell(restarted, nb, "c"),
            "name 'x' cannot be read in the cell that declares it")
+    run_ok(restarted, nb, "b", "5")
 
 
 # --- 10. imports ------------------------------------------------------------------------------
@@ -380,9 +463,13 @@ def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start
     nb.put("a", "from Lists import reverse as map")
     run_ok(runner, nb, "b", "[2, 3]")
 
-    # executing a fixes the new target: map is now lists:reverse/1
-    run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "c", "[3, 2, 1]")
+    # b has run, so a is frozen: executing it to fix the new target needs a restart
+    _error(run_cell(runner, nb, "a"),
+           "no longer the last executed cell", "restart the notebook")
+    restarted = start_runner(nb)
+    _error(run_cell(restarted, nb, "c"), "name 'map' is not defined")
+    run_ok(restarted, nb, "a", "")
+    run_ok(restarted, nb, "c", "[3, 2, 1]")
 
 
 def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_runner):
@@ -393,10 +480,10 @@ def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "[2, 3]")
     nb.put("a", "x = 1")  # the alias declaration is gone, a was not executed
-    run_ok(runner, nb, "b", "[2, 3]")
+    assert "map" in runner.session.imports  # the saved edit alone changes nothing
     run_ok(runner, nb, "a", "1")
+    assert "map" not in runner.session.imports
     _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
 
 
@@ -411,15 +498,15 @@ def test_reexecution_replaces_a_value_with_an_import_alias_and_back(
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
-    run_ok(runner, nb, "b", "1")
 
     nb.put("a", "from Lists import map as x")
     run_ok(runner, nb, "a", "")
     assert not repl_has_binding(runner.repl, "x")  # the old value binding is gone
-    run_ok(runner, nb, "c", "[2, 3]")
+    assert "x" in runner.session.imports
 
     nb.put("a", "x = 5")
     run_ok(runner, nb, "a", "5")
+    assert "x" not in runner.session.imports
     run_ok(runner, nb, "b", "5")
 
 
@@ -457,17 +544,20 @@ def test_function_arity_is_replaced_only_by_successful_execution(tmp_path, start
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b")  # f/1 is a function value
-    run_ok(runner, nb, "c", "1")
 
     # change the arity in the saved document but do not run it
     nb.put("a", "def f(x, y):\n    x + y")
-    run_ok(runner, nb, "b")  # old arity stays live
+    run_ok(runner, nb, "b")  # f/1 is still the old function value
     run_ok(runner, nb, "c", "1")
 
-    run_ok(runner, nb, "a", "")
-    _error(run_cell(runner, nb, "b"), "function f/1 is not defined")
-    _error(run_cell(runner, nb, "c"), "badarity")
+    # a is now frozen; running it with the new arity needs a restart
+    _error(run_cell(runner, nb, "a"),
+           "no longer the last executed cell", "restart the notebook")
+
+    restarted = start_runner(nb)
+    run_ok(restarted, nb, "a", "")
+    _error(run_cell(restarted, nb, "b"), "function f/1 is not defined")
+    _error(run_cell(restarted, nb, "c"), "badarity")
 
 
 def test_executing_cell_does_not_read_the_old_function(tmp_path, start_runner):
@@ -478,10 +568,9 @@ def test_executing_cell_does_not_read_the_old_function(tmp_path, start_runner):
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "1")
     nb.put("a", "f(1)\ndef f(x):\n    x + 1")
     _error(run_cell(runner, nb, "a"), "name 'f' cannot be read")
-    run_ok(runner, nb, "b", "1")  # old f is still live
+    run_ok(runner, nb, "b", "1")
 
 
 def test_deleting_a_function_owner_keeps_its_arities_until_reexecution(
@@ -495,13 +584,12 @@ def test_deleting_a_function_owner_keeps_its_arities_until_reexecution(
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "1")
     nb.delete("a")
-    run_ok(runner, nb, "b", "1")
-    run_ok(runner, nb, "c")
-    # replacing the same cell id removes the old name
+    assert repl_has_binding(runner.repl, "f")  # deleting the cell alone keeps f
+    # replacing the same cell id while a is still the last cell removes the old name
     nb.put("a", "x = 1")
     run_ok(runner, nb, "a", "1")
+    assert not repl_has_binding(runner.repl, "f")
     _error(run_cell(runner, nb, "b"), "name 'f' is not defined")
     _error(run_cell(runner, nb, "c"), "function f/1 is not defined")
 
@@ -522,14 +610,29 @@ def test_builtin_is_shadowed_only_after_execution(tmp_path, start_runner):
 
     nb.put("a", "x = 1")  # the declaration of print disappeared, a not executed
     assert run_cell(runner, nb, "b") == ("ok", "", "6")
+    # b has run, so a is frozen: applying the edit needs a restart
+    _error(run_cell(runner, nb, "a"),
+           "no longer the last executed cell", "restart the notebook")
+
+
+def test_builtin_returns_when_the_last_cell_drops_its_shadow(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def print(x):\n    x * 2"),
+        ("b", "print(3)"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+    nb.put("a", "x = 1")  # a is still the last cell
     run_ok(runner, nb, "a", "1")
+    assert not repl_has_binding(runner.repl, "print")
     assert run_cell(runner, nb, "b") == ("ok", "3\n", "")
 
 
 # --- 13. stale values -------------------------------------------------------------------------
 
 
-def test_stale_values_are_not_invalidated(tmp_path, start_runner):
+def test_an_earlier_cell_is_frozen_until_restart(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
         ("a", "x = 1"),
@@ -542,44 +645,29 @@ def test_stale_values_are_not_invalidated(tmp_path, start_runner):
     run_ok(runner, nb, "c", "2")
 
     nb.put("a", "x = 2")
-    run_ok(runner, nb, "a", "2")
-    run_ok(runner, nb, "c", "2")
-    run_ok(runner, nb, "b", "3")
-    run_ok(runner, nb, "c", "3")
+    _error(run_cell(runner, nb, "a"),
+           "name 'x'", "no longer the last executed cell", "restart the notebook")
+    run_ok(runner, nb, "c", "2")  # c still reads the live y = 2
 
-    nb.put("a", "z = 1")
-    run_ok(runner, nb, "a", "1")  # x is gone, y is untouched
-    run_ok(runner, nb, "c", "3")
-    _error(run_cell(runner, nb, "b"), "name 'x' is not defined")
+    restarted = start_runner(nb)
+    run_ok(restarted, nb, "a", "2")
+    run_ok(restarted, nb, "b", "3")
+    run_ok(restarted, nb, "c", "3")
 
 
 # --- 14. execution errors fix nothing ---------------------------------------------------------
 
 
 def test_runtime_error_fixes_no_declarations_and_keeps_old_ones(tmp_path, start_runner):
-    nb = _notebook(
-        tmp_path,
-        ("a", "x = 1"),
-        ("b", "y = 2"),
-        ("c", "x"),
-        ("d", "y"),
-    )
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("c", "x"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
-    run_ok(runner, nb, "b", "2")
-    run_ok(runner, nb, "c", "1")
-    run_ok(runner, nb, "d", "2")
 
     nb.put("a", "x = 2\nz = 3\n1 / 0")  # keeps x, adds z, fails
     _error(run_cell(runner, nb, "a"), "badarith")
     run_ok(runner, nb, "c", "1")       # old x stays
-    nb.put("c", "z")
-    _error(run_cell(runner, nb, "c"), "name 'z' is not defined")
-
-    nb.put("b", "w = 1")               # y disappeared from b, b is not run
-    run_ok(runner, nb, "d", "2")       # y is still live
-    run_ok(runner, nb, "b", "1")       # now b replaces y with w
-    _error(run_cell(runner, nb, "d"), "name 'y' is not defined")
+    _error(runner.run("z", cell_id="e"), "name 'z' is not defined")
+    assert not repl_has_binding(runner.repl, "z")
 
 
 # --- 15. processes keep their snapshot and code version --------------------------------------
@@ -589,6 +677,8 @@ def test_process_keeps_old_values_and_code(tmp_path, start_runner):
     process_cell = (
         "x = 1\n"
         "def worker():\n"
+        "    if whereis(OldWorker) == None:\n"
+        "        self().register(OldWorker)\n"
         "    match receive():\n"
         '        case (who, "get"):\n'
         "            send(who, (Ok, x))\n"
@@ -596,10 +686,11 @@ def test_process_keeps_old_values_and_code(tmp_path, start_runner):
         "        case _:\n"
         "            worker()\n"
         "pid = spawn(worker)\n"
+        "sleep(50)\n"
         "pid"
     )
     receive_cell = (
-        "send(saved, (self(), \"get\"))\n"
+        "send(whereis(OldWorker), (self(), \"get\"))\n"
         "match receive():\n"
         "    case (Ok, n):\n"
         "        n"
@@ -607,40 +698,55 @@ def test_process_keeps_old_values_and_code(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
         ("a", process_cell),
-        ("b", "saved = pid"),
-        ("c", receive_cell),
+        ("b", receive_cell),
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a")
-    run_ok(runner, nb, "b")
-    run_ok(runner, nb, "c", "1")
 
     nb.put("a", process_cell.replace("x = 1", "x = 2"))
-    run_ok(runner, nb, "a")
-    run_ok(runner, nb, "c", "1")  # the old process still has x = 1
+    run_ok(runner, nb, "a")  # a is still the last cell
+    run_ok(runner, nb, "b", "1")  # the old process still has x = 1
 
     nb.delete("a")
-    run_ok(runner, nb, "c", "1")  # deleting the cell did not kill the process
+    run_ok(runner, nb, "b", "1")  # deleting the cell did not kill the process
 
 
 # --- 16. functions as values keep their code version ------------------------------------------
 
 
 def test_function_value_keeps_its_old_code_version(tmp_path, start_runner):
-    nb = _notebook(
-        tmp_path,
-        ("a", "x = 1\ndef f(y):\n    x + y"),
-        ("b", "saved = f"),
-        ("c", "saved(1)"),
+    f_cell = (
+        "x = 1\n"
+        "def f(y):\n"
+        "    x + y\n"
+        "def worker():\n"
+        "    if whereis(OldFWorker) == None:\n"
+        "        self().register(OldFWorker)\n"
+        "    match receive():\n"
+        '        case (who, "get"):\n'
+        "            send(who, (Ok, f(1)))\n"
+        "            worker()\n"
+        "        case _:\n"
+        "            worker()\n"
+        "saved = spawn(worker)\n"
+        "sleep(50)\n"
+        "saved"
     )
+    query_cell = (
+        'send(whereis(OldFWorker), (self(), "get"))\n'
+        "match receive():\n"
+        "    case (Ok, n):\n"
+        "        n"
+    )
+    nb = _notebook(tmp_path, ("a", f_cell), ("b", query_cell))
     runner = start_runner(nb)
     run_ok(runner, nb, "a")
-    run_ok(runner, nb, "b")
-    run_ok(runner, nb, "c", "2")
 
-    nb.put("a", "x = 10\ndef f(y):\n    x * y")
-    run_ok(runner, nb, "a")
-    run_ok(runner, nb, "c", "2")
+    nb.put("a", f_cell.replace("x = 1", "x = 10").replace("x + y", "x * y"))
+    run_ok(runner, nb, "a")  # a is still the last cell
+    run_ok(runner, nb, "b", "2")  # the old process still calls the old code version
+
+    # the new f is live for new cells; the old worker keeps its own snapshot
     nb.put("d", "f(1)")
     run_ok(runner, nb, "d", "10")
 
@@ -816,20 +922,20 @@ def test_saved_execution_count_and_restart_do_not_change_semantics(tmp_path, sta
 
 
 def test_owner_diagnostics_use_the_last_execution_number(tmp_path, start_runner):
-    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"), ("c", "x = 3"),
+                   ("d", "x = 4"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")           # execution 1
     nb.put("a", "x = 2")
     run_ok(runner, nb, "a", "2")           # execution 2 replaces the binding
-    run_ok(runner, nb, "b", "2")           # execution 3
 
-    nb.put("c", "x = 3")
-    _error(run_cell(runner, nb, "c"), "name 'x'", "already defined in cell 2", "id a")
-    # execution 5 failed, but the cell keeps its Jupyter number; its old bindings stay
+    _error(run_cell(runner, nb, "c"),
+           "name 'x'", "already defined in cell 2", "id a")  # execution 3
+    # execution 4 failed, but the cell keeps its Jupyter number; its old bindings stay
     nb.put("a", "x = 2\n1 / 0")
     _error(run_cell(runner, nb, "a"), "badarith")
-    nb.put("d", "x = 4")
-    _error(run_cell(runner, nb, "d"), "name 'x'", "already defined in cell 5", "id a")
+    _error(run_cell(runner, nb, "d"), "name 'x'", "already defined in cell 4", "id a")
+    run_ok(runner, nb, "b", "2")           # the failed run kept x = 2
 
 
 def test_restart_clears_the_runtime_but_keeps_cell_ids(tmp_path, start_runner):
@@ -1051,26 +1157,32 @@ def test_decorated_cell_def_is_replaced_and_a_failed_decorator_rolls_back(
     runner = start_runner(nb)
     run_ok(runner, nb, "d")
     run_ok(runner, nb, "a")
-    run_ok(runner, nb, "b", "5")
 
+    # a is the last cell, so it can be edited and executed with the same name
     nb.put("a", "@dec\ndef g(x):\n    x * 3")
     run_ok(runner, nb, "a")
-    run_ok(runner, nb, "b", "7")
 
-    nb.put("d", "bad = lambda a, b: a")
-    nb.put("a", "@bad\ndef g(x):\n    x")
-    run_ok(runner, nb, "d")
+    nb.put("a", "bad = lambda a, b: a\n@bad\ndef g(x):\n    x")
     _error(run_cell(runner, nb, "a"), "badarity")
     # the cell's earlier live binding of g stays in place after the failed run
     run_ok(runner, nb, "b", "7")
 
-    nb.put("e", "@bad\ndef h(x):\n    x")
-    nb.put("f", "h(1)")
-    _error(run_cell(runner, nb, "e"), "badarity")
-    _error(run_cell(runner, nb, "f"), "name 'h'")
+    # a failed decorator on a new name fixes nothing either
+    nb2 = _notebook(
+        tmp_path,
+        ("d", "bad = lambda a, b: a"),
+        ("e", "@bad\ndef h(x):\n    x"),
+        ("f", "h(1)"),
+    )
+    runner2 = start_runner(nb2)
+    run_ok(runner2, nb2, "d")
+    _error(run_cell(runner2, nb2, "e"), "badarity")
+    _error(run_cell(runner2, nb2, "f"), "name 'h'")
 
 
 def test_decorated_recursive_cell_def_is_rejected(tmp_path, start_runner):
+    """The rule of a decorated local `def` holds for a cell-level `def` too; the message
+    names the cell and says where a recursive decorated function is allowed."""
     nb = _notebook(
         tmp_path,
         ("d", "def dec(f):\n    f"),
@@ -1089,9 +1201,33 @@ def test_decorated_recursive_cell_def_is_rejected(tmp_path, start_runner):
     run_ok(runner, nb, "d")
     _error(
         run_cell(runner, nb, "a"),
-        "decorated local function cannot be recursive",
+        "a decorated function cannot be recursive in a cell",
+        "move it to a module",
     )
     _error(run_cell(runner, nb, "b"), "name 'fact'")
+
+    # the same def in a branch of the cell is still a cell-level function
+    nb2 = _notebook(
+        tmp_path,
+        ("d", "def dec(f):\n    f"),
+        ("a", "if True:\n    @dec\n    def fact(n):\n        fact(n - 1)\nelse:\n    0"),
+    )
+    runner2 = start_runner(nb2)
+    run_ok(runner2, nb2, "d")
+    _error(run_cell(runner2, nb2, "a"), "cannot be recursive in a cell")
+
+    # inside a function of a cell it is an ordinary local def: the local message
+    nb3 = _notebook(
+        tmp_path,
+        ("d", "def dec(f):\n    f"),
+        ("a", "def outer():\n    @dec\n    def fact(n):\n        fact(n - 1)\n    0"),
+    )
+    runner3 = start_runner(nb3)
+    run_ok(runner3, nb3, "d")
+    _error(
+        run_cell(runner3, nb3, "a"),
+        "decorated local function cannot be recursive",
+    )
 
 
 # --- 29. diagnostics --------------------------------------------------------------------------
@@ -1125,8 +1261,8 @@ def test_repeated_execution_gets_a_fresh_code_version(tmp_path, start_runner):
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a")
+    run_ok(runner, nb, "a")  # the same last code again: a new module/version
     run_ok(runner, nb, "b")
-    run_ok(runner, nb, "a")  # the same code again: a new module/version
     run_ok(runner, nb, "c", "2")
 
 
@@ -1159,10 +1295,10 @@ def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner
         )
 
     assert debug_run("a")[0] == "ok"
-    assert debug_run("b")[0] == "ok"
     nb.put("a", "x = 10\ndef f(y):\n    x * y")
     assert debug_run("a")[0] == "ok"
-    assert run_cell(runner, nb, "c") == ("ok", "", "2")
+    assert debug_run("b")[0] == "ok"
+    assert run_cell(runner, nb, "c") == ("ok", "", "10")
     versions = ["eel_cell_1.eel", "eel_cell_2.eel", "eel_cell_3.eel"]
     assert [pathlib.Path(path).name for path in bridge.paths] == versions
     # the IDE's breakpoints live on the stable path; each version gets its own

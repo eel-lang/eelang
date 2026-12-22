@@ -21,7 +21,7 @@
     method/3,
     spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
     whereis_name/1, sleep/1, exit_current/1, app/1, apps/0,
-    print/1, str/1, str_tuple/1, str_map/1, repr/1
+    print/1, str/1, repr/1
 ]).
 
 %% --- truthiness (Python's rule) ---
@@ -1213,37 +1213,18 @@ print(X) ->
     end,
     nil.
 
+%% As in Python: a string is shown as it is, every other value exactly as
+%% `repr/1` renders it, so `print(x)`, `f"{x}"`, the cell result and `repr(x)`
+%% never show one value two ways.
 str(X) when is_binary(X) -> X;
-str(true) -> <<"True">>;
-str(false) -> <<"False">>;
-str(nil) -> <<"None">>;
-str(X) when is_atom(X) -> atom_to_binary(X, utf8);
-str(X) when is_integer(X) -> integer_to_binary(X);
-str(X) when is_float(X) -> float_to_binary(X, [short]);
-str(X) when is_list(X) -> [<<"[">>, join_items([str(I) || I <- X]), <<"]">>];
-str(X) when is_tuple(X) -> str_tuple(X);
-str(X) when is_map(X) -> str_map(X);
-str(X) when is_pid(X) -> io_lib:format("~p", [X]);
-str(X) -> io_lib:format("~p", [X]).
-
-str_tuple(T) when tuple_size(T) =:= 0 -> <<"()">>;
-str_tuple(T) when tuple_size(T) =:= 1 ->
-    [<<"(">>, str(element(1, T)), <<",)">>];
-str_tuple(T) ->
-    Items = [str(element(I, T)) || I <- lists:seq(1, tuple_size(T))],
-    [<<"(">>, join_items(Items), <<")">>].
-
-str_map(M) ->
-    Pairs = lists:sort([{str(K), str(V)} || {K, V} <- maps:to_list(M)]),
-    Items = [[K, <<": ">>, V] || {K, V} <- Pairs],
-    [<<"{">>, join_items(Items), <<"}">>].
+str(X) -> repr(X).
 
 join_items(Items) -> lists:join(<<", ">>, Items).
 
-%% --- Python-style repr for notebook values and the `repr` builtin ---
+%% --- Python-style repr: the one rendering of a value ---
 
-%% `repr/1` always returns one flat UTF-8 binary: unlike `str/1` it is a value
-%% (`repr(xs) == "[1, 'a']"`), not just something to feed to io:format.
+%% `repr/1` always returns one flat UTF-8 binary, a value of its own
+%% (`repr(xs) == "[1, 'a']"`), and `str/1` is built on it.
 repr(X) ->
     try
         unicode:characters_to_binary(repr_iodata(X))

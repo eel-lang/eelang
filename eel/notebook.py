@@ -12,11 +12,15 @@ This module implements the model of `cells-spec.md`:
   binding-only pass that does not resolve names or run the language checks;
 * declarations are fresh bindings: a cell never reads the old value of a name it
   declares.  A new cell cannot declare a name that another executed cell already owns;
-  re-executing the owning cell is allowed and replaces its record as a whole;
-* a successful execution removes the owning cell's old names that its new code no
-  longer declares and adds the new ones.  A failed or interrupted execution leaves the
-  runtime exactly as it was.  Deleting a cell from the notebook does not remove its
-  names: only re-executing the owning cell (or restarting the kernel) does.
+* only the **last successfully executed cell** may be executed again with its own
+  declarations: re-executing it replaces its record as a whole.  A variable declared by
+  any earlier cell cannot be declared again (or dropped) without restarting the kernel;
+  the error says so;
+* a successful execution removes the cell's old names that its new code no longer
+  declares and adds the new ones.  A failed or interrupted execution leaves the runtime
+  exactly as it was.  Deleting a cell from the notebook does not remove its names:
+  only re-executing the owning cell while it is the last executed cell (or restarting
+  the kernel) does.
 
 The language itself (syntax, values, scopes, branches, functions, imports) is in
 `spec.md`; cells only add the ownership and freshness rules on top of it.
@@ -388,6 +392,10 @@ class NotebookSession:
         #: cell_id -> execution_count of its last run (successful or not).  This is the
         #: user-facing cell number in diagnostics, like Jupyter's In [n].
         self.numbers: dict[str, int] = {}
+        #: The cell whose successful execution was the most recent one.  Only this cell
+        #: may be executed again with its own declarations: every earlier cell is frozen
+        #: until the kernel is restarted (see cells-spec.md §1, §4).
+        self.last: str | None = None
         self._scan_cache: dict[str, DeclarationScan | EelError] = {}
 
     @property
@@ -465,9 +473,14 @@ class NotebookSession:
                         if time.monotonic() >= deadline:
                             raise
                     continue
+                # the notice went to a stream; the error is what the notebook keeps
+                waited = (
+                    f" after waiting {save_wait:.0f} s for the notebook to be saved"
+                    if save_wait > 0 else ""
+                )
                 raise EelError(
                     "cannot identify the executed cell: no code cell has the executed "
-                    "source; pass the cell id or save the notebook"
+                    f"source{waited}; pass the cell id or save the notebook"
                 )
             if len(matches) > 1:
                 raise EelError(
@@ -483,24 +496,49 @@ class NotebookSession:
 
     # --- the checks before an execution ---
 
+    def _owner_text(self, origin: str) -> str:
+        return f"cell {self.numbers.get(origin, 0)} (id {origin})"
+
+    def _owned_live_names(self, target: str) -> set[str]:
+        return {
+            name for name, binding in self.values.items() if binding.origin == target
+        } | {
+            name for name, binding in self.imports.items() if binding.origin == target
+        }
+
     def prepare(self, code: str, cell_id: str | None,
                 execution_count: int, *, save_wait: float = 0.0,
                 on_wait=None) -> PreparedCell:
         target = self._target_id(code, cell_id, save_wait, on_wait)
         self.numbers[target] = execution_count
         scan = self._scan(code)
-        conflicts = []
+        conflicts: list[str] = []
         for name in sorted(scan.names):
             binding = self.values.get(name) or self.imports.get(name)
-            if binding is not None and binding.origin != target:
-                conflicts.append((name, binding))
+            if binding is None:
+                continue
+            if binding.origin != target:
+                conflicts.append(
+                    f"name {name!r} is already defined in {self._owner_text(binding.origin)}; "
+                    "restart the notebook to declare it again"
+                )
+            elif target != self.last:
+                conflicts.append(
+                    f"name {name!r} is already defined in {self._owner_text(binding.origin)}, "
+                    "which is no longer the last executed cell; "
+                    "restart the notebook to declare it again"
+                )
+        if target != self.last:
+            # A cell that is not the last one cannot drop its old names either: otherwise
+            # editing an old cell and re-running it would be a way around the rule above.
+            for name in sorted(self._owned_live_names(target) - scan.names):
+                conflicts.append(
+                    f"name {name!r} is already defined in {self._owner_text(target)}, "
+                    "which is no longer the last executed cell; "
+                    "restart the notebook to execute the cell again"
+                )
         if conflicts:
-            raise EelError("; ".join(
-                f"name {name!r} is already defined in cell "
-                f"{self.numbers.get(binding.origin, 0)} "
-                f"(id {binding.origin})"
-                for name, binding in conflicts
-            ))
+            raise EelError("; ".join(conflicts))
         old_values = {
             name for name, binding in self.values.items() if binding.origin == target
         }
@@ -540,6 +578,7 @@ class NotebookSession:
                 self.values[name] = RuntimeBinding(
                     origin, arity=compiled.fun_arities.get(name)
                 )
+        self.last = origin
 
 
 # ---- compiling one cell against the live runtime -----------------------------------

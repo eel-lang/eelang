@@ -44,20 +44,25 @@ differently, and what eel does not have:
 - decorators on top-level and local `def`s; a decorator is a name (including a local
   variable, parameter or nested `def`), `Module.function` or a call of them, checked for
   arity/existence where it is known; a decorated local `def` cannot be recursive (recursion
-  would bypass its decorators), while a recursive decorated module-level `def` is allowed;
+  would bypass its decorators), a `def` at the top level of a notebook cell included (its
+  message suggests moving the function to a module), while a recursive decorated
+  module-level `def` is allowed;
 - Jupyter notebooks run by the eel kernel follow [cells-spec.md](../cells-spec.md):
   the successfully executed cells in the runtime are the source of truth, so a cell sees
   every successfully executed cell regardless of position and unexecuted cells of the
   document do not matter. With a cell id the executed code is used without reading the
   saved `.ipynb`; without one the target is identified by exact code match in the saved
   notebook. Declarations (definitely-bound names, `def`s, import aliases) are owned by one
-  executed cell: a new cell cannot redeclare a name held by another executed cell, while
-  re-executing the owning cell replaces its names after success. Editing or deleting a cell
-  without executing it does not remove its runtime names. A cell cannot read the old value
-  of a name it declares (`x = x + 1` is a compile error); a `def` inside a branch cannot
-  replace a binding either. The IDE does not see the kernel session, so its notebook
-  analysis approximates the executed workspace with the union of all cells'
-  definitely-bound declarations; cell position does not matter;
+  executed cell: a new cell cannot redeclare a name held by another executed cell, and
+  only the last successfully executed cell can be executed again with its own names:
+  re-executing it replaces its names after success. Every earlier cell is frozen until
+  the kernel is restarted; trying to amend or remove one of its names reports an error
+  that says so. Editing or deleting a cell without executing it does not remove its
+  runtime names. A cell cannot read the old value of a name it declares (`x = x + 1` is
+  a compile error); a `def` inside a branch cannot replace a binding either. The IDE
+  does not see the kernel session, so its notebook analysis approximates the executed
+  workspace with the union of all cells' definitely-bound declarations; cell position
+  does not matter;
 - executing a real cell of an eel notebook first saves the document. PyCharm sends no
   `cellId` and normally saves a notebook only lazily, so the eel kernel could not match an
   edited cell's source against the saved `.ipynb`; the `jupyterRuntimeListener` saves it

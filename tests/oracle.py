@@ -2,8 +2,9 @@
 
 One program, valid in both worlds, must print the same under CPython and under eel.
 Capitalized names are atoms in eel, so for the CPython run they are rewritten into
-`atoms.<name>` constants; the shim compares them to their name string and prints
-as the bare name. True/False/None are left alone.
+`atoms.<name>` constants; the shim compares them to their atom name and displays them
+as the capitalized spelling, which is what `print` and `repr` show in eel. True/False/
+None are left alone.
 """
 
 from __future__ import annotations
@@ -24,12 +25,14 @@ _CAPS = re.compile(r"^[A-Z][a-zA-Z0-9_]*$")
 
 
 class Atom:
-    """A bare atom constant: compares equal to its name string, prints as the name."""
+    """A bare atom constant: it compares by its atom name (`ok`) and is displayed as its
+    capitalized spelling (`Ok`) — in eel `str` and `repr` of an atom are the same."""
 
-    __slots__ = ("name",)
+    __slots__ = ("name", "spelling")
 
-    def __init__(self, name: str):
-        self.name = name
+    def __init__(self, spelling: str):
+        self.spelling = spelling
+        self.name = snake_case(spelling)
 
     def __eq__(self, other):
         if isinstance(other, Atom):
@@ -40,17 +43,17 @@ class Atom:
         return hash(self.name)
 
     def __str__(self):
-        return self.name
+        return self.spelling
 
     def __repr__(self):
-        return self.name
+        return self.spelling
 
 
 class _Atoms:
     """`atoms.Ok` — the atom `ok`; any capitalized name resolves to its snake_case atom."""
 
     def __getattr__(self, name: str) -> Atom:
-        return Atom(snake_case(name))
+        return Atom(name)
 
 
 atoms = _Atoms()

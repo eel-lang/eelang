@@ -13,3 +13,11 @@ gleam/
 *.egg-info/
 _build/
 .jupyter-runtime/
+# temp directories of the compiler, the REPL, the debugger and the tests: they land
+# in the current directory when the system temp directory is not writable
+eel-compile-*/
+eel-pp-*/
+eel-rt-*/
+eel-cells-*/
+eel-run-*/
+pytest-of-*/

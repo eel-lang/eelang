@@ -114,6 +114,57 @@ def test_build_and_run(tmp_path):
     assert cli("build", str(project), "--force", "--no-daemon").returncode == 0
 
 
+@needs_erl
+def test_run_reports_a_runtime_error_and_leaves_no_crash_dump(tmp_path):
+    """A failing function ends `eel run` with a message and exit code 1: no Erlang
+    "Runtime terminating" banner, no `erl_crash.dump` in the current directory."""
+    import os
+    import subprocess
+    import sys
+
+    project = tmp_path / "app"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "m.eel").write_text(
+        "def boom():\n"
+        "    x = 10.0 ** 400\n"
+        '    print(x)\n'
+        "    x\n"
+        "\n"
+        "def bye():\n"
+        "    exit(1)\n"
+    )
+    cli_build(project)
+    here = tmp_path / "cwd"
+    here.mkdir()
+    environ = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(ROOT)] + [os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else []),
+    )
+
+    def run(function):
+        return subprocess.run(
+            [sys.executable, "-m", "eel", "run", str(project), "m", function, *BUILD_FLAGS],
+            cwd=here, env=environ, capture_output=True, text=True,
+        )
+
+    failed = run("boom")
+    assert failed.returncode == 1
+    assert failed.stdout == ""
+    assert failed.stderr.startswith("eel: runtime error: {error,badarith}")
+    # where the error passed last in the module that was run
+    assert " in m:boom/0 (" in failed.stderr
+    assert failed.stderr.rstrip().endswith("m.eel:2)")
+    assert "Runtime terminating" not in failed.stderr
+    assert "erl_crash" not in failed.stderr
+    assert list(here.iterdir()) == []
+
+    exited = run("bye")
+    assert (exited.returncode, exited.stdout, exited.stderr) == (
+        1, "", "eel: runtime error: {exit,1}\n",
+    )
+    assert list(here.iterdir()) == []
+
+
 def test_build_errors(tmp_path):
     out = cli("build", str(tmp_path / "missing"), check=False)
     assert out.returncode == 1

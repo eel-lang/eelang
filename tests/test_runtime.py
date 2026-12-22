@@ -1,7 +1,8 @@
-"""EUnit tables for the runtime (`eel_rt/src/eel_rt.erl`)."""
+"""EUnit tables and cross-language checks for the runtime (`eel_rt/src/eel_rt.erl`)."""
 
 from __future__ import annotations
 
+import itertools
 import os
 import pathlib
 import subprocess
@@ -21,13 +22,13 @@ ERLC = (
     else None
 )
 
-needs_erl = pytest.mark.skipif(
+needs_erlc = pytest.mark.skipif(
     not (ERL and ERLC and pathlib.Path(ERLC).exists()),
     reason="erl and erlc are not found",
 )
 
 
-@needs_erl
+@needs_erlc
 def test_runtime_unit_tables(tmp_path):
     for source in (RUNTIME, EUNIT):
         subprocess.run(
@@ -40,3 +41,67 @@ def test_runtime_unit_tables(tmp_path):
         capture_output=True, text=True,
     )
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+@needs_erlc
+def test_atom_spellings_decode_back_to_the_atom(tmp_path):
+    """`repr_atom/1` re-spells a snake_case atom as a capitalized Eel name.
+
+    The runtime carries its own copy of the snake_case rule (`snake_case_chars/1`) and
+    trusts it to accept only a spelling that decodes back to the atom.  This pins that
+    copy to the compiler's rule (`frontend.snake_case`): over a corpus of names, every
+    spelling the runtime chooses must be an Eel name that snake_case turns back into
+    the very atom.
+    """
+    from eel.frontend import snake_case
+
+    subprocess.run(
+        [ERLC, "-o", str(tmp_path), str(RUNTIME)],
+        check=True, capture_output=True, text=True,
+    )
+    words = [
+        "a", "b", "ab", "a1", "x2", "ok", "my", "err", "http", "server", "io", "error",
+        "id", "db", "xml", "url", "ipv", "v6", "user", "name", "привет", "мир",
+    ]
+    names = set()
+    for size in (1, 2, 3):
+        for combination in itertools.product(words, repeat=size):
+            capitalized = "".join(w[:1].upper() + w[1:] for w in combination)
+            if not capitalized[0].isalpha():
+                continue
+            names.add(capitalized)
+            names.add("_".join(w.upper() for w in combination))
+    atoms = sorted({snake_case(name) for name in names})
+    assert len(atoms) > 1000
+
+    atoms_file = tmp_path / "atoms.txt"
+    atoms_file.write_text("".join(atom + "\n" for atom in atoms), encoding="utf-8")
+    spellings_file = tmp_path / "spellings.txt"
+    script = (
+        '{ok, Bin} = file:read_file("' + atoms_file.as_posix() + '"), '
+        "Lines = binary:split(Bin, <<\"\\n\">>, [global, trim_all]), "
+        "ok = file:write_file(\"" + spellings_file.as_posix() + "\", "
+        "[[eel_rt:repr(binary_to_atom(L, utf8)), $\\n] || <<L/binary>> <- Lines]), "
+        "halt()."
+    )
+    out = subprocess.run(
+        [ERL, "-noshell", "-pa", str(tmp_path), "-eval", script],
+        capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    spellings = spellings_file.read_text(encoding="utf-8").split("\n")
+    assert spellings[-1] == ""
+    assert len(spellings) - 1 == len(atoms)
+
+    # an atom without an Eel spelling is shown in Erlang syntax, never as a wrong name
+    wrong = [
+        (atom, spelling)
+        for atom, spelling in zip(atoms, spellings)
+        if not spelling[:1].isupper() or snake_case(spelling) != atom
+    ]
+    assert wrong == []
+    # the documented shapes: CamelCase, a kept underscore, a non-ASCII atom
+    assert spellings[atoms.index("http_server")] == "HttpServer"
+    assert spellings[atoms.index("my_error")] == "MyError"
+    assert spellings[atoms.index("a_b")] == "A_B"
+    assert spellings[atoms.index("привет_мир")] == "Привет_Мир"

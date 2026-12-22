@@ -129,19 +129,22 @@ private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute"
 private const val EXCEPT_HINT =
     "except expects an error kind atom (e.g. Badarith, Error) or a tuple of error kinds"
 
-private class Scope(val parent: Scope?) {
+private class Scope(val parent: Scope?, val isCellBody: Boolean = false) {
     val bound = mutableSetOf<String>()
     val maybe = mutableSetOf<String>()
     val funArities = mutableMapOf<String, Int>()
     /** The own name of a decorated local `def`; a read of it in the body is recursion. */
     var decoratedOwnName: String? = null
+    /** That `def` is a top-level function of a cell: its message says so, not "local". */
+    var ownDefIsCellLevel: Boolean = false
 
     fun copy(): Scope {
-        val other = Scope(parent)
+        val other = Scope(parent, isCellBody)
         other.bound.addAll(bound)
         other.maybe.addAll(maybe)
         other.funArities.putAll(funArities)
         other.decoratedOwnName = decoratedOwnName
+        other.ownDefIsCellLevel = ownDefIsCellLevel
         return other
     }
 }
@@ -370,7 +373,8 @@ private class EelAnalyzer(private val file: PyFile) {
             val own = exports[index]
             val ownImports = cellImports[index]
             val ownNames = own.bound + ownImports.keys
-            val scope = Scope(null)
+            // a `def` directly in this scope is a cell-level function, not a local one
+            val scope = Scope(null, isCellBody = true)
             for (name in allBound) if (name !in ownNames) scope.bound += name
             for ((name, arity) in arities) if (name !in ownNames) scope.funArities[name] = arity
 
@@ -493,7 +497,10 @@ private class EelAnalyzer(private val file: PyFile) {
         if (ownName != null) {
             scope.bound.add(ownName)
             scope.funArities[ownName] = functionArity(function)
-            if (decorated) scope.decoratedOwnName = ownName
+            if (decorated) {
+                scope.decoratedOwnName = ownName
+                scope.ownDefIsCellLevel = parent?.isCellBody == true
+            }
         }
         analyzeBlock(function.statementList?.statements?.toList().orEmpty(), scope, tail = true)
     }
@@ -2062,12 +2069,16 @@ private class EelAnalyzer(private val file: PyFile) {
     }
 
     private fun rejectDecoratedLocalRecursion(scope: Scope, name: String, target: PsiElement) {
-        if (scope.decoratedOwnName == name) {
-            report(
-                target,
-                "decorated local function cannot be recursive — recursion would bypass its decorators",
-            )
-        }
+        if (scope.decoratedOwnName != name) return
+        report(
+            target,
+            if (scope.ownDefIsCellLevel) {
+                "a decorated function cannot be recursive in a cell — recursion would " +
+                    "bypass its decorators; move it to a module"
+            } else {
+                "decorated local function cannot be recursive — recursion would bypass its decorators"
+            },
+        )
     }
 
     private fun variableExists(scope: Scope, name: String): String? {

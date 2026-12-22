@@ -14,15 +14,20 @@ import contextlib
 import importlib.util
 import io
 import json
+import logging
+import math
 import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import threading
 
 from . import __version__
 from .errors import EelError
+
+#: How long a kernel process waits for a lazily saved cell by default (see
+#: `Runner.save_wait`).
+DEFAULT_SAVE_WAIT = 20.0
 
 
 class Runner:
@@ -56,16 +61,20 @@ class Runner:
         self.execution_count = 0
 
     def run(self, code: str, cell_id: str | None = None, *,
-            execution_count: int | None = None) -> tuple[str, str, str]:
-        return self._run(code, cell_id, execution_count, debug=None)
+            execution_count: int | None = None,
+            save_wait: float | None = None) -> tuple[str, str, str]:
+        """Run one cell; ``save_wait`` (seconds) overrides `self.save_wait` for this call."""
+        return self._run(code, cell_id, execution_count, debug=None, save_wait=save_wait)
 
     def run_debug(
         self, code: str, cell, bridge, cell_id: str | None = None, *,
-        execution_count: int | None = None,
+        execution_count: int | None = None, save_wait: float | None = None,
     ) -> tuple[str, str, str]:
         """The debug path: compile the cell into a fresh module (its module loads),
         apply the breakpoint the debugger recorded for it, then run it."""
-        return self._run(code, cell_id, execution_count, debug=(cell, bridge))
+        return self._run(
+            code, cell_id, execution_count, debug=(cell, bridge), save_wait=save_wait
+        )
 
     def _number(self, execution_count: int | None) -> int:
         if execution_count is None:
@@ -75,13 +84,15 @@ class Runner:
         return execution_count
 
     def _run(self, code: str, cell_id: str | None, execution_count: int | None,
-             debug) -> tuple[str, str, str]:
+             debug, save_wait: float | None) -> tuple[str, str, str]:
         from .session import error_text
 
         number = self._number(execution_count)
+        if save_wait is None:
+            save_wait = self.save_wait
         try:
             prepared = self.session.prepare(
-                code, cell_id, number, save_wait=self.save_wait,
+                code, cell_id, number, save_wait=save_wait,
                 on_wait=self.on_save_wait,
             )
         except EelError as exc:
@@ -181,14 +192,23 @@ def _save_wait_seconds() -> float:
     cells.  A non-silent execution therefore waits up to this many seconds for the
     exact code to appear in the saved notebook (PyCharm's idle autosave normally does
     that within seconds).  ``EEL_SAVE_WAIT`` overrides the default; 0 disables the wait.
+    A value that is not a finite number of seconds falls back to the default: `inf`
+    would wait forever and `nan` would turn the wait off without a word.
     """
     raw = os.environ.get("EEL_SAVE_WAIT")
     if raw is None:
-        return 20.0
+        return DEFAULT_SAVE_WAIT
     try:
-        return max(0.0, float(raw))
+        seconds = float(raw)
     except ValueError:
-        return 20.0
+        seconds = math.nan
+    if not math.isfinite(seconds):
+        logging.getLogger(__name__).warning(
+            "EEL_SAVE_WAIT=%r is not a finite number of seconds; "
+            "waiting up to %.0f s for a save", raw, DEFAULT_SAVE_WAIT,
+        )
+        return DEFAULT_SAVE_WAIT
+    return max(0.0, seconds)
 
 
 def _kernel_class():
@@ -299,28 +319,25 @@ def _kernel_class():
                     "payload": [], "user_expressions": {}}
 
         def _run_cell(self, code, cell_id, *, save_wait=None):
-            """The cell's (status, printed, value), by the plain or the debug path."""
+            """The cell's (status, printed, value), by the plain or the debug path.
+
+            ``save_wait=None`` leaves the runner's own grace period in place; a silent
+            helper cell passes 0.
+            """
             cell = self.debug_bridge.cell_for(code)
             self.debug_bridge._log(
                 f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
                 f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
             )
-            change_wait = save_wait is not None and hasattr(self.runner, "save_wait")
-            previous_wait = getattr(self.runner, "save_wait", None)
-            if change_wait:
-                self.runner.save_wait = save_wait
-            try:
-                if cell is not None:
-                    return self.runner.run_debug(
-                        code, cell, self.debug_bridge, cell_id=cell_id,
-                        execution_count=self.execution_count,
-                    )
-                return self.runner.run(
-                    code, cell_id=cell_id, execution_count=self.execution_count
+            if cell is not None:
+                return self.runner.run_debug(
+                    code, cell, self.debug_bridge, cell_id=cell_id,
+                    execution_count=self.execution_count, save_wait=save_wait,
                 )
-            finally:
-                if change_wait:
-                    self.runner.save_wait = previous_wait
+            return self.runner.run(
+                code, cell_id=cell_id, execution_count=self.execution_count,
+                save_wait=save_wait,
+            )
 
         async def do_debug_request(self, msg):
             """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.
@@ -453,9 +470,7 @@ def kernelspec_problems(installed: pathlib.Path, prefix: str | None = None) -> l
         detail = (result.stderr or result.stdout).strip()
         return [
             f"`jupyter kernelspec list` failed (exit {result.returncode}): {detail}",
-            "Jupyter will not see the kernel. If the message above mentions a broken "
-            "launcher or trampoline, reinstall jupyter_core and jupyter_client in this "
-            "environment (for example: uv pip install --reinstall jupyter-core jupyter-client).",
+            _jupyter_failure_hint(command[0], detail),
         ]
     try:
         listing = json.loads(result.stdout)
@@ -474,18 +489,82 @@ def kernelspec_problems(installed: pathlib.Path, prefix: str | None = None) -> l
     return []
 
 
-def kernelspec_warnings() -> list[str]:
-    """Environment issues that commonly make a valid kernelspec unusable in a frontend."""
-    warnings: list[str] = []
+def _jupyter_failure_hint(python: str, detail: str) -> str:
+    """What to do when the target environment's ``jupyter`` command did not run.
+
+    An environment without Jupyter needs it installed; only a Jupyter that is there but
+    cannot start is a broken launcher.
+    """
+    if "no module named jupyter" in detail.lower():
+        return (
+            "Jupyter is not installed in that environment, so no Jupyter server started "
+            f"from it will see the kernel. Install it there, for example: {python} -m pip "
+            "install jupyterlab"
+        )
+    return (
+        "Jupyter will not see the kernel. If the message above mentions a broken "
+        "launcher or trampoline, reinstall jupyter_core and jupyter_client in this "
+        "environment (for example: uv pip install --reinstall jupyter-core jupyter-client)."
+    )
+
+
+def _same_interpreter(one: str, other: str) -> bool:
+    left = os.path.normcase(os.path.abspath(one))
+    right = os.path.normcase(os.path.abspath(other))
+    return left == right
+
+
+def _jupyterlab_installed(prefix: str | None) -> bool | None:
+    """Whether JupyterLab is in the environment a Jupyter server is started from.
+
+    That is the environment ``prefix`` names, not the one eel is installed into.  The
+    answer is None when the environment cannot tell.
+    """
+    python = _jupyter_python(prefix)
+    question = "import importlib.util; print(importlib.util.find_spec('jupyterlab') is not None)"
+    if _same_interpreter(python, sys.executable):
+        try:
+            return importlib.util.find_spec("jupyterlab") is not None
+        except (ImportError, ValueError):
+            return None
     try:
-        if importlib.util.find_spec("jupyterlab") is None:
-            warnings.append(
-                "jupyterlab is not installed in this environment; PyCharm's IDE-Managed "
-                "Server ignores custom kernelspecs in IPyKernel mode. Install jupyterlab "
-                "and choose JupyterLab as the server execution mode."
+        result = subprocess.run(
+            [python, "-c", question],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    answer = result.stdout.strip()
+    if result.returncode != 0 or answer not in ("True", "False"):
+        return None
+    return answer == "True"
+
+
+def _in_jetbrains_ide() -> bool:
+    """Whether this command runs inside a JetBrains IDE (its terminal, a run configuration)."""
+    if os.environ.get("PYCHARM_HOSTED") or os.environ.get("IDEA_INITIAL_DIRECTORY"):
+        return True
+    return "JetBrains" in os.environ.get("TERMINAL_EMULATOR", "")
+
+
+def kernelspec_warnings(prefix: str | None = None) -> list[str]:
+    """Environment issues that commonly make a valid kernelspec unusable in a frontend.
+
+    Nothing is installed or created here: the checks only look.
+    """
+    warnings: list[str] = []
+    if _jupyterlab_installed(prefix) is False:
+        where = "this environment" if prefix is None else repr(str(prefix))
+        advice = (
+            f"jupyterlab is not installed in {where}; a frontend that starts its own "
+            "Jupyter server from there (`jupyter lab`, PyCharm's managed server) needs it"
+        )
+        if _in_jetbrains_ide():
+            advice += (
+                ". In PyCharm the IDE-Managed Server must use the JupyterLab execution "
+                "mode: IPyKernel mode ignores custom kernelspecs"
             )
-    except (ImportError, ValueError):
-        pass
+        warnings.append(advice)
     try:
         from jupyter_core.paths import jupyter_runtime_dir
 
@@ -493,13 +572,14 @@ def kernelspec_warnings() -> list[str]:
     except (ImportError, OSError) as exc:
         warnings.append(f"cannot determine the Jupyter runtime directory ({exc})")
         return warnings
-    try:
-        runtime.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=runtime, prefix=".eel-install-check-"):
-            pass
-    except OSError as exc:
+    # a missing directory is created by Jupyter itself: what matters is whether the
+    # nearest existing one lets it
+    existing = runtime
+    while not existing.exists():
+        existing = existing.parent
+    if not os.access(existing, os.W_OK):
         warnings.append(
-            f"the Jupyter runtime directory {runtime} is not writable ({exc}); "
+            f"the Jupyter runtime directory {runtime} is not writable ({existing}); "
             "JupyterLab may fail to start. Point JUPYTER_RUNTIME_DIR at a writable directory."
         )
     return warnings

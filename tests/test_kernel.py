@@ -8,6 +8,7 @@ reads the saved `.ipynb` named by `EEL_NOTEBOOK` (or by the launcher's explicit 
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 import pytest
@@ -134,6 +135,30 @@ def test_values_display_in_python_repr(tmp_path, start_runner):
     assert run_cell(runner, nb, "f")[2] == ""
 
 
+@needs_erl
+def test_print_shows_the_same_text_as_the_cell_result(tmp_path, start_runner):
+    """`print(x)` and `f"{x}"` show a value exactly as the cell result does, as in
+    Python: only a string by itself is shown without quotes."""
+    nb = _notebook(
+        tmp_path,
+        ("a", "Ok"),
+        ("b", '(Ok, "a")'),
+        ("c", '{"a": 1}'),
+        ("d", "[1, 'a', True, None]"),
+        ("p", 'print(Ok)\nprint((Ok, "a"))\nprint({"a": 1})\n'
+              "print([1, 'a', True, None])\nprint(\"hello\")"),
+        ("f", "f\"{(Ok, 'a')}\""),
+    )
+    runner = start_runner(nb)
+    shown = [run_cell(runner, nb, cell)[2] for cell in "abcd"]
+    assert shown == ["Ok", "(Ok, 'a')", "{'a': 1}", "[1, 'a', True, None]"]
+    status, printed, value = run_cell(runner, nb, "p")
+    assert (status, value) == ("ok", "")
+    assert printed == "\n".join(shown + ["hello"]) + "\n"
+    # an f-string field shows the same text; the resulting string is itself quoted
+    assert run_cell(runner, nb, "f")[2] == "\"(Ok, 'a')\""
+
+
 def test_the_kernel_declares_python_as_its_language():
     ipykernel = pytest.importorskip("ipykernel")
     assert ipykernel is not None
@@ -165,7 +190,7 @@ def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
     kernel.iopub_socket = None
     kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
 
-    def broken_run(code, cell_id=None, *, execution_count=None):
+    def broken_run(code, cell_id=None, *, execution_count=None, save_wait=None):
         raise RuntimeError("repl process exited")
 
     kernel.runner = SimpleNamespace(run=broken_run)
@@ -178,7 +203,7 @@ def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
 
     # the kernel itself is alive: the next cell goes the usual way
     kernel.runner = SimpleNamespace(
-        run=lambda code, cell_id=None, *, execution_count=None: ("ok", "", "2")
+        run=lambda code, cell_id=None, *, execution_count=None, save_wait=None: ("ok", "", "2")
     )
     sent.clear()
     assert kernel.do_execute("1 + 1", silent=False) == {
@@ -204,7 +229,7 @@ def test_the_kernel_passes_its_execution_number_to_the_runner():
     kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
     seen = []
 
-    def run(code, cell_id=None, *, execution_count=None):
+    def run(code, cell_id=None, *, execution_count=None, save_wait=None):
         seen.append(execution_count)
         return "ok", "", "2"
 
@@ -348,13 +373,25 @@ def test_runner_save_wait_does_not_guess_a_target(tmp_path):
         assert status == "error"
         assert "cannot identify the executed cell" in value
         assert time.monotonic() - started >= 0.04
+        # the notice went to a stream; the error that stays in the notebook tells of the wait
+        assert "after waiting 0 s for the notebook to be saved" in value
         assert runner.session.names == set()
+
+        # without a grace period there was no wait to speak of
+        runner.save_wait = 0.0
+        _status, _printed, value = runner.run("never_saved = 1")
+        assert "after waiting" not in value
     finally:
         runner.close()
 
 
 def test_silent_helper_cells_do_not_wait_for_a_save():
-    """PyCharm's variable-view helpers are not notebook cells and must not be stalled."""
+    """PyCharm's variable-view helpers are not notebook cells and must not be stalled.
+
+    The wait is an argument of the call (both the plain and the debug path), not a
+    setting of the runner that the kernel would change for a while: the runner's own
+    grace period stays what it was.
+    """
     pytest.importorskip("ipykernel")
     import logging
     from types import SimpleNamespace
@@ -368,26 +405,97 @@ def test_silent_helper_cells_do_not_wait_for_a_save():
     kernel.log.disabled = True
     kernel.send_response = lambda socket, kind, content: None
     kernel.iopub_socket = None
-    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
 
     class FakeRunner:
         save_wait = 30.0
 
-        def __init__(self):
+        def __init__(self, cell):
             self.seen = []
+            self.cell = cell
 
-        def run(self, code, cell_id=None, *, execution_count=None):
-            self.seen.append(self.save_wait)
+        def run(self, code, cell_id=None, *, execution_count=None, save_wait=None):
+            self.seen.append(("plain", save_wait))
             return "ok", "", ""
 
-    runner = FakeRunner()
-    kernel.runner = runner
-    assert kernel.do_execute("helper()", silent=True)["status"] == "ok"
-    assert runner.seen == [0.0]
-    assert runner.save_wait == 30.0
-    assert kernel.do_execute("1 + 1", silent=False)["status"] == "ok"
-    assert runner.seen == [0.0, 30.0]
-    assert runner.save_wait == 30.0
+        def run_debug(self, code, cell, bridge, cell_id=None, *, execution_count=None,
+                      save_wait=None):
+            self.seen.append(("debug", save_wait))
+            return "ok", "", ""
+
+    def bridge_of(runner):
+        return SimpleNamespace(
+            cell_for=lambda code: runner.cell, _log=lambda text: None
+        )
+
+    for path, cell in (("plain", None), ("debug", "a cell")):
+        runner = FakeRunner(cell)
+        kernel.debug_bridge = bridge_of(runner)
+        kernel.runner = runner
+        assert kernel.do_execute("helper()", silent=True)["status"] == "ok"
+        assert runner.seen == [(path, 0.0)]
+        assert kernel.do_execute("1 + 1", silent=False)["status"] == "ok"
+        # None: the runner decides with its own setting
+        assert runner.seen == [(path, 0.0), (path, None)]
+        assert runner.save_wait == 30.0
+
+
+@needs_erl
+def test_a_call_may_pass_its_own_save_wait(tmp_path):
+    """`save_wait` of the call overrides the runner's setting for that one cell only."""
+    import threading
+    import time
+
+    from eel.kernel import Runner
+
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"), ("reader", "x + 1"))
+    runner = Runner(notebook=str(nb.path))  # no wait of its own
+    try:
+        def save_edited_cell():
+            time.sleep(0.1)
+            nb.put("a", "x = 41")
+
+        saver = threading.Thread(target=save_edited_cell)
+        saver.start()
+        try:
+            assert runner.run("x = 41", save_wait=5.0) == ("ok", "", "41")
+        finally:
+            saver.join(5)
+        # without the argument the runner does not wait: an unsaved cell fails at once
+        saver = threading.Thread(target=save_edited_cell)
+        saver.start()
+        try:
+            assert runner.run("x = 42")[0] == "error"
+        finally:
+            saver.join(5)
+        assert runner.save_wait == 0.0
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("raw, expected, reported", [
+    (None, 20.0, False),
+    ("0", 0.0, False),
+    ("3.5", 3.5, False),
+    ("-1", 0.0, False),
+    ("inf", 20.0, True),       # would wait forever
+    ("nan", 20.0, True),       # would turn the wait off without a word
+    ("1e999", 20.0, True),     # parses as inf
+    ("abc", 20.0, True),
+])
+def test_the_save_wait_setting_must_be_a_finite_number(monkeypatch, caplog, raw, expected, reported):
+    import logging
+
+    from eel.kernel import _save_wait_seconds
+
+    if raw is None:
+        monkeypatch.delenv("EEL_SAVE_WAIT", raising=False)
+    else:
+        monkeypatch.setenv("EEL_SAVE_WAIT", raw)
+    with caplog.at_level(logging.WARNING, logger="eel.kernel"):
+        assert _save_wait_seconds() == expected
+    assert bool(caplog.records) is reported
+    if reported:
+        assert f"EEL_SAVE_WAIT={raw!r}" in caplog.text
 
 
 @needs_erl
@@ -450,6 +558,7 @@ def test_install_kernel_into_an_environment_puts_it_where_that_environment_reads
 
 
 def test_install_kernel_verifies_that_jupyter_sees_the_installed_kernel(tmp_path, capsys):
+    pytest.importorskip("jupyter_client")
     from eel.__main__ import main
 
     assert main(["install-kernel", "--prefix", str(tmp_path)]) == 0
@@ -479,6 +588,141 @@ def test_install_kernel_reports_broken_jupyter_launcher(tmp_path, monkeypatch, c
     assert "uv trampoline failed to canonicalize script path" in captured.err
     assert "jupyter kernelspec list" in captured.err
     assert commands[0][1:] == ["-m", "jupyter", "kernelspec", "list", "--json"]
+    assert "broken launcher or trampoline" in captured.err
+
+
+def test_install_kernel_tells_an_environment_without_jupyter_apart(
+    tmp_path, monkeypatch, capsys
+):
+    """No Jupyter in the target environment is not a broken launcher: the advice is
+    to install it there, not to reinstall what is not present."""
+    from types import SimpleNamespace
+
+    from eel import kernel
+    from eel.__main__ import main
+
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    seen = []
+
+    def no_jupyter(command, **kwargs):
+        seen.append(command)
+        return SimpleNamespace(
+            returncode=1, stdout="",
+            stderr=f"{python}: No module named jupyter\n",
+        )
+
+    monkeypatch.setattr(kernel.subprocess, "run", no_jupyter)
+    prefix = tmp_path / "venv"
+    assert main(["install-kernel", "--prefix", str(prefix)]) == 1
+    captured = capsys.readouterr()
+    assert f"`jupyter kernelspec list` failed (exit 1)" in captured.err
+    assert "Jupyter is not installed in that environment" in captured.err
+    assert f"{python} -m pip install jupyterlab" in captured.err
+    assert "trampoline" not in captured.err
+    # the command that failed is the target environment's own `jupyter`
+    assert seen[0][0] == str(python)
+
+
+def _fake_jupyter(monkeypatch, prefix, jupyterlab):
+    """A target environment with its own interpreter that answers the JupyterLab
+    question with `jupyterlab` and lists the kernelspec just installed."""
+    from types import SimpleNamespace
+
+    from eel import kernel
+
+    python = prefix / "bin" / "python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("", encoding="utf-8")
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(command)
+        if "-c" in command:
+            return SimpleNamespace(returncode=0, stdout=f"{jupyterlab}\n", stderr="")
+        listing = {
+            "kernelspecs": {"eel": {
+                "resource_dir": str(prefix / "share" / "jupyter" / "kernels" / "eel"),
+            }},
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(listing), stderr="")
+
+    monkeypatch.setattr(kernel.subprocess, "run", run)
+    return python, seen
+
+
+def test_install_kernel_looks_for_jupyterlab_in_the_target_environment(
+    tmp_path, monkeypatch, capsys
+):
+    from eel.__main__ import main
+
+    prefix = tmp_path / "venv"
+    python, seen = _fake_jupyter(monkeypatch, prefix, jupyterlab=False)
+    assert main(["install-kernel", "--prefix", str(prefix)]) == 0
+    captured = capsys.readouterr()
+    assert "jupyterlab is not installed in" in captured.err
+    assert f"jupyterlab is not installed in {str(prefix)!r}" in captured.err
+    # asked of the environment's interpreter, not of the one running eel
+    probe = [command for command in seen if command[1:2] == ["-c"]]
+    assert len(probe) == 1 and probe[0][0] == str(python)
+    assert "find_spec('jupyterlab')" in probe[0][2]
+    # the IDE-specific advice is not given outside a JetBrains IDE
+    assert "IDE-Managed Server" not in captured.err
+
+    # the same environment with JupyterLab: nothing to say
+    python, _seen = _fake_jupyter(monkeypatch, tmp_path / "other", jupyterlab=True)
+    assert main(["install-kernel", "--prefix", str(tmp_path / "other")]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_the_pycharm_advice_is_given_inside_a_jetbrains_ide_only(tmp_path, monkeypatch, capsys):
+    from eel.__main__ import main
+
+    prefix = tmp_path / "venv"
+    _fake_jupyter(monkeypatch, prefix, jupyterlab=False)
+    for name in ("PYCHARM_HOSTED", "TERMINAL_EMULATOR", "IDEA_INITIAL_DIRECTORY"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert main(["install-kernel", "--prefix", str(prefix)]) == 0
+    assert "IDE-Managed Server" not in capsys.readouterr().err
+
+    monkeypatch.setenv("TERMINAL_EMULATOR", "JetBrains-JediTerm")
+    assert main(["install-kernel", "--prefix", str(prefix)]) == 0
+    err = capsys.readouterr().err
+    assert "IDE-Managed Server must use the JupyterLab execution mode" in err
+
+
+def test_install_kernel_creates_nothing_while_checking_the_runtime_dir(
+    tmp_path, monkeypatch, capsys
+):
+    from eel.__main__ import main
+
+    prefix = tmp_path / "venv"
+    _fake_jupyter(monkeypatch, prefix, jupyterlab=True)
+    runtime = tmp_path / "runtime" / "jupyter"
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(runtime))
+
+    assert main(["install-kernel", "--prefix", str(prefix)]) == 0
+    assert capsys.readouterr().err == ""
+    assert not runtime.exists()       # Jupyter creates it when it needs it
+
+    # a directory that exists but cannot be written is reported, and left alone
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(locked))
+    if os.access(locked, os.W_OK):    # root is allowed everything
+        locked.chmod(0o700)
+        return
+    try:
+        assert main(["install-kernel", "--prefix", str(prefix)]) == 0
+        err = capsys.readouterr().err
+        assert f"the Jupyter runtime directory {locked} is not writable" in err
+        assert "JUPYTER_RUNTIME_DIR" in err
+        assert list(locked.iterdir()) == []
+    finally:
+        locked.chmod(0o700)
 
 
 def test_install_kernel_reports_a_shadowing_eel_kernelspec(tmp_path, monkeypatch, capsys):

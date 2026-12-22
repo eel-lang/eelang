@@ -142,6 +142,39 @@ class EelNotebookTest : BasePlatformTestCase() {
         assertEquals(listOf("name 'z' is not defined"), annotatorMessages(python))
     }
 
+    fun test_a_decorated_recursive_cell_def_is_reported_as_a_cell_function() {
+        // the compiler rejects it with this message: a cell-level def is a local one,
+        // but the user wrote a cell function, so the message says where to move it
+        val python = pythonViewOf(
+            twoCellNotebook(
+                "def dec(f):\\n    f\\n",
+                "@dec\\ndef fact(n):\\n    fact(n - 1)\\n",
+            ),
+        )
+        assertEquals(
+            listOf(
+                "a decorated function cannot be recursive in a cell — recursion would " +
+                    "bypass its decorators; move it to a module",
+            ),
+            annotatorMessages(python),
+        )
+    }
+
+    fun test_a_decorated_recursive_def_inside_a_cell_function_keeps_the_local_message() {
+        val python = pythonViewOf(
+            twoCellNotebook(
+                "def dec(f):\\n    f\\n",
+                "def outer():\\n    @dec\\n    def fact(n):\\n        fact(n - 1)\\n    0\\n",
+            ),
+        )
+        assertEquals(
+            listOf(
+                "decorated local function cannot be recursive — recursion would bypass its decorators",
+            ),
+            annotatorMessages(python),
+        )
+    }
+
     // ---- helpers -------------------------------------------------------------------------------
 
     private fun notebookJson(kernel: String, code: String): String =

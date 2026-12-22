@@ -15,8 +15,9 @@
   hierarchical and relative imports are errors, module names and import aliases are validated
 - function values only with explicit arity (`f/N`, `Lists.map/N`, `map/N`); module functions
   overload by arity; decorators on top-level and local `def`s, checked for arity and existence;
-  a decorated local `def` cannot be recursive (recursion would bypass its decorators), while
-  a recursive decorated module-level `def` is allowed
+  a decorated local `def` cannot be recursive (recursion would bypass its decorators), a `def`
+  at the top level of a notebook cell included (its message suggests moving the function to a
+  module), while a recursive decorated module-level `def` is allowed
 - single-binding names and all-paths checking (`unsafe variable`), pattern rules, comprehension
   target freshness, reserved names, and imported-name collisions
 - `match`/`case`: a single plain branch needs `=`, type and or-patterns are allowed, duplicate
@@ -31,6 +32,8 @@
   Python; cell analysis is position-independent and approximates the executed workspace
   with the union of all cells' definitely-bound declarations; a cell's own declarations
   are fresh, and duplicate declarations in different cells are execution-time ownership
-  conflicts rather than static language errors
+  conflicts rather than static language errors; only the last successfully executed cell
+  can be re-executed with its names, while earlier cells are frozen until a kernel
+  restart
 - executing a cell of an eel notebook saves the document first, so the kernel can identify
   an edited cell by its source without waiting for PyCharm's lazy autosave

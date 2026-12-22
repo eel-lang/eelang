@@ -1,4 +1,5 @@
-"""f-strings: interpolation with ``str``; no format specifiers or conversions."""
+"""f-strings: interpolation with ``str`` (as in Python: a string as it is, any other
+value as ``repr`` shows it); no format specifiers or conversions."""
 
 from __future__ import annotations
 
@@ -18,11 +19,13 @@ def values(x):
     (f"привет, {name}!" == "привет, мир!",
      f"{1 + 2}" == "3",
      f"{True}-{False}-{None}" == "True-False-None",
-     f"{Ok}" == "ok",
+     f"{Ok}" == "Ok",
      f"{x}" == "7",
      f"{[1, 2]}" == "[1, 2]",
+     f"{[1, 'a']}" == "[1, 'a']",
      f"{(1, 2)}" == "(1, 2)",
-     f"{d}" == "{a: 1}",
+     f"{(Ok, 'a')}" == "(Ok, 'a')",
+     f"{d}" == "{'a': 1}",
      f"a{x}b" == "a7b")
 
 def literals():
@@ -41,7 +44,7 @@ def nested(x):
     assert run_module(src, [
         "m:values(7)", "m:literals()", "m:assigned(7)", "m:nested(7)",
     ]) == [
-        "{true,true,true,true,true,true,true,true,true}",
+        "{true,true,true,true,true,true,true,true,true,true,true}",
         "{true,true,true,true,true,true}",
         "true",
         "{true,true}",
