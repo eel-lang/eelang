@@ -44,7 +44,7 @@ _STR_METHODS = {
     ("to_atom", 0),
 }
 _LIST_METHODS = {
-    ("map", 1), ("count", 1), ("filter", 1),
+    ("count", 1), ("filter", 1),
     ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
     ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0),
 }
@@ -52,7 +52,7 @@ _MAP_METHODS = {
     ("keys", 0), ("values", 0), ("items", 0), ("get", 1), ("get", 2),
 }
 _TUPLE_METHODS = {
-    ("count", 1), ("map", 1), ("index", 1), ("reverse", 0), ("sort", 0),
+    ("count", 1), ("index", 1), ("reverse", 0), ("sort", 0),
     ("sort_desc", 0),
 }
 _PID_METHODS = {
@@ -1511,6 +1511,16 @@ class Analyzer:
             if not 1 <= arity <= 3:
                 raise EelError(
                     f"range takes one to three arguments, got {arity}", line
+                )
+        elif name == "map":
+            if arity != 2:
+                raise EelError(
+                    f"map takes exactly two arguments, got {arity}", line
+                )
+        elif name == "reduce":
+            if arity not in (2, 3):
+                raise EelError(
+                    f"reduce takes two or three arguments, got {arity}", line
                 )
 
     # --- guards ---

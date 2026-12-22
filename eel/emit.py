@@ -1005,6 +1005,10 @@ class Emitter:
             return remote_call(line, "eel_rt", "enumerate", [start, args[0]])
         if name == "len":
             return remote_call(line, "eel_rt", "length", args)
+        if name == "map":
+            return remote_call(line, "eel_rt", "map", args)
+        if name == "reduce":
+            return remote_call(line, "eel_rt", "reduce", args)
         if name == "send":
             return remote_call(line, "erlang", "!", args)
         if name == "self":

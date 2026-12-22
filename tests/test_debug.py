@@ -252,8 +252,7 @@ def test_retarget_source_carries_breakpoints_and_remembers_the_version(bridge):
 
 def test_sources_are_reported_on_the_dump_cell_path(bridge, monkeypatch):
     """Every execution is a new module version with a source path of its own; the IDE
-    resolves a frame by the exact path `dumpCell` gave it and finds nothing otherwise
-    (REVIEW-DEBUGGING.md §6)."""
+    resolves a frame by the exact path `dumpCell` gave it and finds nothing otherwise."""
     stable = bridge.process_request(_msg("dumpCell", {"code": "x = 1"}))["body"]["sourcePath"]
     version = str(pathlib.Path(stable).with_name("eel_cell_2.eel"))
     bridge.retarget_source(stable, version)
@@ -453,8 +452,8 @@ def test_debug_smoke_happy_path(tmp_path):
 
 @pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
 def test_debug_frames_stay_on_the_dump_cell_path_across_executions(tmp_path):
-    """Every execution is a new module version (cells-spec.md §9), but the frame the IDE
-    resolves stays on the path `dumpCell` returned (REVIEW-DEBUGGING.md §6)."""
+    """Every execution is a new module version (spec.md §21), but the frame the IDE
+    resolves stays on the path `dumpCell` returned."""
     code = "x = 20\ny = 3\nprint(x + y)\nx * y\n"
     session = _DebugCellSession(tmp_path, code, line=3)
     try:

@@ -1,6 +1,6 @@
 """Notebook cells: the executed cells in the runtime are the source of truth.
 
-This module implements the model of `cells-spec.md`:
+This module implements the model of part II of `spec.md` (§13–§26):
 
 * the kernel keeps a record of every executed cell: its `cell_id`, the names its last
   successful execution declared (variables, functions, import aliases) and the Jupyter
@@ -23,7 +23,7 @@ This module implements the model of `cells-spec.md`:
   the kernel) does.
 
 The language itself (syntax, values, scopes, branches, functions, imports) is in
-`spec.md`; cells only add the ownership and freshness rules on top of it.
+part I of `spec.md`; cells only add the ownership and freshness rules on top of it.
 """
 
 from __future__ import annotations
@@ -394,7 +394,7 @@ class NotebookSession:
         self.numbers: dict[str, int] = {}
         #: The cell whose successful execution was the most recent one.  Only this cell
         #: may be executed again with its own declarations: every earlier cell is frozen
-        #: until the kernel is restarted (see cells-spec.md §1, §4).
+        #: until the kernel is restarted (see spec.md §13, §16).
         self.last: str | None = None
         self._scan_cache: dict[str, DeclarationScan | EelError] = {}
 

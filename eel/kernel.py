@@ -2,8 +2,7 @@
 
 A thin `ipykernel` subclass that declares its language as **python**: the front-ends pick
 Python highlighting, completion and the Python LSP from `language_info.name`, so a cell stays
-plain Python text, while execution goes through eel's compiler and the Erlang REPL
-(see specs/architecture.md, "REPL and notebook").
+plain Python text, while execution goes through eel's compiler and the Erlang REPL.
 
 Everything that is not Jupyter machinery lives in `Runner`, which the tests drive directly.
 """
@@ -39,7 +38,7 @@ class Runner:
     in eel display form ("" when there is nothing to show).
 
     `notebook` is the launcher's explicit path; `EEL_NOTEBOOK` has priority over it and
-    `JPY_SESSION_NAME` is the fallback (see `cells-spec.md` §3.1). The saved notebook
+    `JPY_SESSION_NAME` is the fallback (see `spec.md` §15.1). The saved notebook
     is read only when a cell has to be identified by its code: the frontend's `cellId`
     is enough to execute a cell that was not saved yet.
     """
@@ -263,7 +262,7 @@ def _kernel_class():
         def _sigint(self, _signum, _frame):
             # While the debugger holds the node frozen (a stop/pause is active) a stdin
             # interrupt never reaches the REPL and is applied late, after Resume, killing
-            # the cell (REVIEW-DEBUGGING.md §3.3). Resume the node first, then interrupt.
+            # the cell. Resume the node first, then interrupt.
             if self.debug_bridge.is_stopped():
                 threading.Thread(target=self.debug_bridge.interrupt_paused, daemon=True).start()
             else:
@@ -361,7 +360,7 @@ def _kernel_class():
 
         def do_shutdown(self, restart):
             # Terminate the debugger first: edb's death resumes the node, so the REPL can
-            # then be closed instead of timing out on a frozen node (REVIEW-DEBUGGING.md §3.2).
+            # then be closed instead of timing out on a frozen node.
             self.debug_bridge.terminate()
             self.runner.close()
             return {"status": "ok", "restart": restart}

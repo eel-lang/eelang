@@ -14,7 +14,7 @@ import com.jetbrains.python.psi.PyReferenceExpression
  * is not a reference to a variable, so it resolves to nothing.
  *
  * Cross-module resolution (`from a.b import f` → `src/a/b.eel`) is not implemented yet — it needs
- * a PyImportResolver (Stage 2 in HANDOFF.md) — so no test covers it here.
+ * a PyImportResolver — so no test covers it here.
  */
 class EelReferenceTest : BasePlatformTestCase() {
     private fun resolveAt(code: String): PsiElement? {

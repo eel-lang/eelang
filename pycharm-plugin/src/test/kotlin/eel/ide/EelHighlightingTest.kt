@@ -181,7 +181,7 @@ class EelHighlightingTest : BasePlatformTestCase() {
     fun test_valid_stdlib_methods() = checkValid(
         """
         def f(xs, d, s):
-            (xs.map(lambda x: x), xs.count(1), d.map(lambda k, v: v), d.keys(),
+            (map(lambda x: x, xs), xs.count(1), d.keys(),
              d.values(), d.items(), d.get("a"), d.get("a", 0), s.startswith("a"),
              s.endswith("b"), s.lower(), s.upper(), s.strip(), s.lstrip(), s.rstrip(),
              s.split(), s.split(","), s.join([s]), s.replace("a", "b"), s.splitlines(),
@@ -194,9 +194,9 @@ class EelHighlightingTest : BasePlatformTestCase() {
         def f(xs, d, s, p, a):
             (xs.filter(lambda x: x), xs.sort(), xs.sort(lambda x: x),
              xs.sort_desc(), xs.sort_desc(lambda x: x), xs.reverse(), xs.index(1),
-             xs.flatten(), xs.unique(), xs.map(lambda x: x),
+             xs.flatten(), xs.unique(), map(lambda x: x, xs),
              xs.count(1), d.get("k"), d.get("k", 0),
-             (1, 2).map(lambda x: x), (1, 2).index(1), (1, 2).reverse(),
+             (1, 2).index(1), (1, 2).reverse(),
              (1, 2).sort(), (1, 2).sort_desc(), (1, 2).count(1),
              s.find("a"), s.rfind("a"), s.partition(","), s.rpartition(","),
              s.split(","), s.rsplit(","), s.rsplit(), s.rsplit(",", 1),
@@ -599,6 +599,26 @@ class EelHighlightingTest : BasePlatformTestCase() {
             "def f():\n    g = repr\n    g",
         )
         assertMessage("builtin 'repr' is not a decorator", "@repr\ndef f():\n    1")
+    }
+
+    fun test_map_and_reduce_builtins() {
+        checkValid(
+            """
+            def f(xs):
+                (map(lambda x: x + 1, xs),
+                 reduce(lambda acc, x: acc + x, xs, 0))
+            """,
+        )
+        assertMessage("map takes exactly two arguments, got 1", "def f(xs):\n    map(xs)")
+        assertMessage("reduce takes two or three arguments, got 1", "def f(xs):\n    reduce(xs)")
+        assertMessage(
+            "builtin 'map' is not a value — wrap it in a lambda",
+            "def f():\n    g = map\n    g",
+        )
+        assertMessage(
+            "builtin 'reduce' is not a decorator",
+            "@reduce\ndef f():\n    1",
+        )
     }
 
     fun test_reserved_and_function_names() {

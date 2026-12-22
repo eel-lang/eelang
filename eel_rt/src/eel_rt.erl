@@ -1,4 +1,4 @@
-%% eel_rt — the runtime of the eel language (see specs/architecture.md, "eel_rt").
+%% eel_rt — the runtime of the eel language (see spec.md §4.1).
 %%
 %% One module for the module build and the REPL. It holds the operations whose
 %% semantics are Python's rather than Erlang's: truthiness, `+` over strings and
@@ -16,7 +16,7 @@
     truthy/1, add/2, merge/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
     not_/1,
-    iter/1, range/3, zip/2, enumerate/2, join/2,
+    iter/1, map/2, reduce/2, reduce/3, range/3, zip/2, enumerate/2, join/2,
     at/2, slice/4, length/1, contains/2, count/2,
     method/3,
     spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
@@ -146,6 +146,36 @@ enumerate(Start, L) -> erlang:error({bad_argument, enumerate, [Start, L]}).
 
 enum_([], _Index, Acc) -> lists:reverse(Acc);
 enum_([X | Xs], Index, Acc) -> enum_(Xs, Index + 1, [{Index, X} | Acc]).
+
+%% `map(F, XS)` and `reduce(F, XS[, Init])` are Python's functions over an
+%% iterable.  An eel function cannot be lazy, so `map` returns a list — the
+%% result of `list(map(F, XS))` in Python.  An iterable is a list, a tuple,
+%% a string (its characters) or a dict (its keys), like `iter/1`, with tuples
+%% added to match Python.  `reduce` calls `F(Acc, X)` left to right.
+map(Fun, Coll) ->
+    require_fun(map, Fun, 1),
+    lists:map(Fun, map_items(map, Coll)).
+
+reduce(Fun, Coll) ->
+    require_fun(reduce, Fun, 2),
+    case map_items(reduce, Coll) of
+        [] -> erlang:error({bad_argument, reduce, Coll});
+        [First | Rest] -> reduce_(Fun, First, Rest)
+    end.
+
+reduce(Fun, Coll, Init) ->
+    require_fun(reduce, Fun, 2),
+    lists:foldl(fun(X, Acc) -> Fun(Acc, X) end, Init, map_items(reduce, Coll)).
+
+reduce_(_Fun, Acc, []) -> Acc;
+reduce_(Fun, Acc, [X | Xs]) -> reduce_(Fun, Fun(Acc, X), Xs).
+
+map_items(_Method, M) when is_map(M) -> maps:keys(M);
+map_items(_Method, L) when is_list(L) -> L;
+map_items(_Method, T) when is_tuple(T) -> tuple_to_list(T);
+map_items(_Method, B) when is_binary(B) ->
+    [<<C/utf8>> || C <- unicode:characters_to_list(B)];
+map_items(Method, V) -> erlang:error({bad_argument, Method, V}).
 
 join(Sep, Parts) when is_binary(Sep), is_list(Parts) ->
     case [P || P <- Parts, not is_binary(P)] of
@@ -300,15 +330,6 @@ count_list([E | Rest], Y, N) ->
 %% All method calls go through this dispatcher, so the receiver is always
 %% checked after the arguments are evaluated in exactly the same way.
 
-method(map, Recv, [Fun]) when is_list(Recv) ->
-    require_fun(map, Fun, 1),
-    lists:map(Fun, Recv);
-method(map, Recv, [Fun]) when is_map(Recv) ->
-    require_fun(map, Fun, 2),
-    maps:map(Fun, Recv);
-method(map, Recv, [Fun]) when is_tuple(Recv) ->
-    require_fun(map, Fun, 1),
-    list_to_tuple(lists:map(Fun, tuple_to_list(Recv)));
 method(count, Recv, [Value]) when is_list(Recv); is_tuple(Recv) ->
     count(Recv, Value);
 method(join, Recv, [Arg]) when is_binary(Recv) -> join(Recv, Arg);

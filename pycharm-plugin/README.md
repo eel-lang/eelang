@@ -15,7 +15,7 @@ differently, and what eel does not have:
   relative imports are errors; module names are checked (`HttpServer` is canonical, `HTTPServer`
   and `lists` are not);
 - frozen function references: a function used as a value needs its arity — `f/1`,
-  `Lists.map/2`, `map/2`; a bare module/imported/builtin function name is an error. Module
+  `Lists.map/2`; a bare module/imported/builtin function name is an error. Module
   functions overload by arity (`f/1` and `f/2` can both exist);
 - one binding per name and all-paths checking: a name assigned in only some branches is
   `unsafe variable` when read, matched, captured or used in a guard afterwards; a rebind in
@@ -39,15 +39,16 @@ differently, and what eel does not have:
   no `**rest`, one trailing star only in a list pattern;
 - guards stay Erlang guards: calls, `in`, indexing, comprehensions, `a if c else b`, `%`, `//`,
   `**` and unary `+` are errors;
-- stdlib methods are a closed whitelist (`list`/`tuple`/`dict`/`str` methods such as `map`,
+- stdlib methods are a closed whitelist (`list`/`tuple`/`dict`/`str` methods such as `filter`,
   `count`, `keys`, `get`, `split`, `replace`); unknown methods and wrong arities are errors;
+  `map` and `reduce` are overridable builtins, not methods;
 - decorators on top-level and local `def`s; a decorator is a name (including a local
   variable, parameter or nested `def`), `Module.function` or a call of them, checked for
   arity/existence where it is known; a decorated local `def` cannot be recursive (recursion
   would bypass its decorators), a `def` at the top level of a notebook cell included (its
   message suggests moving the function to a module), while a recursive decorated
   module-level `def` is allowed;
-- Jupyter notebooks run by the eel kernel follow [cells-spec.md](../cells-spec.md):
+- Jupyter notebooks run by the eel kernel follow [spec.md](../spec.md) (part II, §13–§26):
   the successfully executed cells in the runtime are the source of truth, so a cell sees
   every successfully executed cell regardless of position and unexecuted cells of the
   document do not matter. With a cell id the executed code is used without reading the

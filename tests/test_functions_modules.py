@@ -88,7 +88,7 @@ def use_self():
         ("def g():\n    h = print/1\n    h\n", "builtin"),
         ("def f(x):\n    x\ndef g():\n    h = f/2\n    h\n", "not defined"),
         ("def g():\n    h = Lists.map\n    h\n", "arity"),
-        ("def g(xs):\n    map(xs)\n", "not defined"),
+        ("def g(xs):\n    nope(xs)\n", "not defined"),
     ]:
         with pytest.raises(EelError, match=message):
             compile_source(source, "src/m.eel", "m")

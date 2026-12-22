@@ -18,7 +18,7 @@ IPyKernel mode ignores custom kernelspecs) is printed only inside a JetBrains ID
 
 Cells and the Jupyter kernel are the second stage:
 
-- the cell and kernel model is specified in [cells-spec.md](cells-spec.md): the
+- the cell and kernel model is specified in [spec.md](spec.md) (part II, §13–§26): the
   successfully executed cells in the runtime are the source of truth, not unexecuted
   cells of the document. A cell sees all successfully executed cells regardless of
   position; declarations contain only names exported on every path (variables, functions,

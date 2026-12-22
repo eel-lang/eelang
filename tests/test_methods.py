@@ -13,11 +13,11 @@ from platform_support import eval_module, needs_erl, run_module, squeeze
 def test_list_tuple_and_map_methods():
     src = """
 def lists():
-    ([1, 2, 3].map(lambda x: x * 2), [1, 2, 1].count(1), (1, 2, 1).count(1))
+    ([1, 2, 1].count(1), (1, 2, 1).count(1))
 
 def maps():
     d = {"a": 1, Ok: 2}
-    m = d.map(lambda k, v: v + 10)
+    m = map(lambda k: k, d)
     (maps_keys_sorted(m), d.get("a"), d.get(Ok), d.get("missing"),
      d.get("missing", 0), len(d.keys()), len(d.values()), len(d.items()))
 
@@ -32,13 +32,8 @@ def maps_keys_sorted(d):
         "     d.get(\"missing\", 0), len(d.keys()), len(d.values()), len(d.items()))\n",
     )
     assert run_module(src, ["m:lists()", "m:maps()"]) == [
-        "{[2,4,6],2,2}", "{2,1,2,nil,0,2,2,2}",
+        "{2,2}", "{2,1,2,nil,0,2,2,2}",
     ]
-    # the map's map/2 updates the values
-    assert run_module(
-        'def f():\n    {"a": 1, "b": 2}.map(lambda k, v: v * 10).get("b")\n',
-        ["m:f()"],
-    ) == ["20"]
 
 
 @needs_erl
@@ -73,7 +68,6 @@ def unicode_len():
 @needs_erl
 def test_wrong_receiver_is_a_named_error():
     for source in [
-        "def f():\n    (1).map(lambda x: x)\n",
         "def f():\n    [1].keys()\n",
         "def f():\n    (1).count(1)\n",
         "def f():\n    (1).startswith(\"x\")\n",
@@ -90,6 +84,9 @@ def test_methods_are_non_mutating_and_unknown_are_compile_errors():
         ("def f():\n    [1].append(2)\n", "not supported"),
         ("def f():\n    {\"a\": 1}.merge({})\n", "not supported"),
         ("def f():\n    [1].map()\n", "not supported"),
+        ("def f():\n    [1].map(lambda x: x)\n", "not supported"),
+        ("def f():\n    (1, 2).map(lambda x: x)\n", "not supported"),
+        ("def f():\n    {\"a\": 1}.map(lambda k, v: v)\n", "not supported"),
         ("def f():\n    {\"a\": 1}.get()\n", "not supported"),
         ("def f():\n    \"a\".split(\",\", 1, 2)\n", "not supported"),
         ("def f():\n    [1].sort(1, 2)\n", "not supported"),
@@ -99,7 +96,7 @@ def test_methods_are_non_mutating_and_unknown_are_compile_errors():
     src = """
 def unchanged():
     xs = [3, 1, 2]
-    ys = xs.map(lambda x: x + 1)
+    ys = map(lambda x: x + 1, xs)
     (xs, ys)
 """
     assert run_module(src, ["m:unchanged()"]) == ["{[3,1,2],[4,2,3]}"]

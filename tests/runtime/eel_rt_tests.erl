@@ -1,4 +1,4 @@
-%% EUnit tables for the runtime (specs/architecture.md, Verification).
+%% EUnit tables for the runtime.
 -module(eel_rt_tests).
 -include_lib("eunit/include/eunit.hrl").
 
@@ -220,7 +220,6 @@ extended_methods_test_() ->
         ?_assertEqual([2, 1], eel_rt:method(unique, [2, 1, 2, 1], [])),
         ?_assertEqual([1, 2, 3], eel_rt:method(flatten, [1, [2, [3]]], [])),
         ?_assertEqual({1, 2, 3}, eel_rt:method(reverse, {3, 2, 1}, [])),
-        ?_assertEqual({4, 2}, eel_rt:method(map, {2, 1}, [fun(X) -> X * 2 end])),
         ?_assertEqual({3, 2, 1}, eel_rt:method(sort_desc, {1, 3, 2}, [])),
         ?_assertEqual(1, eel_rt:method(index, [5, 7], [7])),
         ?_assertError({not_found, 9}, eel_rt:method(index, [5, 7], [9])),
@@ -231,4 +230,26 @@ extended_methods_test_() ->
                       eel_rt:method(find, 1, [<<"a">>])),
         ?_assertEqual({eel_app, kernel}, eel_rt:app(kernel)),
         ?_assertError({bad_argument, app, <<"kernel">>}, eel_rt:app(<<"kernel">>))
+    ].
+
+map_reduce_test_() ->
+    [
+        ?_assertEqual([2, 4, 6], eel_rt:map(fun(X) -> X * 2 end, [1, 2, 3])),
+        %% tuples, strings and dict keys are iterable, and the result is a list
+        ?_assertEqual([4, 2], eel_rt:map(fun(X) -> X * 2 end, {2, 1})),
+        ?_assertEqual([<<"a">>, <<"b">>],
+                      eel_rt:map(fun(C) -> C end, <<"ab">>)),
+        ?_assertEqual([a], eel_rt:map(fun(K) -> K end, #{a => 1})),
+        ?_assertEqual(6, eel_rt:reduce(fun(A, B) -> A + B end, [1, 2, 3])),
+        ?_assertEqual(16, eel_rt:reduce(fun(A, B) -> A + B end, [1, 2, 3], 10)),
+        ?_assertEqual(7, eel_rt:reduce(fun(A, B) -> A + B end, [], 7)),
+        %% the accumulator is the first argument, as in Python's reduce
+        ?_assertEqual(123,
+                      eel_rt:reduce(fun(A, B) -> A * 10 + B end, [1, 2, 3])),
+        ?_assertError({bad_argument, map, 1},
+                      eel_rt:map(fun(X) -> X end, 1)),
+        ?_assertError({bad_argument, map, 1},
+                      eel_rt:map(1, [1])),
+        ?_assertError({bad_argument, reduce, []},
+                      eel_rt:reduce(fun(A, B) -> A + B end, []))
     ].

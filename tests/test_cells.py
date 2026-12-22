@@ -5,7 +5,7 @@ successfully executed cell regardless of position; declarations are fresh; a new
 cannot declare a name held by another executed cell.  Only the last successfully
 executed cell may be executed again with its own names: re-executing it replaces its
 record only after success, while every earlier cell is frozen until the kernel is
-restarted.  See `cells-spec.md`.
+restarted.  See `spec.md` part II.
 """
 
 from __future__ import annotations
@@ -524,35 +524,35 @@ def test_a_new_owner_starts_from_scratch(tmp_path, start_runner):
 def test_imports_are_fixed_only_after_successful_execution(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
-        ("a", "from Lists import map"),
-        ("b", "map(lambda x: x + 1, [1, 2])"),
+        ("a", "from Lists import reverse"),
+        ("b", "reverse([1, 2])"),
     )
     runner = start_runner(nb)
-    _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
+    _error(run_cell(runner, nb, "b"), "name 'reverse' is not defined")
     run_ok(runner, nb, "a", "")
-    run_ok(runner, nb, "b", "[2, 3]")
+    run_ok(runner, nb, "b", "[2, 1]")
 
 
 def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
-        ("a", "from Lists import map"),
-        ("b", "map(lambda x: x + 1, [1, 2])"),
-        ("c", "map([1, 2, 3])"),
+        ("a", "from Lists import map as rev"),
+        ("b", "rev(lambda x: x + 1, [1, 2])"),
+        ("c", "rev([1, 2, 3])"),
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
     run_ok(runner, nb, "b", "[2, 3]")
 
     # same alias, new target; a is saved but not executed
-    nb.put("a", "from Lists import reverse as map")
+    nb.put("a", "from Lists import reverse as rev")
     run_ok(runner, nb, "b", "[2, 3]")
 
     # b has run, so a is frozen: executing it to fix the new target needs a restart
     _error(run_cell(runner, nb, "a"),
            "no longer the last executed cell", "restart the kernel")
     restarted = start_runner(nb)
-    _error(run_cell(restarted, nb, "c"), "name 'map' is not defined")
+    _error(run_cell(restarted, nb, "c"), "name 'rev' is not defined")
     run_ok(restarted, nb, "a", "")
     run_ok(restarted, nb, "c", "[3, 2, 1]")
 
@@ -560,16 +560,16 @@ def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start
 def test_import_alias_disappearing_is_removed_only_by_execution(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
-        ("a", "from Lists import map"),
-        ("b", "map(lambda x: x + 1, [1, 2])"),
+        ("a", "from Lists import reverse as rev"),
+        ("b", "rev([1, 2])"),
     )
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "")
     nb.put("a", "x = 1")  # the alias declaration is gone, a was not executed
-    assert "map" in runner.session.imports  # the saved edit alone changes nothing
+    assert "rev" in runner.session.imports  # the saved edit alone changes nothing
     run_ok(runner, nb, "a", "1")
-    assert "map" not in runner.session.imports
-    _error(run_cell(runner, nb, "b"), "name 'map' is not defined")
+    assert "rev" not in runner.session.imports
+    _error(run_cell(runner, nb, "b"), "name 'rev' is not defined")
 
 
 def test_reexecution_replaces_a_value_with_an_import_alias_and_back(
@@ -712,6 +712,22 @@ def test_builtin_returns_when_the_last_cell_drops_its_shadow(tmp_path, start_run
     run_ok(runner, nb, "a", "1")
     assert not repl_has_binding(runner.repl, "print")
     assert run_cell(runner, nb, "b") == ("ok", "3\n", "")
+
+
+def test_map_and_reduce_can_be_shadowed_by_cells(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        (
+            "a",
+            "def map(f, xs):\n    [f(x) + 1 for x in xs]\n\n"
+            "def reduce(f, xs):\n    len(xs)",
+        ),
+        ("b", "(map(lambda x: x * 2, [1, 2]), reduce(lambda a, b: a + b, [1, 2]))"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "b", "([2, 4], 3)")
+    run_ok(runner, nb, "a", "")
+    run_ok(runner, nb, "b", "([3, 5], 2)")
 
 
 # --- 13. stale values -------------------------------------------------------------------------

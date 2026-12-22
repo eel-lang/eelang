@@ -3,17 +3,17 @@
 The platform DAP client in PyCharm is language-agnostic; it wraps plain DAP JSON in the
 Jupyter control channel (`debug_request` / `debug_reply` / `debug_event`). This bridge
 runs `edb dap` as a subprocess and proxies between the two, with a handful of eel- and
-PyCharm-specific adjustments (see specs/architecture.md and HANDOFF-DEBUGGING.md):
+PyCharm-specific adjustments:
 
 * `initialize` / `attach` arguments are rewritten into edb's shape
   (`{"config": {"node", "cookie", "cwd"}}`).
 * `dumpCell` is answered here: it maps a cell's code to a stable `sourcePath` (whose
   basename is the module the cell will compile to).
-* every execution of that cell is a fresh module version (cells-spec.md §9: old
+* every execution of that cell is a fresh module version (spec.md §21: old
   processes and function values keep the code they were created with), so it has a
   source path of its own; breakpoints are carried over to it and the sources the IDE
   sees — stack frames above all — are reported on the stable `dumpCell` path, the only
-  one the IDE resolves (REVIEW-DEBUGGING.md §6).
+  one the IDE resolves.
 * `setBreakpoints` is recorded here, not forwarded: `edb` freezes the whole REPL node
   after `attach`, so the cell's module only exists once the cell *runs*. The breakpoint
   is applied — to the then-loaded module — from `do_execute`, via `apply_breakpoints`.
@@ -73,8 +73,8 @@ class EelDebugBridge:
         self._next_bp_id = 0
         self._stopped_thread = None
         self._closed = False
-        # Flow A state (see REVIEW-DEBUGGING.md §2): attach gates configurationDone, and
-        # a second configurationDone must not be forwarded to edb (it would reject it).
+        # Attach gates configurationDone, and a second configurationDone must not be
+        # forwarded to edb (it would reject it).
         self._attached = False
         self._config_done = False
         self._pending_config = False
@@ -141,7 +141,7 @@ class EelDebugBridge:
 
         A graceful `disconnect` first: edb's disconnect runs `edb:terminate()`, which
         resumes the debuggee node. Killing edb without it leaves the node's processes
-        suspended, so the REPL would time out on close (REVIEW-DEBUGGING.md §3.2).
+        suspended, so the REPL would time out on close.
         """
         self._closed = True
         if self.proc is not None and self._attached:
@@ -169,8 +169,8 @@ class EelDebugBridge:
                     pass
         with self._cond:
             self._cond.notify_all()
-        # The deferred-breakpoint cache must not outlive the session (REVIEW-DEBUGGING.md
-        # §3.5): a plain Run after disconnect must not take the debug path or spawn edb.
+        # The deferred-breakpoint cache must not outlive the session: a plain Run after
+        # disconnect must not take the debug path or spawn edb.
         self._code_to_cell.clear()
         self._pending_breakpoints.clear()
         self._bp_ids.clear()
@@ -219,7 +219,7 @@ class EelDebugBridge:
             body = dict(msg.get("body") or {})
             self._stopped_thread = body.get("threadId")
             # A pause freezes the whole node (allThreadsStopped, no threadId): the kernel
-            # must know the debugger is holding the node (REVIEW-DEBUGGING.md §3.3).
+            # must know the debugger is holding the node.
             self._debugger_paused = True
             body.pop("hitBreakpointIds", None)  # PyCharm auto-continues on unmatched ids
             msg = dict(msg, body=body)
@@ -282,7 +282,7 @@ class EelDebugBridge:
         if command == "setExceptionBreakpoints":
             # edb has no exception breakpoints (its capabilities list is empty and it
             # rejects non-empty filters). Answer success here: an error would be fatal to
-            # the platform client's sendConfiguration (REVIEW-DEBUGGING.md §2).
+            # the platform client's sendConfiguration.
             return self._reply(msg, success=True, body={"breakpoints": []})
         if command == "configurationDone":
             return self._configuration_done(msg)
@@ -388,7 +388,7 @@ class EelDebugBridge:
         # edb silently ignores condition/hitCondition/logMessage and stops unconditionally,
         # so reject them honestly instead of confirming something that will not happen.
         # Verified breakpoints get a stable id so `apply_breakpoints` can later correct the
-        # marker with edb's real verdict via a `breakpoint` event (REVIEW-DEBUGGING.md §4.1).
+        # marker with edb's real verdict via a `breakpoint` event.
         verified, ids = [], {}
         for b in breakpoints:
             bp = self._verified(b)
@@ -433,7 +433,7 @@ class EelDebugBridge:
             if stopped is None and self._debugger_paused and threads:
                 # A pause froze every process without a threadId: find the cell's process
                 # and put it first, so the IDE shows the cell's stack, not the REPL's
-                # internals (REVIEW-DEBUGGING.md §3.4).
+                # internals.
                 stopped = self._find_cell_thread(threads)
                 if stopped is not None:
                     self._stopped_thread = stopped
@@ -548,7 +548,7 @@ class EelDebugBridge:
     def _report_unverified(self, reply, full_source_path) -> None:
         """edb's real verdict is only available now (the module just loaded). For lines edb
         could not verify, tell the IDE via a `breakpoint` event so the optimistic 'verified'
-        marker turns into 'failed' with edb's message (REVIEW-DEBUGGING.md §4.1)."""
+        marker turns into 'failed' with edb's message."""
         ids = self._bp_ids.pop(full_source_path, {})
         if not ids:
             return

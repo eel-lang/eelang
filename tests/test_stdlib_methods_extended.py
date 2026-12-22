@@ -95,14 +95,14 @@ def lists_more():
 
 def tuples():
     t = (3, 1, 2, 1)
-    (t.map(lambda x: x * 2) == (6, 2, 4, 2)
+    (map(lambda x: x * 2, t) == [6, 2, 4, 2]
      and t.index(2) == 2
      and t.reverse() == (1, 2, 1, 3)
      and t.sort() == (1, 1, 2, 3)
      and t.sort_desc() == (3, 2, 1, 1)
      and t == (3, 1, 2, 1)
      and t.count(1) == 2
-     and (1, 2).map(lambda x: x + 1) == (2, 3))
+     and map(lambda x: x + 1, (1, 2)) == [2, 3])
 """
 
 
@@ -160,7 +160,7 @@ def test_split_and_strip_need_their_argument_types():
 @needs_erl
 def test_new_methods_normalise_bad_argument_types():
     cases = [
-        ("def f():\n    [1].map(1)\n", "bad_argument"),
+        ("def f():\n    map(1, [1])\n", "bad_argument"),
         ("def f():\n    [1].filter(1)\n", "bad_argument"),
         ("def f():\n    [1].sort(1)\n", "bad_argument"),
         ("def f():\n    self().link(1)\n", "bad_argument"),

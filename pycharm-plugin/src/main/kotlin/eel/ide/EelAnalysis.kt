@@ -2163,6 +2163,8 @@ private class EelAnalyzer(private val file: PyFile) {
             "app" -> if (arity != 1) "app takes one application name, got $arity arguments" else null
             "apps" -> if (arity != 0) "apps takes no arguments, got $arity" else null
             "range" -> if (arity !in 1..3) "range takes one to three arguments, got $arity" else null
+            "map" -> if (arity != 2) "map takes exactly two arguments, got $arity" else null
+            "reduce" -> if (arity !in 2..3) "reduce takes two or three arguments, got $arity" else null
             else -> null
         }
         if (message != null) report(target, message)
@@ -2217,7 +2219,7 @@ private class EelAnalyzer(private val file: PyFile) {
             "rsplit" to 0, "rsplit" to 1, "rsplit" to 2,
             "find" to 1, "rfind" to 1, "partition" to 1, "rpartition" to 1,
             "to_atom" to 0,
-            "map" to 1, "count" to 1, "filter" to 1,
+            "count" to 1, "filter" to 1,
             "sort" to 0, "sort" to 1, "sort_desc" to 0, "sort_desc" to 1,
             "reverse" to 0, "index" to 1, "flatten" to 0, "unique" to 0,
             "keys" to 0, "values" to 0, "items" to 0, "get" to 1, "get" to 2,

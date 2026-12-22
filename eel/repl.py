@@ -42,8 +42,8 @@ class ErlangRepl:
         )
         # A per-kernel random cookie: the debugger attaches over Erlang distribution, and
         # a fixed, well-known cookie would let any process on the machine run code on the
-        # node via rpc (see REVIEW-DEBUGGING.md, §1). Loopback-only distribution below is
-        # the primary defence; the random cookie is the second line.
+        # node via rpc. Loopback-only distribution below is the primary defence; the random
+        # cookie is the second line.
         self.cookie = cookie or secrets.token_hex(16)
         # the runtime is compiled by the escript itself (one source, module and REPL alike)
         runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
