@@ -75,7 +75,11 @@ def test_atom_spellings_decode_back_to_the_atom(tmp_path):
     assert len(atoms) > 1000
 
     atoms_file = tmp_path / "atoms.txt"
-    atoms_file.write_text("".join(atom + "\n" for atom in atoms), encoding="utf-8")
+    # newline="\n": the Erlang reader splits on LF only, so Windows' CRLF would leave
+    # a stray "\r" in every atom name and every spelling in the corpus.
+    atoms_file.write_text(
+        "".join(atom + "\n" for atom in atoms), encoding="utf-8", newline="\n"
+    )
     spellings_file = tmp_path / "spellings.txt"
     script = (
         '{ok, Bin} = file:read_file("' + atoms_file.as_posix() + '"), '
@@ -89,7 +93,7 @@ def test_atom_spellings_decode_back_to_the_atom(tmp_path):
         capture_output=True, text=True,
     )
     assert out.returncode == 0, out.stdout + out.stderr
-    spellings = spellings_file.read_text(encoding="utf-8").split("\n")
+    spellings = spellings_file.read_text(encoding="utf-8", newline="\n").split("\n")
     assert spellings[-1] == ""
     assert len(spellings) - 1 == len(atoms)
 

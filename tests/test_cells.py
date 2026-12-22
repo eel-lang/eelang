@@ -148,9 +148,12 @@ def test_only_the_last_cell_can_redeclare_its_names(tmp_path, start_runner):
     run_ok(runner, nb, "b", "2")  # b is now the last cell; a is frozen
 
     nb.put("a", "x = 2")
-    _error(run_cell(runner, nb, "a"),
-           "name 'x'", "already defined in cell 3", "id a",
-           "no longer the last executed cell", "restart the notebook")
+    message = _error(run_cell(runner, nb, "a"),
+                     "name 'x'", "belongs to this cell",
+                     "no longer the last executed cell", "restart the kernel")
+    # the number of this very run must not be presented as the owner's cell number
+    assert "cell 3" not in message
+    assert "already defined" not in message
 
     # the last cell itself can still be edited and executed with its names
     nb.put("b", "x + 2")
@@ -162,14 +165,29 @@ def test_only_the_last_cell_can_redeclare_its_names(tmp_path, start_runner):
     run_ok(restarted, nb, "b", "4")
 
 
-def test_a_new_cell_cannot_take_the_last_cells_name(tmp_path, start_runner):
+def test_a_new_cell_cannot_take_an_earlier_cells_name(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"), ("c", "x = 3"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
     run_ok(runner, nb, "b", "2")
     _error(run_cell(runner, nb, "c"),
            "name 'x'", "already defined in cell 1", "id a",
-           "restart the notebook")
+           "use another name", "remove the declaration from that cell",
+           "restart the kernel")
+
+
+def test_a_new_cell_cannot_take_the_last_cells_name(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("c", "x = 3"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")  # a is the last executed cell
+    message = _error(run_cell(runner, nb, "c"),
+                     "name 'x'", "already defined in cell 1", "id a",
+                     "the last executed cell", "change it there or use another name")
+    # a restart is neither needed nor the best advice: changing the last cell works
+    assert "restart the kernel" not in message
+    nb.put("a", "y = 1")
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "c", "3")
 
 
 def test_non_last_cell_cannot_drop_its_names(tmp_path, start_runner):
@@ -179,16 +197,65 @@ def test_non_last_cell_cannot_drop_its_names(tmp_path, start_runner):
     run_ok(runner, nb, "b", "2")
     nb.put("a", "y = 1")  # x is not redeclared, but it is still a change of a
     _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the notebook")
+           "name 'x'", "no longer the last executed cell", "restart the kernel")
 
 
 def test_failed_execution_does_not_change_the_last_cell(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 / 0"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
+    assert runner.session.last == "a"
     _error(run_cell(runner, nb, "b"), "badarith")  # b fails and is not the last
+    assert runner.session.last == "a"
     nb.put("a", "x = 2")
     run_ok(runner, nb, "a", "2")  # a is still the last successfully executed cell
+    assert runner.session.last == "a"
+
+
+def test_compile_and_syntax_errors_do_not_change_the_last_cell(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b"
+
+    nb.put("b", "y = nosuch")
+    _error(run_cell(runner, nb, "b"), "name 'nosuch' is not defined")  # compile error
+    assert runner.session.last == "b"
+
+    nb.put("b", "y = (")
+    _error(run_cell(runner, nb, "b"), "was never closed")  # syntax error
+    assert runner.session.last == "b"
+
+    nb.put("b", "y = 4")
+    run_ok(runner, nb, "b", "4")
+    # b stayed the last cell through both failed runs, so a is still frozen
+    nb.put("a", "x = 2")
+    _error(run_cell(runner, nb, "a"), "no longer the last executed cell")
+
+
+def test_empty_and_import_only_cells_become_the_last_cell(
+    tmp_path, start_runner
+):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 1"),
+        ("e", ""),
+        ("i", "from Lists import map"),
+        ("w", "   \n"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    assert run_cell(runner, nb, "e") == ("ok", "", "")
+    assert runner.session.last == "e"
+    nb.put("a", "x = 2")
+    _error(run_cell(runner, nb, "a"), "no longer the last executed cell")
+    run_ok(runner, nb, "i", "")  # imports only: no forms, but a successful cell
+    assert runner.session.last == "i"
+    assert run_cell(runner, nb, "w") == ("ok", "", "")
+    assert runner.session.last == "w"
 
 
 def test_any_successful_cell_freezes_the_previous_last(tmp_path, start_runner):
@@ -198,7 +265,7 @@ def test_any_successful_cell_freezes_the_previous_last(tmp_path, start_runner):
     run_ok(runner, nb, "b", "2")
     nb.put("a", "x = 2")
     _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the notebook")
+           "no longer the last executed cell", "restart the kernel")
 
 
 def test_non_last_cell_without_live_names_can_declare_fresh_names(
@@ -211,7 +278,25 @@ def test_non_last_cell_without_live_names_can_declare_fresh_names(
     nb.put("a", "x = 1")
     run_ok(runner, nb, "a", "1")  # fresh name, so a may run and becomes last
     _error(run_cell(runner, nb, "b"),
-           "name 'y'", "no longer the last executed cell", "restart the notebook")
+           "name 'y'", "no longer the last executed cell", "restart the kernel")
+
+
+def test_a_cell_that_dropped_all_its_names_can_run_new_ones_later(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "y = 2"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    nb.put("a", "")
+    assert run_cell(runner, nb, "a") == ("ok", "", "")
+    assert "x" not in runner.session.names
+    assert runner.session.last == "a"
+    run_ok(runner, nb, "b", "2")  # a, now without live names, is no longer last
+    nb.put("a", "z = 3")
+    run_ok(runner, nb, "a", "3")  # nothing to re-declare or drop: a may become last
+    assert runner.session.last == "a"
+    _error(run_cell(runner, nb, "b"), "name 'y'",
+           "no longer the last executed cell")
 
 
 # --- 4. only definitely-bound names are declarations -----------------------------------------
@@ -283,7 +368,7 @@ def test_redeclaring_owner_is_fresh_and_replaces_other_cells_view(tmp_path, star
     # once b has run, a is frozen: changing x needs a restart
     nb.put("a", "x = 3")
     _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the notebook")
+           "name 'x'", "no longer the last executed cell", "restart the kernel")
     run_ok(runner, nb, "b", "2")
 
 
@@ -339,7 +424,7 @@ def test_edit_without_execution_keeps_the_old_value(tmp_path, start_runner):
     run_ok(runner, nb, "b", "1")
     # b has run, so the saved edit of a can only be applied after a restart
     _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the notebook")
+           "no longer the last executed cell", "restart the kernel")
     run_ok(runner, nb, "b", "1")
 
     restarted = start_runner(nb)
@@ -362,7 +447,7 @@ def test_removing_a_declaration_without_execution_keeps_it(tmp_path, start_runne
     assert not repl_has_binding(runner.repl, "y")
     # a is no longer the last cell, so it cannot drop x without a restart
     _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the notebook")
+           "name 'x'", "no longer the last executed cell", "restart the kernel")
 
 
 def test_deleting_the_owner_keeps_its_names_until_reexecution(tmp_path, start_runner):
@@ -465,7 +550,7 @@ def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start
 
     # b has run, so a is frozen: executing it to fix the new target needs a restart
     _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the notebook")
+           "no longer the last executed cell", "restart the kernel")
     restarted = start_runner(nb)
     _error(run_cell(restarted, nb, "c"), "name 'map' is not defined")
     run_ok(restarted, nb, "a", "")
@@ -552,7 +637,7 @@ def test_function_arity_is_replaced_only_by_successful_execution(tmp_path, start
 
     # a is now frozen; running it with the new arity needs a restart
     _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the notebook")
+           "no longer the last executed cell", "restart the kernel")
 
     restarted = start_runner(nb)
     run_ok(restarted, nb, "a", "")
@@ -612,7 +697,7 @@ def test_builtin_is_shadowed_only_after_execution(tmp_path, start_runner):
     assert run_cell(runner, nb, "b") == ("ok", "", "6")
     # b has run, so a is frozen: applying the edit needs a restart
     _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the notebook")
+           "no longer the last executed cell", "restart the kernel")
 
 
 def test_builtin_returns_when_the_last_cell_drops_its_shadow(tmp_path, start_runner):
@@ -646,7 +731,7 @@ def test_an_earlier_cell_is_frozen_until_restart(tmp_path, start_runner):
 
     nb.put("a", "x = 2")
     _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the notebook")
+           "name 'x'", "no longer the last executed cell", "restart the kernel")
     run_ok(runner, nb, "c", "2")  # c still reads the live y = 2
 
     restarted = start_runner(nb)
@@ -1036,6 +1121,7 @@ def test_interrupt_does_not_fix_declarations(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
+    assert runner.session.last == "a"
     nb.put("a", blocking)
 
     result = {}
@@ -1051,6 +1137,7 @@ def test_interrupt_does_not_fix_declarations(tmp_path, start_runner):
     assert not thread.is_alive()
     assert result["reply"][0] == "error"
     assert "interrupted" in result["reply"][2]
+    assert runner.session.last == "a"  # the interrupted run did not move `last`
     run_ok(runner, nb, "b", "1")
 
 
@@ -1298,6 +1385,11 @@ def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner
     nb.put("a", "x = 10\ndef f(y):\n    x * y")
     assert debug_run("a")[0] == "ok"
     assert debug_run("b")[0] == "ok"
+    # Debug Cell obeys the freeze rule like an ordinary execution: b is last now, so
+    # a, with its live names x and f, cannot be executed again with its declarations.
+    status, _printed, message = debug_run("a")
+    assert status == "error"
+    assert "no longer the last executed cell" in message
     assert run_cell(runner, nb, "c") == ("ok", "", "10")
     versions = ["eel_cell_1.eel", "eel_cell_2.eel", "eel_cell_3.eel"]
     assert [pathlib.Path(path).name for path in bridge.paths] == versions

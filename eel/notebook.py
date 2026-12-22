@@ -506,6 +506,30 @@ class NotebookSession:
             name for name, binding in self.imports.items() if binding.origin == target
         }
 
+    def _taken_name_conflict(self, name: str, origin: str) -> str:
+        """The message for a name of another cell that the target wants to declare."""
+        owner = self._owner_text(origin)
+        if origin == self.last:
+            # The owner is the last cell: it can be edited and executed again right now,
+            # so sending the user to a kernel restart would be wrong.
+            return (
+                f"name {name!r} is already defined in {owner}, the last executed cell; "
+                "change it there or use another name"
+            )
+        return (
+            f"name {name!r} is already defined in {owner}; use another name, or remove "
+            "the declaration from that cell and restart the kernel"
+        )
+
+    @staticmethod
+    def _frozen_cell_conflict(name: str) -> str:
+        # No cell number: numbers[target] was just set to this invocation, and pointing
+        # at it would read as if the name had been defined by this very run.
+        return (
+            f"name {name!r} belongs to this cell, which is no longer the last executed "
+            "cell; restart the kernel to run it again"
+        )
+
     def prepare(self, code: str, cell_id: str | None,
                 execution_count: int, *, save_wait: float = 0.0,
                 on_wait=None) -> PreparedCell:
@@ -518,25 +542,14 @@ class NotebookSession:
             if binding is None:
                 continue
             if binding.origin != target:
-                conflicts.append(
-                    f"name {name!r} is already defined in {self._owner_text(binding.origin)}; "
-                    "restart the notebook to declare it again"
-                )
+                conflicts.append(self._taken_name_conflict(name, binding.origin))
             elif target != self.last:
-                conflicts.append(
-                    f"name {name!r} is already defined in {self._owner_text(binding.origin)}, "
-                    "which is no longer the last executed cell; "
-                    "restart the notebook to declare it again"
-                )
+                conflicts.append(self._frozen_cell_conflict(name))
         if target != self.last:
             # A cell that is not the last one cannot drop its old names either: otherwise
             # editing an old cell and re-running it would be a way around the rule above.
             for name in sorted(self._owned_live_names(target) - scan.names):
-                conflicts.append(
-                    f"name {name!r} is already defined in {self._owner_text(target)}, "
-                    "which is no longer the last executed cell; "
-                    "restart the notebook to execute the cell again"
-                )
+                conflicts.append(self._frozen_cell_conflict(name))
         if conflicts:
             raise EelError("; ".join(conflicts))
         old_values = {

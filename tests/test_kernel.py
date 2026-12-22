@@ -49,6 +49,28 @@ def _notebook(tmp_path, *cells):
     return Notebook(tmp_path / name, cells)
 
 
+def _kernel_with(runner):
+    """A kernel object with just the state `do_execute` touches (no ipykernel machinery)."""
+    pytest.importorskip("ipykernel")
+    import logging
+    from types import SimpleNamespace
+
+    from eel.kernel import _kernel_class
+
+    kernel_class = _kernel_class()
+    kernel = kernel_class.__new__(kernel_class)
+    kernel.execution_count = 0
+    kernel.log = logging.getLogger("eel.test.kernel")
+    kernel.log.disabled = True
+    kernel.send_response = lambda socket, kind, content: None
+    kernel.iopub_socket = None
+    kernel.debug_bridge = SimpleNamespace(
+        cell_for=lambda code: None, _log=lambda text: None
+    )
+    kernel.runner = runner
+    return kernel
+
+
 @needs_erl
 def test_a_cell_returns_its_value(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "1 + 2"))
@@ -437,6 +459,62 @@ def test_silent_helper_cells_do_not_wait_for_a_save():
         # None: the runner decides with its own setting
         assert runner.seen == [(path, 0.0), (path, None)]
         assert runner.save_wait == 30.0
+
+
+def test_a_real_pass_cell_is_not_swallowed_as_a_debug_helper():
+    class FakeRunner:
+        def __init__(self):
+            self.seen = []
+            self.save_wait = 0.0
+
+        def run(self, code, cell_id=None, *, execution_count=None, save_wait=None):
+            self.seen.append((code, cell_id, save_wait))
+            return "ok", "", ""
+
+        def run_debug(self, code, cell, bridge, cell_id=None, *, execution_count=None,
+                      save_wait=None):  # pragma: no cover - debugging is not the subject
+            raise AssertionError("the debug path is not expected here")
+
+    runner = FakeRunner()
+    kernel = _kernel_with(runner)
+    assert kernel.do_execute("pass", silent=False, cell_id="p")["status"] == "ok"
+    assert runner.seen == [("pass", "p", None)]
+    # the debugger's helper request is silent and never reaches the runner
+    assert kernel.do_execute("pass", silent=True)["status"] == "ok"
+    assert kernel.do_execute(
+        "import debugpy\ndebugpy.debug_this_thread()", silent=True
+    )["status"] == "ok"
+    assert runner.seen == [("pass", "p", None)]
+
+
+@needs_erl
+def test_a_real_pass_cell_becomes_the_last_cell_through_the_kernel(
+    tmp_path, start_runner
+):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("p", "pass"))
+    runner = start_runner(nb)
+    kernel = _kernel_with(runner)
+    assert kernel.do_execute("x = 1", silent=False, cell_id="a")["status"] == "ok"
+    assert runner.session.last == "a"
+    assert kernel.do_execute("pass", silent=False, cell_id="p")["status"] == "ok"
+    assert runner.session.last == "p"
+    reply = kernel.do_execute("x = 2", silent=False, cell_id="a")
+    assert reply["status"] == "error"
+    assert "no longer the last executed cell" in reply["evalue"]
+
+
+@needs_erl
+def test_a_silent_execute_request_is_still_a_notebook_cell(tmp_path, start_runner):
+    """`silent` is a delivery/history flag, not a different namespace."""
+    nb = _notebook(tmp_path, ("a", "x = 1"))
+    runner = start_runner(nb)
+    kernel = _kernel_with(runner)
+    assert kernel.do_execute("x = 1", silent=False, cell_id="a")["status"] == "ok"
+    assert kernel.do_execute("1 + 1", silent=True, cell_id="h")["status"] == "ok"
+    assert runner.session.last == "h"
+    reply = kernel.do_execute("x = 2", silent=False, cell_id="a")
+    assert reply["status"] == "error"
+    assert "no longer the last executed cell" in reply["evalue"]
 
 
 @needs_erl

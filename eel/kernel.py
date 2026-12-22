@@ -272,20 +272,26 @@ def _kernel_class():
         @staticmethod
         def _is_silent_debug_cell(code: str) -> bool:
             """The two quiet cells PyCharm sends around a debug session — they must answer
-            `ok` without reaching eel (eel would fail on them and cancel the debug)."""
+            `ok` without reaching eel (eel would fail on them and cancel the debug).
+
+            They are recognised only as *silent* requests (see `do_execute`): a real
+            notebook cell whose source is exactly ``pass`` is a normal cell and must
+            reach the model, where its successful execution makes it the last cell.
+            """
             s = code.strip().replace("\r\n", "\n")
             return s in ("pass", "import debugpy\ndebugpy.debug_this_thread()")
 
         def do_execute(self, code, silent, store_history=True,
                        user_expressions=None, allow_stdin=False,
                        *, cell_meta=None, cell_id=None):
-            if self._is_silent_debug_cell(code):
+            if silent and self._is_silent_debug_cell(code):
                 return {"status": "ok", "execution_count": self.execution_count,
                         "payload": [], "user_expressions": {}}
             try:
-                # Silent helper cells (PyCharm's variable-view initialization, debug
-                # glue) are not notebook cells: waiting for them to appear in the saved
-                # document would only stall the kernel.
+                # A silent request is not a separate kind of execution: apart from the
+                # two debug helpers above it is a notebook cell like any other (it
+                # changes ownership and `last`) and only skips the save wait, which
+                # would stall PyCharm's variable-view and debug glue requests.
                 status, printed, value = self._run_cell(
                     code, cell_id, save_wait=0.0 if silent else None
                 )
