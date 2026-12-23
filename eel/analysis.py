@@ -1514,6 +1514,9 @@ class Analyzer:
         elif name == "repr":
             if arity != 1:
                 raise EelError(f"repr takes one argument, got {arity}", line)
+        elif name == "bool":
+            if arity != 1:
+                raise EelError(f"bool takes one argument, got {arity}", line)
         elif name == "enumerate":
             if arity not in (1, 2):
                 raise EelError(

@@ -33,10 +33,12 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import time
 
 from . import analysis, checks, frontend
 from .cell import cell_defs, cell_form, mentioned_names, parse_cell, synthetic_function
+from .emit import variable_name
 from .errors import CompilerBug, EelError, nesting_limit
 from .frontend import Import
 
@@ -143,9 +145,23 @@ def _cell_list(cells) -> str:
 # ---- D(C): names definitely exported, bindings only --------------------------------
 
 
+_RESULT_COUNT_NAME = re.compile(r"_\d+")
+_RESULT_PARAM_PREFIX = "_eel_result_"
+
+
+def _is_result_ref_name(name: str) -> bool:
+    return (
+        name in ("_", "__")
+        or _RESULT_COUNT_NAME.fullmatch(name) is not None
+    )
+
+
 def _binding_name(name: str | None) -> bool:
-    # A capitalized identifier is an atom literal; `_` is the wildcard.
-    return bool(name) and name != "_" and not name[0].isupper()
+    # A capitalized identifier is an atom literal; `_` is the wildcard; `__` and `_<n>`
+    # name cell results and are never declarations.
+    return (
+        bool(name) and not _is_result_ref_name(name) and not name[0].isupper()
+    )
 
 
 def _target_names(node: ast.AST) -> set[str]:
@@ -363,16 +379,17 @@ class CompiledCell:
 
 
 class PreparedCell:
-    __slots__ = ("declarations", "removals", "source", "target")
+    __slots__ = ("declarations", "execution_count", "removals", "source", "target")
 
     def __init__(self, target: str, source: str, scan: DeclarationScan,
-                 removals: list[str]):
+                 removals: list[str], execution_count: int):
         self.target = target
         self.source = source
         self.declarations = scan.names
         #: Old value bindings of the target that its new code no longer declares as
         #: values.  The REPL drops them only after the execution succeeds.
         self.removals = removals
+        self.execution_count = execution_count
 
 
 def _format_wait_seconds(seconds: float) -> str:
@@ -401,6 +418,10 @@ class NotebookSession:
         #: may be executed again with its own declarations: every earlier cell is frozen
         #: until the kernel is restarted (see spec.md §13, §16).
         self.last: str | None = None
+        #: Execution counts of successful committing runs in chronological order.  Each
+        #: run's cell result lives in the REPL `Bindings` under its own variable atom
+        #: (see `_result_binding_atom`), so `_`, `__` and `_<n>` are just parameter reads.
+        self.result_history: list[int] = []
         self._scan_cache: dict[str, DeclarationScan | EelError] = {}
 
     @property
@@ -573,7 +594,7 @@ class NotebookSession:
         }
         new_values = scan.names - scan.imports
         removals = sorted(name for name in old_values if name not in new_values)
-        return PreparedCell(target, code, scan, removals)
+        return PreparedCell(target, code, scan, removals, execution_count)
 
     # --- compilation and commit ---
 
@@ -588,7 +609,9 @@ class NotebookSession:
             if binding.origin != target and binding.entry is not None
         }
         return compile_cell_language(
-            prepared.source, prepared.declarations, live_values, live_imports
+            prepared.source, prepared.declarations, live_values, live_imports,
+            result_history=self.result_history,
+            save_result_count=prepared.execution_count,
         )
 
 
@@ -602,7 +625,10 @@ class NotebookSession:
             for name, binding in self.imports.items()
             if binding.entry is not None
         }
-        return compile_cell_language(code, scan.names, live_values, live_imports)
+        return compile_cell_language(
+            code, scan.names, live_values, live_imports,
+            result_history=self.result_history,
+        )
 
     def commit(self, prepared: PreparedCell, compiled: CompiledCell) -> None:
         origin = prepared.target
@@ -621,9 +647,153 @@ class NotebookSession:
                     origin, arity=compiled.fun_arities.get(name)
                 )
         self.last = origin
+        count = prepared.execution_count
+        if count in self.result_history:
+            self.result_history.remove(count)
+        self.result_history.append(count)
 
 
 # ---- compiling one cell against the live runtime -----------------------------------
+
+
+def _result_param_name(count: int) -> str:
+    return f"{_RESULT_PARAM_PREFIX}{count}"
+
+
+def _result_binding_atom(count: int):
+    # `variable_name` is the identity on `_eel_result_<n>`: the Erlang variable atom in
+    # the cell's clause is also the key of the result binding in the REPL `Bindings`.
+    return variable_name(_result_param_name(count))
+
+
+def _is_reserved_result_binding(name: str) -> bool:
+    return (
+        name == "__"
+        or _RESULT_COUNT_NAME.fullmatch(name) is not None
+        or name.startswith(_RESULT_PARAM_PREFIX)
+    )
+
+
+def _target_name_nodes(target: ast.AST) -> list[ast.Name]:
+    if isinstance(target, ast.Name):
+        return [target]
+    names: list[ast.Name] = []
+    for child in ast.iter_child_nodes(target):
+        names.extend(_target_name_nodes(child))
+    return names
+
+
+def _check_result_names_unbound(tree: ast.Module) -> None:
+    target_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor)):
+            targets = [node.target]
+        elif isinstance(node, ast.comprehension):
+            targets = [node.target]
+        for target in targets:
+            for name_node in _target_name_nodes(target):
+                target_nodes.add(id(name_node))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id.startswith(_RESULT_PARAM_PREFIX):
+                raise EelError(
+                    f"name {node.id!r} is reserved by the compiler", node.lineno
+                )
+            if id(node) in target_nodes and _is_reserved_result_binding(node.id):
+                raise EelError(
+                    f"name {node.id!r} is reserved for cell results", node.lineno
+                )
+        elif isinstance(node, ast.arg) and _is_reserved_result_binding(node.arg):
+            raise EelError(
+                f"name {node.arg!r} is reserved for cell results", node.lineno
+            )
+        elif isinstance(node, ast.ExceptHandler) and node.name and (
+            _is_reserved_result_binding(node.name)
+        ):
+            raise EelError(
+                f"name {node.name!r} is reserved for cell results", node.lineno
+            )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            _is_reserved_result_binding(node.name)
+        ):
+            raise EelError(
+                f"name {node.name!r} is reserved for cell results", node.lineno
+            )
+        elif isinstance(node, ast.alias):
+            local = node.asname or node.name.split(".")[0]
+            if _is_reserved_result_binding(local):
+                raise EelError(
+                    f"name {local!r} is reserved for cell results",
+                    getattr(node, "lineno", None) or 1,
+                )
+
+
+class _CellResultRewriter(ast.NodeTransformer):
+    """Read-position `_`, `__` and `_<n>` become reads of the extra input parameters."""
+
+    def __init__(self, result_history):
+        self.history = list(result_history)
+        self.counts = set(self.history)
+        self.used_params: set[str] = set()
+
+    # `parse_cell` rewrites `=` via a call and turns it back into `ast.Assign`, leaving
+    # target `Name` nodes with `Load` context: never visit assignment targets here.
+    def visit_Assign(self, node: ast.Assign):
+        node.value = self.visit(node.value)
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        if node.value is not None:
+            node.value = self.visit(node.value)
+        return node
+
+    def visit_NamedExpr(self, node: ast.NamedExpr):
+        node.value = self.visit(node.value)
+        return node
+
+    def visit_comprehension(self, node: ast.comprehension):
+        node.iter = self.visit(node.iter)
+        node.ifs = [self.visit(test) for test in node.ifs]
+        return node
+
+    def visit_Name(self, node: ast.Name):
+        if not isinstance(node.ctx, ast.Load) or not _is_result_ref_name(node.id):
+            return node
+        line = node.lineno
+        if node.id == "_":
+            if not self.history:
+                raise EelError(
+                    "cannot read '_' — no cell has been executed successfully yet", line
+                )
+            count = self.history[-1]
+        elif node.id == "__":
+            if len(self.history) < 2:
+                raise EelError(
+                    "cannot read '__' — fewer than two cells have been executed "
+                    "successfully yet", line,
+                )
+            count = self.history[-2]
+        else:
+            count = int(node.id[1:])
+            if count not in self.counts:
+                raise EelError(
+                    f"cannot read {node.id!r} — no result for cell {count} "
+                    "(no successful execution with that number)", line,
+                )
+        param = _result_param_name(count)
+        self.used_params.add(param)
+        return ast.copy_location(ast.Name(id=param, ctx=ast.Load()), node)
+
+
+def _rewrite_cell_results(tree: ast.Module, result_history) -> frozenset[str]:
+    _check_result_names_unbound(tree)
+    rewriter = _CellResultRewriter(result_history)
+    rewriter.visit(tree)
+    return frozenset(rewriter.used_params)
 
 
 def compile_cell(
@@ -641,6 +811,9 @@ def compile_cell_language(
     declarations: frozenset[str],
     live_values: dict[str, RuntimeBinding],
     live_imports: dict[str, Import],
+    *,
+    result_history=(),
+    save_result_count: int | None = None,
 ) -> CompiledCell:
     """Language pass of a cell without notebook ownership (`prepare`) and without running.
 
@@ -650,6 +823,7 @@ def compile_cell_language(
     """
     with nesting_limit("1"):
         tree, chars = parse_cell(source)
+    extra_inputs = _rewrite_cell_results(tree, result_history)
     own_imports = frontend._collect_imports(tree)
     remaining = [
         node for node in tree.body
@@ -662,9 +836,14 @@ def compile_cell_language(
     value_names = sorted(
         name for name in declarations if name not in own_imports
     )
+    save_result = (
+        _result_binding_atom(save_result_count)
+        if save_result_count is not None else None
+    )
     return _compile_nodes(
         tree, chars, body_nodes, declarations, own_imports,
         live_values, live_imports, value_names, only_definitions,
+        extra_inputs=extra_inputs, save_result=save_result,
     )
 
 
@@ -672,6 +851,8 @@ def compile_expression(
     expr_str: str,
     live_values: dict[str, RuntimeBinding],
     live_imports: dict[str, Import],
+    *,
+    result_history=(),
 ) -> list:
     """Compile one `user_expressions` entry to cell `forms` with `value_names = []`.
 
@@ -683,12 +864,14 @@ def compile_expression(
     wrapped = "(\n" + expr_str + "\n)\n"
     with nesting_limit("1"):
         tree, chars = parse_cell(wrapped)
+    extra_inputs = _rewrite_cell_results(tree, result_history)
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
         raise EelError("user expression must be a single expression", 1)
     body_nodes = [tree.body[0]]
     return _compile_nodes(
         tree, chars, body_nodes, frozenset(), {},
         live_values, live_imports, [], False,
+        extra_inputs=extra_inputs,
     ).forms
 
 
@@ -702,6 +885,9 @@ def _compile_nodes(
     live_imports: dict[str, Import],
     value_names: list[str],
     only_definitions: bool,
+    *,
+    extra_inputs: frozenset[str] = frozenset(),
+    save_result=None,
 ) -> CompiledCell:
     input_values = {
         name: binding for name, binding in live_values.items()
@@ -724,7 +910,9 @@ def _compile_nodes(
         defs[name] = (line, _arity)
 
     mentioned = mentioned_names(body_nodes)
-    params = sorted(name for name in input_values if name in mentioned)
+    param_names = {name for name in input_values if name in mentioned}
+    param_names.update(name for name in extra_inputs if name in mentioned)
+    params = sorted(param_names)
     fn = synthetic_function(body_nodes, params)
 
     imports = dict(input_imports)
@@ -761,6 +949,6 @@ def _compile_nodes(
             )
 
     return CompiledCell(
-        cell_form(body_nodes, fn, module, params, value_names),
+        cell_form(body_nodes, fn, module, params, value_names, save_result=save_result),
         only_definitions, declarations, own_imports, fun_arities,
     )

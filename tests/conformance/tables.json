@@ -2,6 +2,7 @@
   "BUILTINS": [
     "app",
     "apps",
+    "bool",
     "enumerate",
     "exit",
     "len",

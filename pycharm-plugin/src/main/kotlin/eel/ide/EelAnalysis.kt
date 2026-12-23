@@ -128,6 +128,7 @@ private const val KEY_MUST_BE_LITERAL =
     "a dictionary pattern key must be a literal or a capitalized atom"
 private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute"
 private val LOG = Logger.getInstance("eel.ide.EelAnalysis")
+private val CELL_RESULT_NAME = Regex("_\\d+")
 
 internal val EEL_METHODS: Set<Pair<String, Int>> = setOf(
             "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
@@ -185,6 +186,7 @@ internal fun PyReferenceExpression.isClassNameOfPattern(): Boolean =
     PsiTreeUtil.getParentOfType(this, PyClassPattern::class.java)?.classNameReference === this
 
 private class EelAnalyzer(private val file: PyFile) {
+    private val isNotebook = !file.isEelModule()
     private val diagnostics = LinkedHashMap<PsiElement, MutableList<EelDiagnostic>>()
     private val imports = LinkedHashMap<String, ImportInfo>()
     private val moduleArities = LinkedHashMap<String, MutableSet<Int>>()
@@ -1635,9 +1637,13 @@ private class EelAnalyzer(private val file: PyFile) {
         }
     }
 
+    private fun isCellResultName(name: String): Boolean =
+        isNotebook && (name == "_" || name == "__" || CELL_RESULT_NAME.matches(name))
+
     private fun analyzeNameReference(name: String?, target: PsiElement, scope: Scope) {
         if (name == null) return
         when {
+            isCellResultName(name) -> return
             name == "Timeout" -> {
                 report(target, TIMEOUT_ONLY)
                 return
@@ -1748,6 +1754,7 @@ private class EelAnalyzer(private val file: PyFile) {
             report(left, "name '$name' is reserved by the compiler")
             return true
         }
+        if (isCellResultName(name)) return false
         if (name == "_") {
             report(left, "wildcard '_' cannot be read as a variable")
             return true
@@ -1824,6 +1831,7 @@ private class EelAnalyzer(private val file: PyFile) {
     }
 
     private fun analyzeBareCall(name: String, target: PsiElement, arity: Int, scope: Scope) {
+        if (isCellResultName(name)) return
         when {
             name == "receive" -> {
                 if (arity > 0) report(target, "receive takes no arguments (use `case Timeout(ms):` for a timeout)")
@@ -2011,6 +2019,7 @@ private class EelAnalyzer(private val file: PyFile) {
     private fun analyzeGuardName(name: String?, target: PsiElement, scope: Scope) {
         if (name == null) return
         when {
+            isCellResultName(name) -> return
             name == "Timeout" -> {
                 report(target, TIMEOUT_ONLY)
                 return
@@ -2208,6 +2217,7 @@ private class EelAnalyzer(private val file: PyFile) {
         val message = when (name) {
             "print" -> if (arity != 1) "print takes exactly one argument, got $arity" else null
             "repr" -> if (arity != 1) "repr takes one argument, got $arity" else null
+            "bool" -> if (arity != 1) "bool takes one argument, got $arity" else null
             "enumerate" -> if (arity !in 1..2) "enumerate takes one or two arguments, got $arity" else null
             "len" -> if (arity != 1) "len takes one argument, got $arity" else null
             "send" -> if (arity != 2) "send takes a pid and a message, got $arity arguments" else null

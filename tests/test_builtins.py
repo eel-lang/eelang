@@ -127,3 +127,67 @@ def go(xs):
     (map(lambda x: x + 1, xs), reduce(xs))
 """
     assert run_module(src, ["m:go([1, 2])"]) == ["{[2,3],[2,1]}"]
+
+
+@needs_erl
+def test_bool_uses_if_truthiness():
+    src = """
+def falsy_values():
+    (bool(False), bool(None), bool(0), bool(0.0), bool(""), bool([]), bool(()), bool({}))
+
+def truthy_values():
+    (bool(True), bool(1), bool(-2), bool(0.5), bool("a"), bool([0]), bool((0,)), bool({"a": 0}), bool(Ok))
+
+def misc():
+    (bool(1 if [] else 0), bool(1 == 1), not bool("x"))
+"""
+    assert run_module(src, ["m:falsy_values()"]) == [
+        "{false,false,false,false,false,false,false,false}"
+    ]
+    assert run_module(src, ["m:truthy_values()"]) == [
+        "{true,true,true,true,true,true,true,true,true}"
+    ]
+    assert run_module(src, ["m:misc()"]) == ["{false,true,false}"]
+
+
+@needs_erl
+def test_bool_agrees_with_if_condition():
+    src = """
+def check(x):
+    a = bool(x)
+    b = True if x else False
+    a == b and bool(a) == a
+"""
+    falsy = ("0", "0.0", "[]", "#{}", "{}", "false", "nil", '<<"">>', "<<>>")
+    truthy = ("1", '<<"x">>', "[0]", "true")
+    for value in falsy + truthy:
+        assert run_module(src, [f"m:check({value})"]) == ["true"], value
+
+
+def test_bool_arity_and_value_errors():
+    for source, message in [
+        ("def f():\n    bool()\n", "bool takes one argument, got 0"),
+        ("def f():\n    bool(1, 2)\n", "bool takes one argument, got 2"),
+        ("def f():\n    g = bool\n    g\n", "builtin 'bool' is not a value"),
+    ]:
+        with pytest.raises(EelError, match=message):
+            compile_source(source, "src/m.eel", "m")
+
+
+@needs_erl
+def test_bool_builtin_is_shadowable_and_coexists_with_type_pattern():
+    src = """
+def via_local():
+    bool = lambda x: "shadowed"
+    bool(0)
+
+def via_type_pattern(x):
+    match x:
+        case bool():
+            bool(x)
+        case _:
+            False
+"""
+    assert run_module(
+        src, ["m:via_local()", "m:via_type_pattern(true)", "m:via_type_pattern(1)"]
+    ) == ['<<"shadowed">>', "true", "false"]

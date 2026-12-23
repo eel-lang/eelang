@@ -1103,6 +1103,8 @@ class Emitter:
             return remote_call(line, "eel_rt", "print", args)
         if name == "repr":
             return remote_call(line, "eel_rt", "repr", args)
+        if name == "bool":
+            return remote_call(line, "eel_rt", "truthy", args)
         if name == "zip":
             return remote_call(line, "eel_rt", "zip", [list_(line, args)])
         if name == "enumerate":

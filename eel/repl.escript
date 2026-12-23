@@ -1,8 +1,7 @@
 #!/usr/bin/env escript
 %%! +D -noshell -noinput
 %% Persistent eel REPL over binary ETF frames (spec.md §7.1, §21):
-%% raw stream open_port({fd, 0, 1}, [binary, eof]); explicit 4-byte BE length framing
-%% is assembled/prepended in Erlang (driver {packet, 4} misframes Windows pipes).
+%% loopback TCP socket (gen_tcp {packet, 4}) — avoids Windows fd-pipe CR translation.
 %% Requests (flat tuples, ReqId first):
 %%   {ReqId, cell, CellsDir, Forms, Removals, Commit}
 %%   {ReqId, compile_cell, CellsDir, Forms, Removals, Commit}
@@ -12,7 +11,6 @@
 %% Replies: {reply, ReqId, ok | error, Payload, Printed} — all via the Reader port owner.
 
 -define(CELL_COLLECTOR_MAX_BYTES, (64 * 1024 * 1024)).
--define(MAX_FRAME_BYTES, (512 * 1024 * 1024)).
 
 -record(st, {
     reader,
@@ -29,7 +27,7 @@
     removals = []
 }).
 
-main([RuntimeDir, KStr]) ->
+main([RuntimeDir, KStr, TcpPortStr]) ->
     logger:remove_handler(default),
     ok = logger:add_handler(default, logger_std_h, #{config => #{type => {device, standard_error}}}),
     {ok, _} = application:ensure_all_started(compiler),
@@ -50,76 +48,61 @@ main([RuntimeDir, KStr]) ->
     end,
     Pool = list_to_tuple([list_to_atom("eel_cell_slot_" ++ integer_to_list(I)) || I <- lists:seq(0, K - 1)]),
     Session = self(),
-    Reader = spawn(fun() -> reader_proc(Session) end),
-    _Port = receive
-        {port_ready, Reader, P0} -> P0;
+    Reader = spawn(fun() -> reader_proc(Session, TcpPortStr) end),
+    _Sock = receive
+        {port_ready, Reader, S0} -> S0;
         {port_failed, Reader} ->
-            io:format(standard_error, "open_port({fd, 0, 1}) failed~n", []),
+            io:format(standard_error, "gen_tcp loopback connect failed~n", []),
             halt(3)
-    after 5000 ->
-        io:format(standard_error, "open_port({fd, 0, 1}) timeout~n", []),
+    after 10000 ->
+        io:format(standard_error, "gen_tcp loopback connect timeout~n", []),
         halt(3)
     end,
     St = #st{reader = Reader, bindings = erl_eval:new_bindings(), pool = Pool, k = K},
     idle_loop(St).
 
-%% --- Reader process: sole owner of Port (reads {Port, ...} and writes port_command) ---
+%% --- Reader process: sole owner of TcpSock (receives {tcp, ...} and sends gen_tcp:send) ---
 
-reader_proc(Session) ->
+reader_proc(Session, TcpPortStr) ->
     process_flag(trap_exit, true),
-    try erlang:open_port({fd, 0, 1}, [binary, eof]) of
-        Port ->
-            Session ! {port_ready, self(), Port},
-            reader_loop(Port, Session, <<>>)
+    try gen_tcp:connect({127, 0, 0, 1}, list_to_integer(TcpPortStr), [binary, {packet, 4}], 10000) of
+        {ok, Sock} ->
+            Session ! {port_ready, self(), Sock},
+            reader_loop(Sock, Session)
     catch
         _:_ ->
             Session ! {port_failed, self()},
             ok
     end.
 
-reader_loop(Port, Session, Buf) ->
+reader_loop(Sock, Session) ->
     receive
-        {Port, {data, Data}} ->
-            case drain_frames(Session, <<Buf/binary, Data/binary>>) of
-                {ok, Rest} ->
-                    reader_loop(Port, Session, Rest);
-                fatal ->
+        {tcp, Sock, Bin} ->
+            case decode_incoming(Bin) of
+                {interrupt, IntId} ->
+                    Session ! {interrupt_req, IntId},
+                    reader_loop(Sock, Session);
+                {call, Term} ->
+                    Session ! {call_req, Term},
+                    reader_loop(Sock, Session);
+                bad ->
                     Session ! {port_fatal},
-                    try erlang:port_close(Port) catch _:_ -> ok end,
+                    gen_tcp:close(Sock),
                     ok
             end;
         {write_frame, Payload} when is_binary(Payload) ->
-            port_command(Port, <<(byte_size(Payload)):32/big, Payload/binary>>),
-            reader_loop(Port, Session, Buf);
-        {Port, eof} ->
+            _ = gen_tcp:send(Sock, Payload),
+            reader_loop(Sock, Session);
+        {tcp_closed, Sock} ->
             Session ! {port_eof},
             ok;
-        {'EXIT', Port, _Reason} ->
+        {tcp_error, Sock, _Reason} ->
+            Session ! {port_eof},
+            ok;
+        {'EXIT', Sock, _Reason} ->
             Session ! {port_eof},
             ok
     end.
-
-drain_frames(Session, <<Len:32/big, _/binary>> = Buf) ->
-    if
-        Len =:= 0 orelse Len > ?MAX_FRAME_BYTES ->
-            fatal;
-        byte_size(Buf) >= 4 + Len ->
-            <<_:32/big, Body:Len/binary, Tail/binary>> = Buf,
-            case decode_incoming(Body) of
-                {interrupt, IntId} ->
-                    Session ! {interrupt_req, IntId},
-                    drain_frames(Session, Tail);
-                {call, Term} ->
-                    Session ! {call_req, Term},
-                    drain_frames(Session, Tail);
-                bad ->
-                    fatal
-            end;
-        true ->
-            {ok, Buf}
-    end;
-drain_frames(_Session, Buf) ->
-    {ok, Buf}.
 
 decode_incoming(Bin) ->
     try binary_to_term(Bin) of

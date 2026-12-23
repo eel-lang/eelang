@@ -193,6 +193,14 @@ def test_close_stdin_during_infinite_receive_halts_cleanly(repl):
     assert not t.is_alive()
 
 
+def test_tcp_transport_preserves_cr_bytes_and_closes_clean(make_repl):
+    repl = make_repl()
+    s = "\r\n\r" * 30000
+    assert repl.eval_cell(_forms(repr(s)), (), True) == ("ok", "", repr(s))
+    repl.close()
+    assert repl.proc.returncode == 0
+
+
 def test_atomic_commit_removals_without_second_rpc(tmp_path, make_runner):
     assert not hasattr(ErlangRepl, "drop_bindings")
     assert not hasattr(Runner, "_drop_removals")

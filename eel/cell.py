@@ -103,12 +103,13 @@ def cell_defs(body: list[ast.stmt]) -> list[tuple[str, int, int, bool]]:
 
 
 def cell_form(remaining: list, fn: ast.FunctionDef, module, params: list[str],
-              exported: list[str]) -> list:
+              exported: list[str], save_result=None) -> list:
     """``[call(fun(inputs) -> …, inputs)]``: the cell as one expression.
 
     ``remaining`` are the cell's statements except imports, ``fn`` the synthetic function
     around them and ``exported`` the names whose values leave the cell: the result is
-    ``{eel_cell, Value, [{Name, Value}, …]}``.
+    ``{eel_cell, Value, [{Name, Value}, …]}``.  ``save_result`` is an extra binding key
+    atom (in addition to ``exported``) under which ``Value`` itself is stored on commit.
     """
     emitter = emit.Emitter(module)
     emitter.temp = 0
@@ -122,6 +123,10 @@ def cell_form(remaining: list, fn: ast.FunctionDef, module, params: list[str],
         )
         for name in exported
     ]
+    if save_result is not None:
+        pairs.append(
+            tuple_(last_line, [atom(last_line, save_result), var(last_line, result)])
+        )
     wrapped = body[:-1] + [
         match_(last_line, var(last_line, result), body[-1]),
         tuple_(

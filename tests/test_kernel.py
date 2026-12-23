@@ -949,3 +949,85 @@ def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
     finally:
         kc.stop_channels()
         km.shutdown_kernel(now=True)
+
+
+@needs_erl
+def test_cell_result_last_previous_and_number(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "40"), ("b", "_ + 2"), ("c", "__ + _"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "40")
+    run_ok(runner, nb, "b", "42")
+    run_ok(runner, nb, "c", "82")
+    assert runner.run("_ + _", cell_id="extra")[2] == "164"
+    assert runner.run("_1 * 2", cell_id="by-num", execution_count=12)[2] == "80"
+    assert runner.run("_12", cell_id="prev-count", execution_count=13)[2] == "80"
+    # `_` follows execution order, not position in the document or `last` ownership
+    assert runner.run("7", cell_id="other", execution_count=20)[2] == "7"
+    assert runner.run("_20", cell_id="by20", execution_count=21)[2] == "7"
+    assert runner.run("_", cell_id="by-last", execution_count=22)[2] == "7"
+    # re-executing the last cell gives `_` its new value and keeps counts unique
+    run_ok(runner, nb, "a", "40")
+    assert runner.session.result_history.count(
+        runner.session.numbers["a"]
+    ) == 1
+    assert runner.run("_", cell_id="after-rerun")[2] == "40"
+    # `_N` survives for any earlier successful run, not only the last cell's count
+    assert runner.run("_1", cell_id="by-one")[2] == "40"
+    ue = runner.eval_user_expressions({"last": "_", "first": "_1"})
+    assert ue["last"]["status"] == "ok" and ue["last"]["data"]["text/plain"] == "40"
+    assert ue["first"]["status"] == "ok" and ue["first"]["data"]["text/plain"] == "40"
+
+
+@needs_erl
+def test_cell_result_unavailable_failed_and_silent_runs(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "10"), ("b", "20"), ("c", "1 / 0"))
+    runner = start_runner(nb)
+    status, _p, err = runner.run("_", cell_id="early")
+    assert status == "error" and "cannot read '_'" in err
+    assert runner.run("10", cell_id="a", execution_count=5)[0] == "ok"
+    status, _p, err = runner.run("__", cell_id="early2")
+    assert status == "error" and "cannot read '__'" in err
+    assert runner.run("_5 + 1", cell_id="after5", execution_count=6) == ("ok", "", "11")
+    # failed cell (run 7) does not update `_`, `__` or make `_7` readable
+    failed = runner.run(nb.code("c"), cell_id="c", execution_count=7)
+    assert failed[0] == "error"
+    assert runner.run("_", cell_id="still-b")[2] == "11"
+    status, _p, err = runner.run("_7", cell_id="no7", execution_count=8)
+    assert status == "error" and "_7" in err and "cell 7" in err
+    # compile error also leaves results alone
+    status, _p, _err = runner.run("_9", cell_id="compile-fail", execution_count=9)
+    assert status == "error"
+    assert runner.run("_", cell_id="still-b2")[2] == "11"
+    # service execution (commit=False) reads `_` without changing the result history
+    before = list(runner.session.result_history)
+    assert runner.run_service("_") == ("ok", "", "11")
+    assert runner.run_service("123") == ("ok", "", "123")
+    assert runner.session.result_history == before
+    assert runner.run("_", cell_id="still-b3")[2] == "11"
+
+
+@needs_erl
+def test_cell_result_wildcard_and_reserved_names(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("w", "(_, x) = (99, 5)\nmatch x:\n    case _:\n        _x = _\n        _x + 1"),
+        ("a", "123"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "123")
+    run_ok(runner, nb, "w", "124")
+
+    bad_cases = [
+        "__ = 1",
+        "_12 = 1",
+        "def f(__):\n    __",
+        "(lambda __: __)(1)",
+        "from math import sqrt as _3",
+        "_eel_result_1",
+        "def g(_eel_result_x):\n    1",
+    ]
+    for index, code in enumerate(bad_cases):
+        status, _p, err = runner.run(code, cell_id=f"bad{index}")
+        assert status == "error", code
+        assert "reserved" in err, (code, err)
+    assert runner.run("_", cell_id="check-last")[2] == "124"

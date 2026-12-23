@@ -192,7 +192,10 @@ class Runner:
         }
         for name, expr_str in expressions.items():
             try:
-                forms = compile_expression(expr_str, live_values, live_imports)
+                forms = compile_expression(
+                    expr_str, live_values, live_imports,
+                    result_history=self.session.result_history,
+                )
             except (EelError, SyntaxError) as exc:
                 text = self._format_compile_exc(exc)
                 if text.startswith("eel: "):

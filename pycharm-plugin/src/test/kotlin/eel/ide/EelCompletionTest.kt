@@ -48,7 +48,7 @@ class EelCompletionTest : BasePlatformTestCase() {
     fun test_no_python_builtin_or_exception_leaks() {
         val pythonOnly = listOf(
             // builtins (except those eel provides itself: print, repr, zip, enumerate, range, len, map, reduce)
-            "abs", "all", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
+            "abs", "all", "any", "ascii", "bin", "breakpoint", "bytearray", "bytes",
             "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
             "divmod", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
             "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
@@ -78,7 +78,7 @@ class EelCompletionTest : BasePlatformTestCase() {
         for (builtin in listOf(
             "print", "repr", "zip", "enumerate", "range", "len", "map", "reduce",
             "send", "self", "spawn", "spawn_link", "spawn_monitor", "whereis", "exit",
-            "sleep", "app", "apps",
+            "sleep", "app", "apps", "bool",
         )) {
             assertTrue("eel builtin '$builtin' did not complete", builtin in names)
         }

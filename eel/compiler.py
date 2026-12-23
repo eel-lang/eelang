@@ -16,7 +16,7 @@ import tempfile
 import threading
 
 from . import __version__, analysis, checks, emit, etf, frontend, toolchain
-from .rpc import FrameClient, RpcError
+from .rpc import FrameClient, RpcError, accept_loopback, listen_loopback
 from .errors import CompilerBug, EelError, nesting_limit
 from .term import Atom, term_to_erlang
 
@@ -119,13 +119,23 @@ class CompilerProcess:
                     self._client.close()
                 except Exception:
                     pass
+            lsock, port = listen_loopback()
             self._proc = subprocess.Popen(
-                [_escript(), str(ESCRIPT)],
+                [_escript(), str(ESCRIPT), str(port)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            client = FrameClient(self._proc, default_timeout=30.0)
+            try:
+                sock = accept_loopback(lsock, timeout=15.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5)
+                except Exception:
+                    pass
+                raise EelError("compiler process did not connect over loopback")
+            client = FrameClient(self._proc, default_timeout=30.0, sock=sock)
             self._client = client
             self.starts += 1
             return client
@@ -183,7 +193,8 @@ class CompilerProcess:
                     pass
             elif proc is not None:
                 try:
-                    proc.stdin.close()
+                    if proc.stdin is not None:
+                        proc.stdin.close()
                     proc.wait(timeout=5)
                 except Exception:
                     try:

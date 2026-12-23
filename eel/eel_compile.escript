@@ -1,56 +1,32 @@
 #!/usr/bin/env escript
 %%! -noshell -noinput
-%% Binary ETF frame compile helper over raw stream open_port({fd, 0, 1}, [binary, eof])
-%% with explicit 4-byte BE length framing in Erlang (no {packet, 4} driver).
+%% Binary ETF frame compile helper over loopback TCP (gen_tcp {packet, 4}).
 %% Requests: {ReqId, compile, EtfPath, ErlBool} | {ReqId, runtime, SrcPath, EbinDir} | {ReqId, pp, EtfPath}.
-%% Replies: {reply, ReqId, ok | error, PayloadBin, <<>>} via port_command from port owner.
 
--define(MAX_FRAME_BYTES, (512 * 1024 * 1024)).
-
-main([]) ->
+main([TcpPortStr]) ->
     logger:remove_handler(default),
     ok = logger:add_handler(default, logger_std_h, #{config => #{type => {device, standard_error}}}),
     application:ensure_all_started(compiler),
-    Port = erlang:open_port({fd, 0, 1}, [binary, eof]),
-    loop(Port, <<>>),
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, list_to_integer(TcpPortStr), [binary, {packet, 4}], 10000),
+    loop(Sock),
     halt(0).
 
-loop(Port, Buf) ->
+loop(Sock) ->
     receive
-        {Port, {data, Data}} ->
-            case drain_requests(Port, <<Buf/binary, Data/binary>>) of
-                {ok, Rest} ->
-                    loop(Port, Rest);
+        {tcp, Sock, Bin} ->
+            case decode_req(Bin) of
+                {ok, ReplyTerm} ->
+                    ok = gen_tcp:send(Sock, term_to_binary(ReplyTerm)),
+                    loop(Sock);
                 fatal ->
-                    try erlang:port_close(Port) catch _:_ -> ok end,
+                    gen_tcp:close(Sock),
                     halt(2)
             end;
-        {Port, eof} ->
-            try erlang:port_close(Port) catch _:_ -> ok end,
+        {tcp_closed, Sock} ->
             halt(0);
-        {Port, closed} ->
+        {tcp_error, Sock, _Reason} ->
             halt(0)
     end.
-
-drain_requests(Port, <<Len:32/big, _/binary>> = Buf) ->
-    if
-        Len =:= 0 orelse Len > ?MAX_FRAME_BYTES ->
-            fatal;
-        byte_size(Buf) >= 4 + Len ->
-            <<_:32/big, Body:Len/binary, Tail/binary>> = Buf,
-            case decode_req(Body) of
-                {ok, ReplyTerm} ->
-                    ReplyBin = term_to_binary(ReplyTerm),
-                    port_command(Port, <<(byte_size(ReplyBin)):32/big, ReplyBin/binary>>),
-                    drain_requests(Port, Tail);
-                fatal ->
-                    fatal
-            end;
-        true ->
-            {ok, Buf}
-    end;
-drain_requests(_Port, Buf) ->
-    {ok, Buf}.
 
 decode_req(Bin) ->
     try binary_to_term(Bin) of

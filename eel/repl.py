@@ -15,7 +15,7 @@ import tempfile
 from .compiler import COMPILER, _runtime_path
 from .emit import variable_name
 from .errors import EelError
-from .rpc import FrameClient, RpcError
+from .rpc import FrameClient, RpcError, accept_loopback, listen_loopback
 from .term import Atom
 from .toolchain import erlang_bin, find_escript  # noqa: F401 — erlang_bin re-exported for kernel.install_kernelspec
 
@@ -114,16 +114,26 @@ class ErlangRepl:
         if os.environ.get("ERL_FLAGS"):
             flags = f"{flags} {os.environ['ERL_FLAGS']}"
         env["ERL_FLAGS"] = flags
+        lsock, tcp_port = listen_loopback()
         self.proc = subprocess.Popen(
-            [escript, str(ESCRIPT), str(runtime_dir), str(self._pool_size)],
+            [escript, str(ESCRIPT), str(runtime_dir), str(self._pool_size), str(tcp_port)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            # Binary pipes (no text=True): 4-byte BE length + ETF must not be recoded.
             start_new_session=True,
         )
-        self._client = FrameClient(self.proc, default_timeout=120.0)
+        try:
+            sock = accept_loopback(lsock, timeout=15.0)
+        except Exception as exc:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            shutil.rmtree(self._cells_dir, ignore_errors=True)
+            raise EelError("REPL process did not connect over loopback") from exc
+        self._client = FrameClient(self.proc, default_timeout=120.0, sock=sock)
         self._cell = 0
         self._closed = False
 
@@ -236,7 +246,7 @@ class ErlangRepl:
     def interrupt(self) -> None:
         """Nonblocking fire-and-forget interrupt (self-pipe inside `FrameClient`).
 
-        No `drain` parameter, no `readline`, no direct write to `proc.stdin`, safe to
+        No `drain` parameter, no `readline`, no direct write to the socket, safe to
         call from `_sigint` / `KeyboardInterrupt` handling.  Replies to `interrupt`
         frames carry `IntReqId` values that are never added to `_expected`, so the
         reader thread drops them without growing `_ready` or shifting other replies.

@@ -22,7 +22,7 @@ internal object EelNames {
     val BUILTIN_FUNCTIONS = setOf(
         "print", "repr", "zip", "enumerate", "range", "len", "map", "reduce",
         "send", "self", "spawn", "spawn_link", "spawn_monitor", "whereis", "exit",
-        "sleep", "app", "apps",
+        "sleep", "app", "apps", "bool",
     )
 
     /** Defined by the runtime and resolved by name like any other, so nothing in a file points at them. */

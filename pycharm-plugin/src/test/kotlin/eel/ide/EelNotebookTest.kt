@@ -32,6 +32,13 @@ class EelNotebookTest : BasePlatformTestCase() {
         assertEquals(listOf("loop For is forbidden — eel has no mutation"), messages)
     }
 
+    fun test_cell_results_are_readable_and_underscore_stays_a_wildcard_in_patterns() {
+        val python = pythonViewOf(
+            twoCellNotebook("1 + 2\\n", "[_, __, _12, _ + 1]\\n(_, x) = (1, 2)\\nx\\n")
+        )
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
     fun test_a_cell_is_a_body_so_return_belongs_in_its_tail() {
         // two cells: `return` is in tail position in each of them
         val python = pythonViewOf(twoCellNotebook("return 1\\n", "x = 2\\nreturn x\\n"))

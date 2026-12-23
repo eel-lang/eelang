@@ -601,6 +601,28 @@ class EelHighlightingTest : BasePlatformTestCase() {
         assertMessage("builtin 'repr' is not a decorator", "@repr\ndef f():\n    1")
     }
 
+    fun test_bool_builtin() {
+        checkValid(
+            """
+            def f(x):
+                bool(x)
+
+            def g(x):
+                match x:
+                    case bool():
+                        True
+                    case _:
+                        bool(x)
+            """,
+        )
+        assertMessage("bool takes one argument, got 0", "def f():\n    bool()")
+        assertMessage("bool takes one argument, got 2", "def f(x):\n    bool(x, x)")
+        assertMessage(
+            "builtin 'bool' is not a value — wrap it in a lambda",
+            "def f():\n    g = bool\n    g",
+        )
+    }
+
     fun test_map_and_reduce_builtins() {
         checkValid(
             """
