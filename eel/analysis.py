@@ -10,6 +10,7 @@ returns, comprehension targets and calls, and annotates the AST nodes the emitte
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 
 from .errors import EelError
 from .frontend import (
@@ -121,6 +122,8 @@ class Analyzer:
         #: The final scope of the last function analyzed (the cell session reads the
         #: definitely-bound names of its synthetic cell function from here).
         self.last_scope: Scope | None = None
+        self._branch_depth = 0
+        self._ast_depth = 0
         self.module_arities: dict[str, set] = {}
         for fn in module.functions:
             arity = len(fn.args.posonlyargs) + len(fn.args.args)
@@ -351,11 +354,15 @@ class Analyzer:
                 "parameters with defaults/vararg/kwonly are not supported", line
             )
         names = []
+        seen_params: set[str] = set()
         for arg in args.args:
             name = arg.arg
             if name == "_":
                 names.append(name)
                 continue
+            if name in seen_params:
+                raise EelError(f"duplicate parameter {name!r}", line)
+            seen_params.add(name)
             if name[0].isupper():
                 raise EelError(
                     "capitalized names are atoms — a parameter name is lowercase", line
@@ -403,11 +410,34 @@ class Analyzer:
             for name, arity in cell_functions.items():
                 if name in scope.bound:
                     scope.fun_arities[name] = arity
-        self.analyze_block(node.body, scope, tail=True)
+        saved_branch_depth = self._branch_depth
+        self._branch_depth = 0
+        try:
+            self.analyze_block(node.body, scope, tail=True)
+        finally:
+            self._branch_depth = saved_branch_depth
         self.last_scope = scope
 
     def analyze_top_function(self, node: ast.FunctionDef) -> None:
         self.analyze_function(node, None, top=True)
+
+    @contextmanager
+    def _in_branch(self):
+        self._branch_depth += 1
+        try:
+            yield
+        finally:
+            self._branch_depth -= 1
+
+    def _enter_ast_depth(self, node) -> int:
+        self._ast_depth += 1
+        if self._ast_depth > 500:
+            self._ast_depth -= 1
+            raise EelError("the code is nested too deeply", getattr(node, "lineno", None) or 1)
+        return self._ast_depth
+
+    def _leave_ast_depth(self) -> None:
+        self._ast_depth -= 1
 
     # --- statements ---
 
@@ -417,82 +447,99 @@ class Analyzer:
             self.analyze_stmt(stmt, scope, is_tail)
 
     def analyze_stmt(self, node: ast.stmt, scope: Scope, is_tail: bool) -> None:
-        line = node.lineno
-        if isinstance(node, ast.FunctionDef):
-            name = node.name
-            if name == "_":
-                raise EelError("function name '_' is reserved", line)
-            if name[0].isupper():
-                raise EelError(
-                    "capitalized names are atoms — a function name is lowercase", line
-                )
-            if name in RESERVED_NAMES:
-                raise EelError(f"name {name!r} is reserved by the compiler", line)
-            if name in self.imports:
-                raise EelError(f"defining imported function {name!r}", line)
-            # Decorators are evaluated before the new name is bound, as in Python.
-            for dec in node.decorator_list:
-                self.analyze_decorator(dec, scope)
-            fresh = self.bind_pattern_name(name, scope, line)
-            if fresh:
-                scope.fun_arities[name] = len(node.args.posonlyargs) + len(node.args.args)
-            self.analyze_function(node, scope, top=False, own_name=name)
-            return
-        if isinstance(node, ast.AsyncFunctionDef):
-            raise EelError("async functions are not supported", line)
-        if isinstance(node, ast.Assign):
-            if len(node.targets) != 1:
-                raise EelError("chained assignment a = b = … is not supported", line)
-            self.analyze_expr(node.value, scope)
-            self.analyze_target_expr(node.targets[0], scope, mode="assign")
-            return
-        if isinstance(node, ast.AnnAssign):
-            if node.value is None:
-                raise EelError(
-                    "annotation without a value is not supported", line
-                )
-            if not isinstance(node.target, ast.Name):
-                raise EelError("annotation is only allowed on a name", line)
-            self.analyze_expr(node.value, scope)
-            self.analyze_target_expr(node.target, scope, mode="assign")
-            return
-        if isinstance(node, ast.AugAssign):
-            raise EelError("augmented assignment is not supported", line)
-        if isinstance(node, ast.Expr):
-            self.analyze_expr(node.value, scope)
-            return
-        if isinstance(node, ast.Return):
-            if not is_tail:
-                raise EelError("return is allowed only in tail position", line)
-            if node.value is not None:
+        self._enter_ast_depth(node)
+        try:
+            line = node.lineno
+            if isinstance(node, ast.FunctionDef):
+                name = node.name
+                if name == "_":
+                    raise EelError("function name '_' is reserved", line)
+                if name[0].isupper():
+                    raise EelError(
+                        "capitalized names are atoms — a function name is lowercase", line
+                    )
+                if name in RESERVED_NAMES:
+                    raise EelError(f"name {name!r} is reserved by the compiler", line)
+                if name in self.imports:
+                    raise EelError(f"defining imported function {name!r}", line)
+                # Decorators are evaluated before the new name is bound, as in Python.
+                for dec in node.decorator_list:
+                    self.analyze_decorator(dec, scope)
+                if self._branch_depth > 0:
+                    s = scope
+                    already = False
+                    while s is not None:
+                        if name in s.bound or name in s.maybe:
+                            already = True
+                            break
+                        s = s.parent
+                    if already:
+                        raise EelError(
+                            f"name {name!r} is already defined — a def in a branch cannot replace an existing binding",
+                            line,
+                        )
+                fresh = self.bind_pattern_name(name, scope, line)
+                if fresh:
+                    scope.fun_arities[name] = len(node.args.posonlyargs) + len(node.args.args)
+                self.analyze_function(node, scope, top=False, own_name=name)
+                return
+            if isinstance(node, ast.AsyncFunctionDef):
+                raise EelError("async functions are not supported", line)
+            if isinstance(node, ast.Assign):
+                if len(node.targets) != 1:
+                    raise EelError("chained assignment a = b = … is not supported", line)
                 self.analyze_expr(node.value, scope)
-            return
-        if isinstance(node, ast.Pass):
-            return
-        if isinstance(node, ast.If):
-            self.analyze_if(node, scope, is_tail)
-            return
-        if isinstance(node, ast.Match):
-            self.analyze_match(node, scope, is_tail)
-            return
-        if isinstance(node, ast.Try):
-            self.analyze_try(node, scope, is_tail)
-            return
-        if isinstance(node, ast.TryStar):
-            raise EelError("except* is not supported", line)
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            raise EelError("imports are only allowed at the top level", line)
-        if isinstance(node, (ast.For, ast.While)):
-            raise EelError(
-                f"loop {type(node).__name__} is forbidden — eel has no mutation", line
-            )
-        if isinstance(node, ast.ClassDef):
-            raise EelError("classes are not supported — eel has no types", line)
-        if isinstance(node, ast.Assert):
-            raise EelError("assert is not supported", line)
-        if isinstance(node, ast.Delete):
-            raise EelError("del is forbidden", line)
-        raise EelError(f"statement {type(node).__name__} is not supported", line)
+                self.analyze_target_expr(node.targets[0], scope, mode="assign")
+                return
+            if isinstance(node, ast.AnnAssign):
+                if node.value is None:
+                    raise EelError(
+                        "annotation without a value is not supported", line
+                    )
+                if not isinstance(node.target, ast.Name):
+                    raise EelError("annotation is only allowed on a name", line)
+                self.analyze_expr(node.value, scope)
+                self.analyze_target_expr(node.target, scope, mode="assign")
+                return
+            if isinstance(node, ast.AugAssign):
+                raise EelError("augmented assignment is not supported", line)
+            if isinstance(node, ast.Expr):
+                self.analyze_expr(node.value, scope)
+                return
+            if isinstance(node, ast.Return):
+                if not is_tail:
+                    raise EelError("return is allowed only in tail position", line)
+                if node.value is not None:
+                    self.analyze_expr(node.value, scope)
+                return
+            if isinstance(node, ast.Pass):
+                return
+            if isinstance(node, ast.If):
+                self.analyze_if(node, scope, is_tail)
+                return
+            if isinstance(node, ast.Match):
+                self.analyze_match(node, scope, is_tail)
+                return
+            if isinstance(node, ast.Try):
+                self.analyze_try(node, scope, is_tail)
+                return
+            if isinstance(node, ast.TryStar):
+                raise EelError("except* is not supported", line)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                raise EelError("imports are only allowed at the top level", line)
+            if isinstance(node, (ast.For, ast.While)):
+                raise EelError(
+                    f"loop {type(node).__name__} is forbidden — eel has no mutation", line
+                )
+            if isinstance(node, ast.ClassDef):
+                raise EelError("classes are not supported — eel has no types", line)
+            if isinstance(node, ast.Assert):
+                raise EelError("assert is not supported", line)
+            if isinstance(node, ast.Delete):
+                raise EelError("del is forbidden", line)
+            raise EelError(f"statement {type(node).__name__} is not supported", line)
+        finally:
+            self._leave_ast_depth()
 
     def analyze_if(self, node: ast.If, scope: Scope, is_tail: bool) -> None:
         # Flatten an if/elif/else chain.
@@ -509,16 +556,24 @@ class Analyzer:
         for test, body in chain:
             self.analyze_expr(test, scope)
             branch_scope = scope.copy()
-            self.analyze_block(body, branch_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(body, branch_scope, is_tail)
             paths.append(branch_scope)
         else_scope = scope.copy()
         if else_body:
-            self.analyze_block(else_body, else_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(else_body, else_scope, is_tail)
         paths.append(else_scope)
         self.merge_paths(scope, paths)
 
     def analyze_match(self, node: ast.Match, scope: Scope, is_tail: bool) -> None:
         line = node.lineno
+        before_bound = set(scope.bound)
+        pre_bound_all: set = set()
+        s = scope
+        while s is not None:
+            pre_bound_all |= set(s.bound)
+            s = s.parent
         is_receive = False
         if isinstance(node.subject, ast.Call) and isinstance(node.subject.func, ast.Name) \
                 and node.subject.func.id == "receive":
@@ -555,20 +610,11 @@ class Analyzer:
                 continue
             ordinary.append(case)
 
-        if not is_receive:
-            if len(node.cases) == 1 and not ordinary:
-                raise EelError("match without case clauses", line)
-            if len(node.cases) == 1 and ordinary:
-                case = ordinary[0]
-                if case.guard is None and not pattern_is_complex(case.pattern):
-                    raise EelError(
-                        "a single-branch match with a plain pattern is not allowed — "
-                        "use `=`",
-                        case.pattern.lineno,
-                    )
-        else:
+        if is_receive:
             if not ordinary and timeout_case is None:
                 raise EelError("receive without case clauses", line)
+        elif len(node.cases) == 1 and not ordinary:
+            raise EelError("match without case clauses", line)
 
         paths = []
         for case in ordinary:
@@ -577,16 +623,20 @@ class Analyzer:
             self.analyze_pattern(case.pattern, clause_scope, "case", seen)
             if case.guard is not None:
                 self.analyze_guard(case.guard, clause_scope)
-            self.analyze_block(case.body, clause_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(case.body, clause_scope, is_tail)
             paths.append(clause_scope)
         if timeout_case is not None:
             timeout_expr = timeout_case.pattern._eel_timeout_expr
             self.analyze_expr(timeout_expr, scope)
             after_scope = scope.copy()
-            self.analyze_block(timeout_case.body, after_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(timeout_case.body, after_scope, is_tail)
             paths.append(after_scope)
         if paths:
             self.merge_paths(scope, paths)
+        node._eel_match_prebound = frozenset(pre_bound_all)
+        node._eel_match_exports = tuple(sorted(scope.bound - before_bound))
 
     def analyze_try(self, node: ast.Try, scope: Scope, is_tail: bool) -> None:
         """Analyse ``try/except/else/finally`` and annotate its branch exports.
@@ -604,7 +654,8 @@ class Analyzer:
                 raise EelError("bare except must be last", handler.lineno)
 
         body_scope = scope.copy()
-        self.analyze_block(node.body, body_scope, is_tail and not node.orelse)
+        with self._in_branch():
+            self.analyze_block(node.body, body_scope, is_tail and not node.orelse)
         body_new = tuple(sorted(body_scope.bound - s0))
 
         handler_scopes: list[Scope] = []
@@ -621,11 +672,13 @@ class Analyzer:
                         hline,
                     )
                 self.bind_pattern_name(alias, handler_scope, hline)
-            self.analyze_block(handler.body, handler_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(handler.body, handler_scope, is_tail)
             handler_scopes.append(handler_scope)
 
         if node.orelse:
-            self.analyze_block(node.orelse, body_scope, is_tail)
+            with self._in_branch():
+                self.analyze_block(node.orelse, body_scope, is_tail)
         # body_scope is the normal-completion scope now (the else branch ran above).
         pre_finally = scope.copy()
         self.merge_paths(pre_finally, [body_scope, *handler_scopes])
@@ -640,7 +693,8 @@ class Analyzer:
                 pre_finally.bound | pre_finally.maybe
             ) - finally_entry.bound
             final_scope = finally_entry.copy()
-            self.analyze_block(node.finalbody, final_scope, tail=False)
+            with self._in_branch():
+                self.analyze_block(node.finalbody, final_scope, tail=False)
             core_exports = tuple(sorted(pre_finally.bound - s0))
             final_new = tuple(sorted(final_scope.bound - s0))
             bound = pre_finally.bound | final_scope.bound
@@ -673,77 +727,81 @@ class Analyzer:
     # --- targets (assignment / comprehension) ---
 
     def analyze_target_expr(self, node: ast.AST, scope: Scope, *, mode: str) -> set:
-        line = getattr(node, "lineno", 1)
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name == "_":
-                return set()
-            if name[0].isupper():
-                if name in RESERVED_NAMES:
-                    raise EelError(f"name {name!r} is reserved by the compiler", line)
-                return set()  # an atom literal in a pattern
-            self.bind_pattern_name(name, scope, line)
-            return {name}
-        if isinstance(node, ast.Tuple):
-            names: set = set()
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    raise EelError("* is not allowed in a tuple pattern", line)
-                names |= self.analyze_target_expr(item, scope, mode=mode)
-            return names
-        if isinstance(node, ast.List):
-            stars = [i for i, it in enumerate(node.elts) if isinstance(it, ast.Starred)]
-            if stars and (len(stars) != 1 or stars[0] != len(node.elts) - 1):
-                raise EelError(
-                    "only one star, and at the end of the pattern", line
-                )
-            names = set()
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    value = item.value
-                    if not isinstance(value, ast.Name):
-                        raise EelError(
-                            "star is only allowed for a lowercase name", line
-                        )
-                    if value.id == "_":
-                        continue
-                    if value.id == "Timeout":
-                        raise EelError(TIMEOUT_ONLY, line)
-                    if value.id[0].isupper():
-                        raise EelError(
-                            "star is only allowed for a lowercase name", line
-                        )
-                    self.bind_pattern_name(value.id, scope, value.lineno)
-                    names.add(value.id)
-                else:
+        self._enter_ast_depth(node)
+        try:
+            line = getattr(node, "lineno", 1)
+            if isinstance(node, ast.Name):
+                name = node.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name == "_":
+                    return set()
+                if name[0].isupper():
+                    if name in RESERVED_NAMES:
+                        raise EelError(f"name {name!r} is reserved by the compiler", line)
+                    return set()  # an atom literal in a pattern
+                self.bind_pattern_name(name, scope, line)
+                return {name}
+            if isinstance(node, ast.Tuple):
+                names: set = set()
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError("* is not allowed in a tuple pattern", line)
                     names |= self.analyze_target_expr(item, scope, mode=mode)
-            return names
-        if isinstance(node, ast.Dict):
-            names = set()
-            for key, value in zip(node.keys, node.values):
-                if key is None:
-                    raise EelError("** in a pattern is not supported", line)
-                self.check_pattern_key_expr(key)
-                names |= self.analyze_target_expr(value, scope, mode=mode)
-            return names
-        if isinstance(node, ast.Constant):
-            self.check_literal_constant(node.value, line)
-            return set()
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-            if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (
-                int, float
-            ):
+                return names
+            if isinstance(node, ast.List):
+                stars = [i for i, it in enumerate(node.elts) if isinstance(it, ast.Starred)]
+                if stars and (len(stars) != 1 or stars[0] != len(node.elts) - 1):
+                    raise EelError(
+                        "only one star, and at the end of the pattern", line
+                    )
+                names = set()
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        value = item.value
+                        if not isinstance(value, ast.Name):
+                            raise EelError(
+                                "star is only allowed for a lowercase name", line
+                            )
+                        if value.id == "_":
+                            continue
+                        if value.id == "Timeout":
+                            raise EelError(TIMEOUT_ONLY, line)
+                        if value.id[0].isupper():
+                            raise EelError(
+                                "star is only allowed for a lowercase name", line
+                            )
+                        self.bind_pattern_name(value.id, scope, value.lineno)
+                        names.add(value.id)
+                    else:
+                        names |= self.analyze_target_expr(item, scope, mode=mode)
+                return names
+            if isinstance(node, ast.Dict):
+                names = set()
+                for key, value in zip(node.keys, node.values):
+                    if key is None:
+                        raise EelError("** in a pattern is not supported", line)
+                    self.check_pattern_key_expr(key)
+                    names |= self.analyze_target_expr(value, scope, mode=mode)
+                return names
+            if isinstance(node, ast.Constant):
+                self.check_literal_constant(node.value, line)
                 return set()
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (
+                    int, float
+                ):
+                    return set()
+                raise EelError("unsupported assignment pattern", line)
+            if isinstance(node, ast.Starred):
+                raise EelError("star is only allowed in a list pattern", line)
+            if isinstance(node, ast.Call):
+                raise EelError(
+                    "type patterns are only allowed in match/case", line
+                )
             raise EelError("unsupported assignment pattern", line)
-        if isinstance(node, ast.Starred):
-            raise EelError("star is only allowed in a list pattern", line)
-        if isinstance(node, ast.Call):
-            raise EelError(
-                "type patterns are only allowed in match/case", line
-            )
-        raise EelError("unsupported assignment pattern", line)
+        finally:
+            self._leave_ast_depth()
 
     def bind_comprehension_target(self, target: ast.AST, scope: Scope) -> None:
         names: list[str] = []
@@ -820,6 +878,11 @@ class Analyzer:
             if isinstance(value, complex):
                 raise EelError("complex literals are not supported", line)
             raise EelError("unsupported literal", line)
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise EelError("string literal cannot be encoded as UTF-8 (lone surrogate)", line) from None
         if value is not None and not isinstance(value, (bool, int, float, str)):
             raise EelError(f"unsupported literal {value!r}", line)
 
@@ -917,283 +980,291 @@ class Analyzer:
     def analyze_pattern(
         self, pat: ast.AST, scope: Scope, mode: str, seen: set
     ) -> set:
-        line = getattr(pat, "lineno", 1)
-        if isinstance(pat, ast.MatchValue):
-            self.check_pattern_value(pat.value, line)
-            return set()
-        if isinstance(pat, ast.MatchSingleton):
-            if pat.value not in (True, False, None):
-                raise EelError("unsupported literal pattern", line)
-            return set()
-        if isinstance(pat, ast.MatchAs):
-            if pat.pattern is not None:
-                raise EelError("as-pattern is not supported", line)
-            if pat.name is None or pat.name == "_":
+        self._enter_ast_depth(pat)
+        try:
+            line = getattr(pat, "lineno", 1)
+            if isinstance(pat, ast.MatchValue):
+                self.check_pattern_value(pat.value, line)
                 return set()
-            if pat.name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if pat.name[0].isupper():
-                if pat.name in RESERVED_NAMES:
-                    raise EelError(
-                        f"name {pat.name!r} is reserved by the compiler", line
-                    )
-                return set()  # an atom literal, not a capture
-            if mode == "case":
-                if pat.name in seen:
-                    raise EelError(
-                        f"duplicate name {pat.name!r} in a pattern", line
-                    )
-                seen.add(pat.name)
-            self.bind_pattern_name(pat.name, scope, line)
-            return {pat.name}
-        if isinstance(pat, ast.MatchStar):
-            if pat.name is None or pat.name == "_":
+            if isinstance(pat, ast.MatchSingleton):
+                if pat.value not in (True, False, None):
+                    raise EelError("unsupported literal pattern", line)
                 return set()
-            if pat.name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if pat.name[0].isupper():
-                raise EelError("star is only allowed for a lowercase name", line)
-            if mode == "case":
-                if pat.name in seen:
-                    raise EelError(f"duplicate name {pat.name!r} in a pattern", line)
-                seen.add(pat.name)
-            self.bind_pattern_name(pat.name, scope, line)
-            return {pat.name}
-        if isinstance(pat, ast.MatchSequence):
-            is_list = pattern_bracket(pat, self.chars) == "["
-            star_indices = [
-                i for i, item in enumerate(pat.patterns)
-                if isinstance(item, ast.MatchStar)
-            ]
-            if star_indices:
-                if not is_list:
-                    raise EelError("* is only allowed in a list pattern", line)
-                if len(star_indices) != 1 or star_indices[0] != len(pat.patterns) - 1:
+            if isinstance(pat, ast.MatchAs):
+                if pat.pattern is not None:
+                    raise EelError("as-pattern is not supported", line)
+                if pat.name is None or pat.name == "_":
+                    return set()
+                if pat.name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if pat.name[0].isupper():
+                    if pat.name in RESERVED_NAMES:
+                        raise EelError(
+                            f"name {pat.name!r} is reserved by the compiler", line
+                        )
+                    return set()  # an atom literal, not a capture
+                if mode == "case":
+                    if pat.name in seen:
+                        raise EelError(
+                            f"duplicate name {pat.name!r} in a pattern", line
+                        )
+                    seen.add(pat.name)
+                is_fresh = self.bind_pattern_name(pat.name, scope, line)
+                return {pat.name} if is_fresh else set()
+            if isinstance(pat, ast.MatchStar):
+                if pat.name is None or pat.name == "_":
+                    return set()
+                if pat.name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if pat.name[0].isupper():
+                    raise EelError("star is only allowed for a lowercase name", line)
+                if mode == "case":
+                    if pat.name in seen:
+                        raise EelError(f"duplicate name {pat.name!r} in a pattern", line)
+                    seen.add(pat.name)
+                is_fresh = self.bind_pattern_name(pat.name, scope, line)
+                return {pat.name} if is_fresh else set()
+            if isinstance(pat, ast.MatchSequence):
+                is_list = pattern_bracket(pat, self.chars) == "["
+                star_indices = [
+                    i for i, item in enumerate(pat.patterns)
+                    if isinstance(item, ast.MatchStar)
+                ]
+                if star_indices:
+                    if not is_list:
+                        raise EelError("* is only allowed in a list pattern", line)
+                    if len(star_indices) != 1 or star_indices[0] != len(pat.patterns) - 1:
+                        raise EelError(
+                            "only one star, and at the end of the pattern", line
+                        )
+                names: set = set()
+                for item in pat.patterns:
+                    names |= self.analyze_pattern(item, scope, mode, seen)
+                return names
+            if isinstance(pat, ast.MatchMapping):
+                if pat.rest:
+                    raise EelError("**rest in a pattern is not supported", line)
+                names = set()
+                for key, value in zip(pat.keys, pat.patterns):
+                    self.analyze_mapping_key(key)
+                    names |= self.analyze_pattern(value, scope, mode, seen)
+                return names
+            if isinstance(pat, ast.MatchClass):
+                if not isinstance(pat.cls, ast.Name):
                     raise EelError(
-                        "only one star, and at the end of the pattern", line
+                        f"pattern {type(pat.cls).__name__} is not supported", line
                     )
-            names: set = set()
-            for item in pat.patterns:
-                names |= self.analyze_pattern(item, scope, mode, seen)
-            return names
-        if isinstance(pat, ast.MatchMapping):
-            if pat.rest:
-                raise EelError("**rest in a pattern is not supported", line)
-            names = set()
-            for key, value in zip(pat.keys, pat.patterns):
-                self.analyze_mapping_key(key)
-                names |= self.analyze_pattern(value, scope, mode, seen)
-            return names
-        if isinstance(pat, ast.MatchClass):
-            if not isinstance(pat.cls, ast.Name):
+                name = pat.cls.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name in TYPE_CHECKERS:
+                    if pat.patterns or pat.kwd_patterns:
+                        raise EelError(f"{name}() takes no arguments", line)
+                    if mode != "case":
+                        raise EelError(
+                            "a type pattern is only allowed in match/case", line
+                        )
+                    return set()
+                if name[0].isupper():
+                    raise EelError(
+                        "capitalized pattern takes no arguments — "
+                        "eel has no types in this release",
+                        line,
+                    )
                 raise EelError(
-                    f"pattern {type(pat.cls).__name__} is not supported", line
-                )
-            name = pat.cls.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name in TYPE_CHECKERS:
-                if pat.patterns or pat.kwd_patterns:
-                    raise EelError(f"{name}() takes no arguments", line)
-                if mode != "case":
-                    raise EelError(
-                        "a type pattern is only allowed in match/case", line
-                    )
-                return set()
-            if name[0].isupper():
-                raise EelError(
-                    "capitalized pattern takes no arguments — "
-                    "eel has no types in this release",
+                    f"unknown pattern {name}(…) — "
+                    f"type patterns are {', '.join(TYPE_CHECKERS)}",
                     line,
                 )
+            if isinstance(pat, ast.MatchOr):
+                if mode != "case":
+                    raise EelError(
+                        "an or-pattern is only allowed in match/case", line
+                    )
+                base_bound = set(scope.bound)
+                base_maybe = set(scope.maybe)
+                results = []
+                alt_sets = []
+                for alt in pat.patterns:
+                    alt_scope = Scope(base_bound, base_maybe, scope.parent)
+                    alt_seen = set(seen)
+                    names = self.analyze_pattern(alt, alt_scope, mode, alt_seen)
+                    results.append((alt_scope, alt_seen))
+                    alt_sets.append(frozenset(names))
+                if any(s != alt_sets[0] for s in alt_sets[1:]):
+                    raise EelError(
+                        "or-pattern alternatives must bind the same names", line
+                    )
+                scope.bound = results[0][0].bound
+                scope.maybe = results[0][0].maybe
+                seen.clear()
+                seen.update(results[0][1])
+                return set(alt_sets[0])
             raise EelError(
-                f"unknown pattern {name}(…) — "
-                f"type patterns are {', '.join(TYPE_CHECKERS)}",
-                line,
+                f"pattern {type(pat).__name__} is not supported", line
             )
-        if isinstance(pat, ast.MatchOr):
-            if mode != "case":
-                raise EelError(
-                    "an or-pattern is only allowed in match/case", line
-                )
-            base_bound = set(scope.bound)
-            base_maybe = set(scope.maybe)
-            results = []
-            alt_sets = []
-            for alt in pat.patterns:
-                alt_scope = Scope(base_bound, base_maybe, scope.parent)
-                alt_seen = set(seen)
-                names = self.analyze_pattern(alt, alt_scope, mode, alt_seen)
-                results.append((alt_scope, alt_seen))
-                alt_sets.append(frozenset(names))
-            if any(s != alt_sets[0] for s in alt_sets[1:]):
-                raise EelError(
-                    "or-pattern alternatives must bind the same names", line
-                )
-            scope.bound = results[0][0].bound
-            scope.maybe = results[0][0].maybe
-            seen.clear()
-            seen.update(results[0][1])
-            return set(alt_sets[0])
-        raise EelError(
-            f"pattern {type(pat).__name__} is not supported", line
-        )
+        finally:
+            self._leave_ast_depth()
 
     # --- expressions ---
 
     def analyze_expr(self, node: ast.AST, scope: Scope) -> None:
-        line = getattr(node, "lineno", 1)
-        if isinstance(node, ast.Constant):
-            self.check_literal_constant(node.value, line)
-            return
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name in (MATCH_MARKER, ATOM_KEY_MARKER):
-                raise EelError(f"name {name!r} is reserved by the compiler", line)
-            if name == "_":
-                raise EelError("wildcard '_' cannot be read as a variable", line)
-            if name[0].isupper():
-                return  # atom literal
-            if name in RESERVED_BINDINGS:
-                raise EelError(f"name {name!r} is reserved by the compiler", line)
-            status = self.lookup_var(scope, name, line)
-            if status is not None:
+        self._enter_ast_depth(node)
+        try:
+            line = getattr(node, "lineno", 1)
+            if isinstance(node, ast.Constant):
+                self.check_literal_constant(node.value, line)
                 return
-            self.check_declared_unbound(name, line)
-            if name in self.module_arities:
-                raise EelError(
-                    f"function {name!r} is not a value — use {name}/N", line
-                )
-            if name in self.imports:
-                raise EelError(
-                    f"imported function {name!r} is not a value — use {name}/N", line
-                )
-            if name in BUILTINS:
-                raise EelError(
-                    f"builtin {name!r} is not a value — wrap it in a lambda", line
-                )
-            raise EelError(f"name {name!r} is not defined", line)
-        if isinstance(node, ast.Tuple):
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    raise EelError("starred expressions are not supported", line)
-                self.analyze_expr(item, scope)
-            return
-        if isinstance(node, ast.List):
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
+            if isinstance(node, ast.Name):
+                name = node.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name in (MATCH_MARKER, ATOM_KEY_MARKER):
+                    raise EelError(f"name {name!r} is reserved by the compiler", line)
+                if name == "_":
+                    raise EelError("wildcard '_' cannot be read as a variable", line)
+                if name[0].isupper():
+                    return  # atom literal
+                if name in RESERVED_BINDINGS:
+                    raise EelError(f"name {name!r} is reserved by the compiler", line)
+                status = self.lookup_var(scope, name, line)
+                if status is not None:
+                    return
+                self.check_declared_unbound(name, line)
+                if name in self.module_arities:
                     raise EelError(
-                        "unpacking in a list literal is not supported", line
+                        f"function {name!r} is not a value — use {name}/N", line
                     )
-                self.analyze_expr(item, scope)
-            return
-        if isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values):
-                if key is None:
-                    raise EelError("dict unpacking is not supported", line)
-                self.analyze_expr(key, scope)
-                self.analyze_expr(value, scope)
-            return
-        if isinstance(node, ast.Set):
-            raise EelError("sets are not supported", line)
-        if isinstance(node, ast.UnaryOp):
-            if not isinstance(node.op, (ast.USub, ast.Not)):
-                raise EelError(
-                    f"operator {type(node.op).__name__} is not supported", line
-                )
-            self.analyze_expr(node.operand, scope)
-            return
-        if isinstance(node, ast.BinOp):
-            self.analyze_binop(node, scope)
-            return
-        if isinstance(node, ast.BoolOp):
-            if not isinstance(node.op, (ast.And, ast.Or)):
-                raise EelError("boolean operator is not supported", line)
-            for value in node.values:
-                self.analyze_expr(value, scope)
-            return
-        if isinstance(node, ast.Compare):
-            if len(node.ops) != 1:
-                raise EelError(
-                    "comparison chains are not supported yet", line
-                )
-            op = node.ops[0]
-            if isinstance(op, (ast.Is, ast.IsNot)):
-                raise EelError(
-                    "identity comparisons (is/is not) are not supported", line
-                )
-            if not isinstance(
-                op,
-                (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn),
-            ):
-                raise EelError(
-                    f"comparison operator {type(op).__name__} is not supported", line
-                )
-            self.analyze_expr(node.left, scope)
-            self.analyze_expr(node.comparators[0], scope)
-            return
-        if isinstance(node, ast.Subscript):
-            self.analyze_expr(node.value, scope)
-            if isinstance(node.slice, ast.Slice):
-                self.analyze_slice(node.slice, scope)
+                if name in self.imports:
+                    raise EelError(
+                        f"imported function {name!r} is not a value — use {name}/N", line
+                    )
+                if name in BUILTINS:
+                    raise EelError(
+                        f"builtin {name!r} is not a value — wrap it in a lambda", line
+                    )
+                raise EelError(f"name {name!r} is not defined", line)
+            if isinstance(node, ast.Tuple):
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError("starred expressions are not supported", line)
+                    self.analyze_expr(item, scope)
                 return
-            if isinstance(node.slice, ast.Starred):
+            if isinstance(node, ast.List):
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError(
+                            "unpacking in a list literal is not supported", line
+                        )
+                    self.analyze_expr(item, scope)
+                return
+            if isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if key is None:
+                        raise EelError("dict unpacking is not supported", line)
+                    self.analyze_expr(key, scope)
+                    self.analyze_expr(value, scope)
+                return
+            if isinstance(node, ast.Set):
+                raise EelError("sets are not supported", line)
+            if isinstance(node, ast.UnaryOp):
+                if not isinstance(node.op, (ast.USub, ast.Not)):
+                    raise EelError(
+                        f"operator {type(node.op).__name__} is not supported", line
+                    )
+                self.analyze_expr(node.operand, scope)
+                return
+            if isinstance(node, ast.BinOp):
+                self.analyze_binop(node, scope)
+                return
+            if isinstance(node, ast.BoolOp):
+                if not isinstance(node.op, (ast.And, ast.Or)):
+                    raise EelError("boolean operator is not supported", line)
+                for value in node.values:
+                    self.analyze_expr(value, scope)
+                return
+            if isinstance(node, ast.Compare):
+                if len(node.ops) != 1:
+                    raise EelError(
+                        "comparison chains are not supported yet", line
+                    )
+                op = node.ops[0]
+                if isinstance(op, (ast.Is, ast.IsNot)):
+                    raise EelError(
+                        "identity comparisons (is/is not) are not supported", line
+                    )
+                if not isinstance(
+                    op,
+                    (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn),
+                ):
+                    raise EelError(
+                        f"comparison operator {type(op).__name__} is not supported", line
+                    )
+                self.analyze_expr(node.left, scope)
+                self.analyze_expr(node.comparators[0], scope)
+                return
+            if isinstance(node, ast.Subscript):
+                self.analyze_expr(node.value, scope)
+                if isinstance(node.slice, ast.Slice):
+                    self.analyze_slice(node.slice, scope)
+                    return
+                if isinstance(node.slice, ast.Starred):
+                    raise EelError("starred expressions are not supported", line)
+                self.analyze_expr(node.slice, scope)
+                return
+            if isinstance(node, ast.IfExp):
+                self.analyze_expr(node.test, scope)
+                self.analyze_expr(node.body, scope)
+                self.analyze_expr(node.orelse, scope)
+                return
+            if isinstance(node, ast.Lambda):
+                self.analyze_lambda(node, scope)
+                return
+            if isinstance(node, ast.Call):
+                self.analyze_call(node, scope)
+                return
+            if isinstance(node, ast.ListComp):
+                self.analyze_comprehension(
+                    node, scope, lambda n, s: self.analyze_expr(n.elt, s)
+                )
+                return
+            if isinstance(node, ast.DictComp):
+                def analyze_parts(node, comp_scope):
+                    self.analyze_expr(node.key, comp_scope)
+                    self.analyze_expr(node.value, comp_scope)
+                self.analyze_comprehension(node, scope, analyze_parts)
+                return
+            if isinstance(node, ast.SetComp):
+                raise EelError(
+                    "eel has no sets — set comprehension is not supported", line
+                )
+            if isinstance(node, ast.GeneratorExp):
+                raise EelError("generator expressions are not supported yet", line)
+            if isinstance(node, ast.JoinedStr):
+                for value in node.values:
+                    self.analyze_expr(value, scope)
+                return
+            if isinstance(node, ast.FormattedValue):
+                if node.conversion != -1:
+                    raise EelError("f-string conversions are not supported", line)
+                if node.format_spec is not None:
+                    raise EelError("f-string formatting is not supported", line)
+                self.analyze_expr(node.value, scope)
+                return
+            if isinstance(node, ast.NamedExpr):
+                raise EelError("walrus operator := is not supported", line)
+            if isinstance(node, ast.Starred):
                 raise EelError("starred expressions are not supported", line)
-            self.analyze_expr(node.slice, scope)
-            return
-        if isinstance(node, ast.IfExp):
-            self.analyze_expr(node.test, scope)
-            self.analyze_expr(node.body, scope)
-            self.analyze_expr(node.orelse, scope)
-            return
-        if isinstance(node, ast.Lambda):
-            self.analyze_lambda(node, scope)
-            return
-        if isinstance(node, ast.Call):
-            self.analyze_call(node, scope)
-            return
-        if isinstance(node, ast.ListComp):
-            self.analyze_comprehension(
-                node, scope, lambda n, s: self.analyze_expr(n.elt, s)
-            )
-            return
-        if isinstance(node, ast.DictComp):
-            def analyze_parts(node, comp_scope):
-                self.analyze_expr(node.key, comp_scope)
-                self.analyze_expr(node.value, comp_scope)
-            self.analyze_comprehension(node, scope, analyze_parts)
-            return
-        if isinstance(node, ast.SetComp):
-            raise EelError(
-                "eel has no sets — set comprehension is not supported", line
-            )
-        if isinstance(node, ast.GeneratorExp):
-            raise EelError("generator expressions are not supported yet", line)
-        if isinstance(node, ast.JoinedStr):
-            for value in node.values:
-                self.analyze_expr(value, scope)
-            return
-        if isinstance(node, ast.FormattedValue):
-            if node.conversion != -1:
-                raise EelError("f-string conversions are not supported", line)
-            if node.format_spec is not None:
-                raise EelError("f-string formatting is not supported", line)
-            self.analyze_expr(node.value, scope)
-            return
-        if isinstance(node, ast.NamedExpr):
-            raise EelError("walrus operator := is not supported", line)
-        if isinstance(node, ast.Starred):
-            raise EelError("starred expressions are not supported", line)
-        if isinstance(node, ast.Attribute):
-            self.analyze_attribute_expr(node, scope)
-            return
-        if isinstance(node, ast.Slice):
-            raise EelError("slice is only allowed as a subscript index", line)
-        if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
-            raise EelError(f"{type(node).__name__.lower()} is not supported", line)
-        raise EelError(f"unsupported expression {type(node).__name__}", line)
+            if isinstance(node, ast.Attribute):
+                self.analyze_attribute_expr(node, scope)
+                return
+            if isinstance(node, ast.Slice):
+                raise EelError("slice is only allowed as a subscript index", line)
+            if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+                raise EelError(f"{type(node).__name__.lower()} is not supported", line)
+            raise EelError(f"unsupported expression {type(node).__name__}", line)
+        finally:
+            self._leave_ast_depth()
 
     def analyze_slice(self, node: ast.Slice, scope: Scope) -> None:
         for part in (node.lower, node.upper, node.step):
@@ -1443,11 +1514,6 @@ class Analyzer:
         elif name == "repr":
             if arity != 1:
                 raise EelError(f"repr takes one argument, got {arity}", line)
-        elif name == "zip":
-            if arity != 2:
-                raise EelError(
-                    f"zip takes exactly two lists, got {arity}", line
-                )
         elif name == "enumerate":
             if arity not in (1, 2):
                 raise EelError(
@@ -1525,7 +1591,7 @@ class Analyzer:
 
     # --- guards ---
 
-    def analyze_guard(self, expr: ast.AST, scope: Scope) -> None:
+    def analyze_guard(self, expr: ast.AST, scope: Scope, value_pos: bool = False) -> None:
         line = getattr(expr, "lineno", 1)
         if isinstance(expr, ast.Constant):
             self.check_literal_constant(expr.value, line)
@@ -1539,7 +1605,7 @@ class Analyzer:
             if name == "_":
                 raise EelError("wildcard '_' cannot be read as a variable", line)
             if name[:1].isupper():
-                return  # atom literal
+                return
             if name in RESERVED_BINDINGS:
                 raise EelError(f"name {name!r} is reserved by the compiler", line)
             if self.lookup_var(scope, name, line) is None:
@@ -1550,90 +1616,66 @@ class Analyzer:
             for item in expr.elts:
                 if isinstance(item, ast.Starred):
                     raise EelError("a guard cannot compute", line)
-                self.analyze_guard(item, scope)
+                self.analyze_guard(item, scope, True)
             return
         if isinstance(expr, ast.Dict):
             for key, value in zip(expr.keys, expr.values):
                 if key is None:
                     raise EelError("a guard cannot compute", line)
-                self.analyze_guard(key, scope)
-                self.analyze_guard(value, scope)
+                self.analyze_guard(key, scope, True)
+                self.analyze_guard(value, scope, True)
             return
         if isinstance(expr, ast.UnaryOp):
-            if not isinstance(expr.op, (ast.USub, ast.Not)):
-                raise EelError("a guard cannot compute", line)
-            self.analyze_guard(expr.operand, scope)
-            return
+            if isinstance(expr.op, ast.Not):
+                self.analyze_guard(expr.operand, scope, False)
+                return
+            if isinstance(expr.op, ast.USub):
+                self.analyze_guard(expr.operand, scope, True)
+                return
+            raise EelError("a guard cannot compute", line)
         if isinstance(expr, ast.BinOp):
-            if not isinstance(
-                expr.op,
-                (ast.Add, ast.Sub, ast.Mult, ast.Div),
-            ) and not isinstance(
-                expr.op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
-            ):
-                if isinstance(expr.op, ast.Mod):
-                    raise EelError(
-                        "`%` is not allowed in a guard — move the computation into "
-                        "the branch body",
-                        line,
-                    )
-                if isinstance(expr.op, ast.FloorDiv):
-                    raise EelError(
-                        "`//` is not allowed in a guard — move the computation into "
-                        "the branch body",
-                        line,
-                    )
-                if isinstance(expr.op, ast.Pow):
-                    raise EelError(
-                        "`**` is not allowed in a guard — move the computation into "
-                        "the branch body",
-                        line,
-                    )
-                raise EelError("a guard cannot compute", line)
-            self.analyze_guard(expr.left, scope)
-            self.analyze_guard(expr.right, scope)
-            return
+            if isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                self.analyze_guard(expr.left, scope, True)
+                self.analyze_guard(expr.right, scope, True)
+                return
+            if isinstance(expr.op, ast.Mod):
+                raise EelError(
+                    "`%` is not allowed in a guard — move the computation into "
+                    "the branch body",
+                    line,
+                )
+            if isinstance(expr.op, ast.FloorDiv):
+                raise EelError(
+                    "`//` is not allowed in a guard — move the computation into "
+                    "the branch body",
+                    line,
+                )
+            if isinstance(expr.op, ast.Pow):
+                raise EelError(
+                    "`**` is not allowed in a guard — move the computation into "
+                    "the branch body",
+                    line,
+                )
+            raise EelError("a guard cannot compute", line)
         if isinstance(expr, ast.BoolOp):
-            if not isinstance(expr.op, (ast.And, ast.Or)):
+            if value_pos or not isinstance(expr.op, (ast.And, ast.Or)):
                 raise EelError("a guard cannot compute", line)
             for value in expr.values:
-                self.analyze_guard(value, scope)
+                self.analyze_guard(value, scope, False)
             return
         if isinstance(expr, ast.Compare):
             if len(expr.ops) != 1:
                 raise EelError("a guard cannot compute", line)
-            op = expr.ops[0]
             if not isinstance(
-                op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
+                expr.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
             ):
                 raise EelError("a guard cannot compute", line)
-            if isinstance(op, (ast.In, ast.NotIn)):
-                raise EelError("a guard cannot compute", line)
-            self.analyze_guard(expr.left, scope)
-            self.analyze_guard(expr.comparators[0], scope)
+            self.analyze_guard(expr.left, scope, True)
+            self.analyze_guard(expr.comparators[0], scope, True)
             return
-        if isinstance(expr, (ast.Call, ast.Attribute, ast.Subscript, ast.IfExp,
-                             ast.Lambda, ast.ListComp, ast.DictComp, ast.SetComp,
-                             ast.GeneratorExp, ast.JoinedStr, ast.FormattedValue,
-                             ast.NamedExpr, ast.Starred, ast.Slice,
-                             ast.Await, ast.Yield, ast.YieldFrom)):
-            raise EelError("a guard cannot compute", line)
         raise EelError("a guard cannot compute", line)
 
 
-def pattern_is_complex(pat: ast.AST) -> bool:
-    """True when a case pattern has a guard-like feature with no ``=`` equivalent:
-    a type pattern or an or-pattern anywhere inside it."""
-    for node in ast.walk(pat):
-        if isinstance(node, ast.MatchOr):
-            return True
-        if (
-            isinstance(node, ast.MatchClass)
-            and isinstance(node.cls, ast.Name)
-            and node.cls.id in TYPE_CHECKERS
-        ):
-            return True
-    return False
 
 
 def analyze(module: ParsedModule) -> ParsedModule:

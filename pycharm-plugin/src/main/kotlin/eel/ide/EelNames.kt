@@ -37,7 +37,7 @@ internal object EelNames {
     val RESERVED_BINDINGS = setOf(RECEIVE, "eel_rt", MATCH_MARKER, ATOM_KEY_MARKER)
 
     /** Module atoms the language reserves: `RESERVED_MODULE_ATOMS` in the compiler. */
-    private val RESERVED_MODULE_ATOMS = setOf("eel_rt", RECEIVE, "timeout")
+    internal val RESERVED_MODULE_ATOMS = setOf("eel_rt", RECEIVE, "timeout")
 
     /** The type patterns: `case int():` checks the type and binds nothing. */
     val TYPE_CHECKERS = listOf("int", "float", "bool", "str", "list", "tuple", "dict")
@@ -60,7 +60,7 @@ internal object EelNames {
     fun snakeCase(name: String): String {
         val first = name.replace(Regex("(.)([A-Z][a-z]+)"), "\$1_\$2")
         val second = first.replace(Regex("([a-z0-9])([A-Z])"), "\$1_\$2")
-        return second.replace(Regex("_+"), "_").lowercase()
+        return second.lowercase()
     }
 
     /** The compiler's error-kind resolution, accepting camel-case aliases; null when unknown. */

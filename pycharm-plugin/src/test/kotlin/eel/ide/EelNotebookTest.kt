@@ -9,7 +9,7 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.jetbrains.python.psi.PyFile
 
 /**
- * A Juptyer notebook counts as eel when its `metadata.kernelspec.name` is `eel` — what
+ * A Jupyter notebook counts as eel when its `metadata.kernelspec.name` is `eel` — what
  * `python -m eel install-kernel` writes. The platform sees a notebook as several PSI files over
  * one document; the one the Python plugin works on is the `JupyterPython` dialect.
  */
@@ -125,14 +125,34 @@ class EelNotebookTest : BasePlatformTestCase() {
         )
     }
 
-    fun test_a_def_inside_a_branch_cannot_replace_a_def() {
+    fun test_a_def_inside_a_branch_of_another_cell_is_not_an_ide_error() {
         val python = pythonViewOf(
             twoCellNotebook("def f(x):\\n    x\\n", "if True:\\n    def f(x):\\n        x + 1\\n"),
         )
-        assertEquals(
-            listOf("name 'f' is already defined — only a top-level def can replace it"),
-            annotatorMessages(python),
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_cross_cell_name_ownership_conflicts_are_kernel_errors_not_ide_errors() {
+        // The kernel rejects the second `x = 2` at execution time; the IDE reports nothing.
+        val python = pythonViewOf(twoCellNotebook("x = 1", "x = 2"))
+        assertEquals(emptyList<String>(), annotatorMessages(python))
+    }
+
+    fun test_a_branch_def_over_another_cells_name_is_not_an_ide_error() {
+        val python = pythonViewOf(twoCellNotebook("x = 1", "if True:\\n    def x():\\n        1"))
+        assertFalse(annotatorMessages(python).any { "already defined" in it })
+    }
+
+    fun test_a_branch_def_over_a_local_name_in_the_same_cell_is_reported() {
+        val python = pythonViewOf(
+            twoCellNotebook("y = 0", "x = 1\\nif x:\\n    def x():\\n        1\\nx"),
         )
+        assertTrue(annotatorMessages(python).any { "name 'x' is already defined" in it })
+    }
+
+    fun test_an_unknown_lowercase_name_in_a_notebook_is_reported() {
+        val python = pythonViewOf(notebook("eel", "definitely_missing_name\\n"))
+        assertEquals(listOf("name 'definitely_missing_name' is not defined"), annotatorMessages(python))
     }
 
     fun test_a_name_bound_in_one_branch_does_not_leave_its_cell() {

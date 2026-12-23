@@ -9,17 +9,17 @@ Everything that is not Jupyter machinery lives in `Runner`, which the tests driv
 
 from __future__ import annotations
 
-import contextlib
 import importlib.util
-import io
 import json
 import logging
 import math
 import os
 import pathlib
+import queue
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass, field
 
 from . import __version__
 from .errors import EelError
@@ -29,48 +29,43 @@ from .errors import EelError
 DEFAULT_SAVE_WAIT = 20.0
 
 
+#: Returned for all subsequent cells once the REPL process / frame channel is dead.
+FATAL_RUNTIME_TEXT = "runtime process is no longer running; restart the kernel"
+
+
 class Runner:
-    """A notebook session: the executed cells' runtime plus one persistent Erlang REPL.
+    """A notebook session: `NotebookSession` model + one persistent Erlang REPL.
 
-    One `Runner` holds the runtime state of the executed cells (`NotebookSession`) and
-    the Erlang process (`ErlangRepl`). A cell returns (status, printed, value): status
-    is "ok" or "error"; `printed` is what the cell printed; `value` is the cell's value
-    in eel display form ("" when there is nothing to show).
-
-    `notebook` is the launcher's explicit path; `EEL_NOTEBOOK` has priority over it and
-    `JPY_SESSION_NAME` is the fallback (see `spec.md` §15.1). The saved notebook
-    is read only when a cell has to be identified by its code: the frontend's `cellId`
-    is enough to execute a cell that was not saved yet.
+    One cell returns ``(status, printed, value)``: `status` is ``"ok"`` or ``"error"``;
+    `printed` is captured cell output (never global `sys.stdout` redirection); `value`
+    is the cell's eel repr text (or error text for `status == "error"`, already prefixed
+    with `eel runtime error: ` for runtime errors or `eel: ...` for compile/model errors).
     """
 
-    def __init__(self, notebook: str | None = None, *, save_wait: float = 0.0):
+    def __init__(self, notebook: str | None = None, *, save_wait: float = 0.0,
+                 pool_size: int | None = None):
         from .notebook import NotebookSession
         from .repl import ErlangRepl
 
         self.session = NotebookSession(notebook)
-        self.repl = ErlangRepl()
-        #: How long a cell without cellId may wait for the frontend to save its source
-        #: into the notebook.  The kernel enables this for real cells (PyCharm saves
-        #: lazily); Runner users get an immediate answer by default.
+        self.repl = ErlangRepl(pool_size=pool_size)
         self.save_wait = max(0.0, float(save_wait))
-        #: Optional callable(seconds) used once when a save wait starts.
+        #: Optional callable(seconds) called once when a save wait starts.
         self.on_save_wait = None
-        #: The last execution number this Runner saw.  The kernel passes its own
-        #: ipykernel `execution_count`; standalone users get a Jupyter-like counter.
         self.execution_count = 0
+        self._fatal_error: str | None = None
 
     def run(self, code: str, cell_id: str | None = None, *,
             execution_count: int | None = None,
             save_wait: float | None = None) -> tuple[str, str, str]:
-        """Run one cell; ``save_wait`` (seconds) overrides `self.save_wait` for this call."""
+        """Run one committing cell (`Commit = True` in the REPL)."""
         return self._run(code, cell_id, execution_count, debug=None, save_wait=save_wait)
 
     def run_debug(
         self, code: str, cell, bridge, cell_id: str | None = None, *,
         execution_count: int | None = None, save_wait: float | None = None,
     ) -> tuple[str, str, str]:
-        """The debug path: compile the cell into a fresh module (its module loads),
-        apply the breakpoint the debugger recorded for it, then run it."""
+        """Debug Cell path: compile+load into a pool slot, retarget/apply breakpoints, run slot."""
         return self._run(
             code, cell_id, execution_count, debug=(cell, bridge), save_wait=save_wait
         )
@@ -82,103 +77,151 @@ class Runner:
         self.execution_count = execution_count
         return execution_count
 
+    @staticmethod
+    def _format_compile_exc(exc: Exception) -> str:
+        from .session import error_text
+
+        if isinstance(exc, EelError):
+            return error_text(exc)
+        if isinstance(exc, SyntaxError):
+            return f"eel: {exc.msg} (line {exc.lineno})"
+        return f"eel: {exc}"
+
     def _run(self, code: str, cell_id: str | None, execution_count: int | None,
              debug, save_wait: float | None) -> tuple[str, str, str]:
         from .session import error_text
 
-        number = self._number(execution_count)
+        if self._fatal_error is not None:
+            return "error", "", f"eel runtime error: {self._fatal_error}"
+
+        self._number(execution_count)
         if save_wait is None:
             save_wait = self.save_wait
         try:
             prepared = self.session.prepare(
-                code, cell_id, number, save_wait=save_wait,
+                code, cell_id, self.execution_count, save_wait=save_wait,
                 on_wait=self.on_save_wait,
             )
-        except EelError as exc:
-            return "error", "", error_text(exc)
-        except SyntaxError as exc:
-            return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
-
-        try:
             compiled = self.session.compile(prepared)
-        except EelError as exc:
-            return "error", "", error_text(exc)
-        except SyntaxError as exc:
-            return "error", "", f"eel: {exc.msg} (line {exc.lineno})"
+        except (EelError, SyntaxError) as exc:
+            return "error", "", self._format_compile_exc(exc)
 
-        if not compiled.forms:
-            # empty cell or imports only: nothing to run, but its imports are fixed
-            try:
-                self._drop_removals(prepared)
-            except (EelError, RuntimeError) as exc:
-                return "error", "", f"eel runtime error: {exc}"
-            self.session.commit(prepared, compiled)
-            return "ok", "", ""
-
+        # Empty and import-only cells also have compiled.forms (body [Pass()]); there is
+        # a single execution path committing removals with the cell run itself.
         if debug is None:
             status, printed, value = self._eval(
-                lambda: self.repl.eval_forms(compiled.forms)
+                lambda: self.repl.eval_cell(compiled.forms, prepared.removals, True)
             )
         else:
             cell, bridge = debug
-            # Every execution gets a fresh module (a fresh Erlang code version): old
-            # processes and function values keep using the module they were created in.
-            n = self.repl.reserve_cell()
-            old_source_path = cell[2]
-            # edb maps a breakpoint path to the module named after the path's basename,
-            # so the new module's source path must carry the new module number too.
-            source_path = str(
-                pathlib.Path(old_source_path).with_name(f"eel_cell_{n}.eel")
-            )
-            retarget = getattr(bridge, "retarget_source", None)
-            if retarget is not None:
-                retarget(old_source_path, source_path)
             try:
-                self.repl.compile_cell(compiled.forms, n, source_path)
+                slot_index, source_path, _mod_name = self.repl.compile_cell(
+                    compiled.forms,
+                    cells_dir=str(bridge.cells_dir),
+                    removals=prepared.removals,
+                    commit=True,
+                )
             except EelError as exc:
                 return "error", "", error_text(exc)
-            # absolute path: edb reports the source path as-is (a relative {source, ...}
-            # would be joined with the REPL's process cwd, not the cells dir).
+            except RuntimeError:
+                self._fatal_error = FATAL_RUNTIME_TEXT
+                return "error", "", f"eel runtime error: {self._fatal_error}"
+
+            bridge.retarget_source(cell[2], source_path)
             bridge.apply_breakpoints(source_path)
-            status, printed, value = self._eval(lambda: self.repl.run_cell(n))
+            status, printed, value = self._eval(lambda: self.repl.run_cell(slot_index))
 
         if status == "error":
-            # nothing is fixed: the REPL keeps the old bindings of this cell too
+            # Neither REPL Bindings nor NotebookSession were changed; `last` unchanged.
             return status, printed, value
-        try:
-            self._drop_removals(prepared)
-        except (EelError, RuntimeError) as exc:
-            return "error", "", f"eel runtime error: {exc}"
+
+        # Pure in-memory Python commit: no RPC, no sockets, no disk I/O.
         self.session.commit(prepared, compiled)
         if compiled.only_definitions or value == "None":
             value = ""
         return "ok", printed, value
 
-    def _drop_removals(self, prepared) -> None:
-        """Remove the old bindings the cell's new code no longer declares as values.
-
-        Called only after a successful execution: a failed cell leaves its previous
-        record and bindings untouched.
-        """
-        if prepared.removals:
-            self.repl.drop_bindings(prepared.removals)
+    def run_service(self, code: str) -> tuple[str, str, str]:
+        """`silent=True` without `cellId`: compile against live environment, execute with
+        `Commit = False`, never call `prepare`/`commit`/`_number` and never touch `last`."""
+        if self._fatal_error is not None:
+            return "error", "", f"eel runtime error: {self._fatal_error}"
+        try:
+            compiled = self.session.compile_service(code)
+        except (EelError, SyntaxError) as exc:
+            return "error", "", self._format_compile_exc(exc)
+        status, printed, value = self._eval(
+            lambda: self.repl.eval_cell(compiled.forms, (), False)
+        )
+        if status == "ok" and (compiled.only_definitions or value == "None"):
+            value = ""
+        return status, printed, value
 
     def _eval(self, evaluate) -> tuple[str, str, str]:
-        out = io.StringIO()
         try:
-            with contextlib.redirect_stdout(out):
-                status, value = evaluate()
+            status, printed, value = evaluate()
         except KeyboardInterrupt:
-            # the signal itself never reaches the REPL (the kernel's default handler
-            # raises here instead): kill the running cell and drain its reply
-            self.repl.interrupt(drain=True)
+            # Synchronous KeyboardInterrupt raised inside this Python thread (real SIGINT
+            # is routed to _sigint, never here). Fire-and-forget interrupt without drain.
+            try:
+                self.repl.interrupt()
+            except Exception:
+                pass
             return "error", "", "eel runtime error: interrupted"
-        # Erlang's io:format turns a newline into CRLF on Windows; a stream
-        # message carries a plain newline
-        printed = out.getvalue().replace("\r\n", "\n")
+        except RuntimeError:
+            # Channel broken / escript died: Bindings died with it; mark session fatal.
+            self._fatal_error = FATAL_RUNTIME_TEXT
+            return "error", "", f"eel runtime error: {self._fatal_error}"
+        printed = (printed or "").replace("\r\n", "\n")
         if status == "error":
             return "error", printed, f"eel runtime error: {value}"
         return "ok", printed, value
+
+    def eval_user_expressions(self, expressions) -> dict:
+        """Evaluate `user_expressions` with `Commit = False` on post-commit Bindings."""
+        if not expressions or not isinstance(expressions, dict):
+            return {}
+        from .notebook import compile_expression
+
+        result: dict = {}
+        live_values = dict(self.session.values)
+        live_imports = {
+            name: binding.entry
+            for name, binding in self.session.imports.items()
+            if binding.entry is not None
+        }
+        for name, expr_str in expressions.items():
+            try:
+                forms = compile_expression(expr_str, live_values, live_imports)
+            except (EelError, SyntaxError) as exc:
+                text = self._format_compile_exc(exc)
+                if text.startswith("eel: "):
+                    text = exc.message if isinstance(exc, EelError) else text[5:]
+                result[name] = {
+                    "status": "error", "ename": "EelError",
+                    "evalue": text, "traceback": [text],
+                }
+                continue
+            try:
+                status, _printed, value = self.repl.eval_cell(forms, (), False)
+            except RuntimeError:
+                self._fatal_error = FATAL_RUNTIME_TEXT
+                text = FATAL_RUNTIME_TEXT
+                result[name] = {
+                    "status": "error", "ename": "EelError",
+                    "evalue": text, "traceback": [text],
+                }
+                continue
+            if status == "ok":
+                result[name] = {
+                    "status": "ok", "data": {"text/plain": value}, "metadata": {},
+                }
+            else:
+                result[name] = {
+                    "status": "error", "ename": "EelError",
+                    "evalue": value, "traceback": [value],
+                }
+        return result
 
     def close(self) -> None:
         self.repl.close()
@@ -210,6 +253,46 @@ def _save_wait_seconds() -> float:
     return max(0.0, seconds)
 
 
+class _InterruptDispatcher:
+    """Single daemon thread draining an interrupt action queue (SimpleQueue)."""
+
+    _STOP = object()
+
+    def __init__(self, action):
+        self._action = action
+        self._q: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._loop, name="eel-interrupt-dispatch", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is self._STOP:
+                return
+            try:
+                self._action()
+            except Exception:
+                logging.getLogger(__name__).debug("interrupt action failed", exc_info=True)
+
+    def submit(self) -> None:
+        try:
+            self._q.put(True)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        try:
+            self._q.put(self._STOP)
+        except Exception:
+            pass
+        try:
+            self._thread.join(timeout=5)
+        except Exception:
+            pass
+
+
 def _kernel_class():
     """Build the Kernel subclass; ipykernel is imported only when a kernel is actually run."""
     from ipykernel.kernelbase import Kernel
@@ -236,11 +319,7 @@ def _kernel_class():
             self.debug_bridge = EelDebugBridge(
                 self, self.runner, self.runner.repl.node_name, self.runner.repl.cookie
             )
-            # The app's SIGINT handler raises KeyboardInterrupt in the main thread — the
-            # blocked shell thread would never see it. Route the interrupt into the REPL
-            # instead: the running cell's process dies, its reply reports the interrupt,
-            # and the session survives. `__init__` runs on the main thread, after the
-            # app has installed its own handler.
+            self._interrupt_dispatcher = _InterruptDispatcher(self._deliver_interrupt)
             import signal
 
             signal.signal(signal.SIGINT, self._sigint)
@@ -260,13 +339,20 @@ def _kernel_class():
                 pass
 
         def _sigint(self, _signum, _frame):
-            # While the debugger holds the node frozen (a stop/pause is active) a stdin
-            # interrupt never reaches the REPL and is applied late, after Resume, killing
-            # the cell. Resume the node first, then interrupt.
-            if self.debug_bridge.is_stopped():
-                threading.Thread(target=self.debug_bridge.interrupt_paused, daemon=True).start()
+            """Signal-safe handler: only enqueue an action (or run it inline in `__new__` unit tests)."""
+            dispatcher = getattr(self, "_interrupt_dispatcher", None)
+            if dispatcher is not None:
+                dispatcher.submit()
             else:
-                self.runner.repl.interrupt()
+                self._deliver_interrupt()
+
+        def _deliver_interrupt(self):
+            bridge = self.debug_bridge
+            if bridge is not None and bridge.is_stopped():
+                # Resumes edb via continue and then calls repl.interrupt() (in debug.py).
+                bridge.interrupt_paused()
+                return
+            self.runner.repl.interrupt()
 
         @staticmethod
         def _is_silent_debug_cell(code: str) -> bool:
@@ -286,53 +372,69 @@ def _kernel_class():
             if silent and self._is_silent_debug_cell(code):
                 return {"status": "ok", "execution_count": self.execution_count,
                         "payload": [], "user_expressions": {}}
+
+            effective_cell_id = cell_id
+            if not effective_cell_id and isinstance(cell_meta, dict):
+                effective_cell_id = cell_meta.get("cellId")
+            if effective_cell_id == "":
+                effective_cell_id = None
+
             try:
-                # A silent request is not a separate kind of execution: apart from the
-                # two debug helpers above it is a notebook cell like any other (it
-                # changes ownership and `last`) and only skips the save wait, which
-                # would stall PyCharm's variable-view and debug glue requests.
-                status, printed, value = self._run_cell(
-                    code, cell_id, save_wait=0.0 if silent else None
-                )
+                if silent and not effective_cell_id:
+                    # Branch 2: service execution with Commit=False, no model/prepare/commit.
+                    status, printed, value = self.runner.run_service(code)
+                else:
+                    # Branch 3: normal cells and `silent` with cellId (save_wait=0 for silent).
+                    status, printed, value = self._run_cell(
+                        code, effective_cell_id, save_wait=0.0 if silent else None
+                    )
             except Exception as exc:  # the front-end must always get a reply
-                # A reply is the only way the front-end learns that the cell is over: an
-                # exception escaping `do_execute` leaves it waiting on a kernel that is
-                # in fact idle (it gets the `idle` status, but no `execute_reply`).
                 self.log.exception("eel: the cell failed with an internal error")
                 status, printed, value = "error", "", f"eel: internal error: {exc!r}"
-            if printed and not silent:
-                self.send_response(self.iopub_socket, "stream",
-                                   {"name": "stdout", "text": printed})
-            if status == "error":
-                if not silent:
+
+            ue = {}
+            if status == "ok" and user_expressions:
+                eval_ue = getattr(self.runner, "eval_user_expressions", None)
+                if eval_ue is not None:
+                    try:
+                        ue = eval_ue(user_expressions)
+                    except Exception:
+                        self.log.exception("eel: user_expressions failed")
+                        ue = {}
+
+            if not silent:
+                if printed:
+                    self.send_response(self.iopub_socket, "stream",
+                                       {"name": "stdout", "text": printed})
+                if status == "error":
                     self.send_response(self.iopub_socket, "stream",
                                        {"name": "stderr", "text": value + "\n"})
+                elif value:
+                    self.send_response(self.iopub_socket, "execute_result", {
+                        "execution_count": self.execution_count,
+                        "data": {"text/plain": value},
+                        "metadata": {},
+                    })
+
+            if status == "error":
                 return {
                     "status": "error",
                     "execution_count": self.execution_count,
                     "ename": "EelError",
                     "evalue": value,
                     "traceback": [value],
+                    "payload": [],
+                    "user_expressions": {},
                 }
-            if value and not silent:
-                self.send_response(self.iopub_socket, "execute_result", {
-                    "execution_count": self.execution_count,
-                    "data": {"text/plain": value},
-                    "metadata": {},
-                })
             return {"status": "ok", "execution_count": self.execution_count,
-                    "payload": [], "user_expressions": {}}
+                    "payload": [], "user_expressions": ue}
 
         def _run_cell(self, code, cell_id, *, save_wait=None):
-            """The cell's (status, printed, value), by the plain or the debug path.
-
-            ``save_wait=None`` leaves the runner's own grace period in place; a silent
-            helper cell passes 0.
-            """
-            cell = self.debug_bridge.cell_for(code)
+            """The cell's (status, printed, value), by the debug or plain path."""
+            cell = self.debug_bridge.cell_for(code, cell_id)
             self.debug_bridge._log(
                 f"EXECUTE cell={'HIT' if cell is not None else 'plain'} "
-                f"silent={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
+                f"silent_helper={self._is_silent_debug_cell(code)} code={repr(code)[:160]}"
             )
             if cell is not None:
                 return self.runner.run_debug(
@@ -359,8 +461,9 @@ def _kernel_class():
                         "command": msg.get("command"), "message": str(exc)}
 
         def do_shutdown(self, restart):
-            # Terminate the debugger first: edb's death resumes the node, so the REPL can
-            # then be closed instead of timing out on a frozen node.
+            dispatcher = getattr(self, "_interrupt_dispatcher", None)
+            if dispatcher is not None:
+                dispatcher.close()
             self.debug_bridge.terminate()
             self.runner.close()
             return {"status": "ok", "restart": restart}
@@ -370,7 +473,14 @@ def _kernel_class():
 
 def main() -> None:
     """The kernel entry point (`python -m eel.kernel -f {connection_file}`)."""
-    from ipykernel.kernelapp import IPKernelApp
+    try:
+        from ipykernel.kernelapp import IPKernelApp
+    except ImportError:
+        print(
+            'eel: Jupyter kernel support is not installed — pip install "eelang[notebook]"',
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
 
     IPKernelApp.launch_instance(kernel_class=_kernel_class())
 
@@ -401,10 +511,14 @@ def install_kernelspec(prefix=None) -> pathlib.Path:
 
     from .repl import erlang_bin
 
-    package_root = pathlib.Path(__file__).resolve().parent.parent
-    env = {"PYTHONPATH": os.pathsep.join(
-        [str(package_root)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
-    )}
+    package_dir = pathlib.Path(__file__).resolve().parent
+    package_root = package_dir.parent
+    in_site = any(part in ("site-packages", "dist-packages") for part in package_dir.parts)
+    env = {}
+    if not in_site:
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(package_root)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
+        )
     directory_erl = erlang_bin()
     if directory_erl is not None:
         env["PATH"] = os.pathsep.join(
@@ -423,6 +537,7 @@ def install_kernelspec(prefix=None) -> pathlib.Path:
         # PyCharm's remote debugger adapter requires `metadata.debugger` before it will
         # allow Debug Cell against an external Jupyter server (JupyterRemoteDebuggerAdapter).
         "metadata": {"debugger": True},
+        "interrupt_mode": "signal",
         "env": env,
     }
     text = json.dumps(spec, indent=1) + chr(10)
@@ -588,3 +703,57 @@ def kernelspec_warnings(prefix: str | None = None) -> list[str]:
             "JupyterLab may fail to start. Point JUPYTER_RUNTIME_DIR at a writable directory."
         )
     return warnings
+
+
+@dataclass
+class NotebookRunReport:
+    exit_code: int
+    #: Executed (or rejected missing-id) code cells in order: (cell_id, status, printed, text).
+    entries: list[tuple[str, str, str, str]] = field(default_factory=list)
+    #: Notebook-level error before/around loop (e.g. invalid JSON / no cell list), if any.
+    error: str | None = None
+
+
+def run_notebook_file(path) -> NotebookRunReport:
+    """Run code cells of `.ipynb` in document order by `id` (spec.md §7 `run-notebook`)."""
+    path = pathlib.Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return NotebookRunReport(1, [], f"cannot read notebook {str(path)!r}: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("cells"), list):
+        return NotebookRunReport(1, [], f"invalid notebook {str(path)!r}: no cell list")
+
+    code_cells = [
+        raw for raw in data["cells"]
+        if isinstance(raw, dict) and raw.get("cell_type") == "code"
+    ]
+    entries: list[tuple[str, str, str, str]] = []
+    exit_code = 0
+    runner = Runner(notebook=str(path), save_wait=0.0)
+    try:
+        for ordinal, raw in enumerate(code_cells, start=1):
+            cid = raw.get("id")
+            if not isinstance(cid, str) or not cid:
+                msg = f"executed cell (code cell {ordinal}) has no id"
+                entries.append(("", "error", "", f"eel: {msg}"))
+                exit_code = 1
+                break
+            src = raw.get("source", "")
+            if isinstance(src, list):
+                src = "".join(str(part) for part in src)
+            elif not isinstance(src, str):
+                src = ""
+            src = src.replace("\r\n", "\n").replace("\r", "\n")
+            status, printed, value = runner.run(
+                src, cell_id=cid, execution_count=ordinal, save_wait=0.0
+            )
+            entries.append((cid, status, printed, value))
+            if status == "error":
+                exit_code = 1
+                break
+    finally:
+        runner.close()
+    return NotebookRunReport(exit_code, entries, None)
+

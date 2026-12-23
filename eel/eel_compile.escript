@@ -1,100 +1,87 @@
 #!/usr/bin/env escript
-%%! -noshell
-%% Compiling eel Erlang abstract forms (the new era compiler).
-%%
-%% stdin loop: one request per line, one reply per line (an escript inside a Python
-%% process):
-%%   {compile, EtfPath, ErlFlag}.  → OK | ERR <base64 of the text>
-%%   {runtime, SrcPath, EbinDir}.  → OK | ERR <base64 of the text>  (eel_rt.erl → eel_rt.beam)
-%%   {pp, EtfPath}.                → OK <base64 of the erl_pp text>
-%%   {ping}.                       → OK <base64 "version=… compiled=…">
-%%   {stop}.                       → OK, exit
-%% The forms blob for compile is `[{Base, Forms, SourcePath}, …]` where Base is a path
-%% without the `.beam` suffix (see eel/etf.py).
+%%! -noshell -noinput
+%% Binary ETF frame compile helper over raw stream open_port({fd, 0, 1}, [binary, eof])
+%% with explicit 4-byte BE length framing in Erlang (no {packet, 4} driver).
+%% Requests: {ReqId, compile, EtfPath, ErlBool} | {ReqId, runtime, SrcPath, EbinDir} | {ReqId, pp, EtfPath}.
+%% Replies: {reply, ReqId, ok | error, PayloadBin, <<>>} via port_command from port owner.
 
--define(VERSION, "5").
+-define(MAX_FRAME_BYTES, (512 * 1024 * 1024)).
 
 main([]) ->
-    loop(0);
-main(["--pp", Path]) ->
-    case pp_file(Path) of
-        {ok, Text} ->
-            io:put_chars(Text),
+    logger:remove_handler(default),
+    ok = logger:add_handler(default, logger_std_h, #{config => #{type => {device, standard_error}}}),
+    application:ensure_all_started(compiler),
+    Port = erlang:open_port({fd, 0, 1}, [binary, eof]),
+    loop(Port, <<>>),
+    halt(0).
+
+loop(Port, Buf) ->
+    receive
+        {Port, {data, Data}} ->
+            case drain_requests(Port, <<Buf/binary, Data/binary>>) of
+                {ok, Rest} ->
+                    loop(Port, Rest);
+                fatal ->
+                    try erlang:port_close(Port) catch _:_ -> ok end,
+                    halt(2)
+            end;
+        {Port, eof} ->
+            try erlang:port_close(Port) catch _:_ -> ok end,
             halt(0);
-        {error, Text} ->
-            io:format(standard_error, "~ts~n", [Text]),
-            halt(1)
+        {Port, closed} ->
+            halt(0)
+    end.
+
+drain_requests(Port, <<Len:32/big, _/binary>> = Buf) ->
+    if
+        Len =:= 0 orelse Len > ?MAX_FRAME_BYTES ->
+            fatal;
+        byte_size(Buf) >= 4 + Len ->
+            <<_:32/big, Body:Len/binary, Tail/binary>> = Buf,
+            case decode_req(Body) of
+                {ok, ReplyTerm} ->
+                    ReplyBin = term_to_binary(ReplyTerm),
+                    port_command(Port, <<(byte_size(ReplyBin)):32/big, ReplyBin/binary>>),
+                    drain_requests(Port, Tail);
+                fatal ->
+                    fatal
+            end;
+        true ->
+            {ok, Buf}
     end;
-main(Args) ->
-    io:format(standard_error, "usage: eel_compile.escript [--pp FILE]~n", []),
-    io:format(standard_error, "unexpected arguments: ~p~n", [Args]),
-    halt(2).
+drain_requests(_Port, Buf) ->
+    {ok, Buf}.
 
-loop(Compiled) ->
-    case io:get_line("") of
-        eof ->
-            halt(0);
-        Line ->
-            case handle(Line, Compiled) of
-                {reply, Text, N} ->
-                    io:put_chars(Text),
-                    loop(N);
-                {reply_and_stop, Text, _N} ->
-                    io:put_chars(Text),
-                    halt(0)
-            end
-    end.
-
-handle(Line, Compiled) ->
-    case parse_request(Line) of
-        {compile, Path, ErlFlag} ->
-            case compile_jobs(Path, ErlFlag) of
-                ok -> {reply, "OK\n", Compiled + 1};
-                {error, Text} -> {reply, error_line(Text), Compiled}
+decode_req(Bin) ->
+    try binary_to_term(Bin) of
+        {ReqId, compile, EtfPath, ErlBool}
+          when is_integer(ReqId), is_list(EtfPath),
+               (ErlBool =:= true orelse ErlBool =:= false) ->
+            case compile_jobs(EtfPath, ErlBool) of
+                ok -> {ok, {reply, ReqId, ok, <<>>, <<>>}};
+                {error, Text} -> {ok, {reply, ReqId, error, to_utf8_bin(Text), <<>>}}
             end;
-        {runtime, SrcPath, EbinDir} ->
+        {ReqId, runtime, SrcPath, EbinDir}
+          when is_integer(ReqId), is_list(SrcPath), is_list(EbinDir) ->
             case compile_runtime(SrcPath, EbinDir) of
-                ok -> {reply, "OK\n", Compiled};
-                {error, Text} -> {reply, error_line(Text), Compiled}
+                ok -> {ok, {reply, ReqId, ok, <<>>, <<>>}};
+                {error, Text} -> {ok, {reply, ReqId, error, to_utf8_bin(Text), <<>>}}
             end;
-        {pp, Path} ->
-            case pp_file(Path) of
-                {ok, Text} -> {reply, ok_line(Text), Compiled};
-                {error, Text} -> {reply, error_line(Text), Compiled}
+        {ReqId, pp, EtfPath} when is_integer(ReqId), is_list(EtfPath) ->
+            case pp_file(EtfPath) of
+                {ok, TextBin} -> {ok, {reply, ReqId, ok, to_utf8_bin(TextBin), <<>>}};
+                {error, Text} -> {ok, {reply, ReqId, error, to_utf8_bin(Text), <<>>}}
             end;
-        ping ->
-            {reply, ok_line(io_lib:format("version=~ts compiled=~p",
-                                          [?VERSION, Compiled])), Compiled};
-        stop ->
-            {reply_and_stop, "OK\n", Compiled};
-        error ->
-            {reply, error_line("bad request"), Compiled}
+        T when is_tuple(T), tuple_size(T) >= 1, is_integer(element(1, T)) ->
+            {ok, {reply, element(1, T), error, <<"bad request">>, <<>>}};
+        _ ->
+            fatal
+    catch
+        _:_ -> fatal
     end.
 
-parse_request(Line) ->
-    case erl_scan:string(chars(Line)) of
-        {ok, Tokens, _} ->
-            case erl_parse:parse_term(Tokens) of
-                {ok, {compile, Path, ErlFlag}} when is_list(Path) -> {compile, Path, ErlFlag};
-                {ok, {runtime, SrcPath, EbinDir}} when is_list(SrcPath), is_list(EbinDir) ->
-                    {runtime, SrcPath, EbinDir};
-                {ok, {pp, Path}} when is_list(Path) -> {pp, Path};
-                {ok, {ping}} -> ping;
-                {ok, {stop}} -> stop;
-                _ -> error
-            end;
-        {error, _, _} ->
-            error
-    end.
-
-chars(Line) when is_binary(Line) -> binary_to_list(Line);
-chars(Line) -> Line.
-
-ok_line(Text) ->
-    "OK " ++ base64:encode_to_string(unicode:characters_to_binary(Text)) ++ "\n".
-
-error_line(Text) ->
-    "ERR " ++ base64:encode_to_string(unicode:characters_to_binary(Text)) ++ "\n".
+to_utf8_bin(B) when is_binary(B) -> B;
+to_utf8_bin(T) -> unicode:characters_to_binary(T).
 
 %% --- compilation ---
 

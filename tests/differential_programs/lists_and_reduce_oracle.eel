@@ -1,0 +1,12 @@
+from Lists import map
+from Lists import map as lmap
+
+def main():
+    xs = [1, 2, 3, 4]
+    print(map(lambda a1: a1 + 1, xs))
+    print(lmap(lambda b1: b1 * 2, xs))
+    print(map(lambda c1: c1 - 1, [5, 6, 7]))
+    print(reduce(lambda acc, x1: acc + x1, [1, 2, 3, 4]))
+    print(reduce(lambda acc, x2: acc + x2, [1, 2], 10))
+    print([k4 for k4 in {"b": 1, "a": 2}])
+    print([t5 for t5 in (4, 5, 6)])

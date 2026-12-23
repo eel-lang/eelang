@@ -84,21 +84,15 @@ RESERVED_MODULE_ATOMS = frozenset({"eel_rt", "receive", "timeout"})
 
 
 def snake_case(name: str) -> str:
-    """An atom's name from its capitalized spelling.
-
-    A word boundary is a lowercase letter or a digit followed by an uppercase one, or the
-    last capital of a run followed by a lowercase one (``MyError`` → ``my_error``,
-    ``HTTPServer`` → ``http_server``, ``IOError`` → ``io_error``). Underscores are kept as
-    written: ``MY_CONST`` → ``my_const``.
-    """
+    """An atom's name from its capitalized spelling; underscores are kept as written."""
     first = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
     second = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", first)
-    return re.sub(r"_+", "_", second).lower()
+    return second.lower()
 
 
 def canonical_module_from_snake(stem: str) -> str:
     """``http_server`` → ``HttpServer``; ``a1`` → ``A1``."""
-    return "".join(part[0].upper() + part[1:] for part in stem.split("_"))
+    return "".join(part[0].upper() + part[1:] for part in stem.split("_") if part)
 
 
 def validate_snake_filename(stem: str, line: int | None = None) -> None:

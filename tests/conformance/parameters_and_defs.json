@@ -1,0 +1,56 @@
+[
+  {
+    "name": "duplicate_param_def_error",
+    "context": "module",
+    "source": "def f(x, x):\n    x\n",
+    "expected": "duplicate parameter 'x'"
+  },
+  {
+    "name": "duplicate_param_lambda_error",
+    "context": "module",
+    "source": "def f():\n    g = lambda x, x: x\n    g\n",
+    "expected": "duplicate parameter 'x'"
+  },
+  {
+    "name": "underscore_params_repeat_ok",
+    "context": "module",
+    "source": "def f(_, _):\n    1\n",
+    "expected": "ok"
+  },
+  {
+    "name": "branch_def_over_local_in_cell_error",
+    "context": "cell",
+    "source": "x = 1\nif x:\n    def x():\n        1\nx\n",
+    "expected": "name 'x' is already defined"
+  },
+  {
+    "name": "branch_def_over_param_in_module_error",
+    "context": "module",
+    "source": "def f(x, c):\n    if c:\n        def x():\n            1\n    x\n",
+    "expected": "name 'x' is already defined"
+  },
+  {
+    "name": "branch_def_over_local_in_case_arm_error",
+    "context": "module",
+    "source": "def f(v, c):\n    match v:\n        case 1:\n            z = 1\n            if c:\n                def z():\n                    2\n            z\n        case _:\n            0\n",
+    "expected": "name 'z' is already defined"
+  },
+  {
+    "name": "branch_def_in_try_over_local_error",
+    "context": "module",
+    "source": "def f(c):\n    t = 1\n    try:\n        if c:\n            def t():\n                1\n        t\n    except Badarith:\n        0\n",
+    "expected": "name 't' is already defined"
+  },
+  {
+    "name": "fresh_branch_def_all_paths_module_ok",
+    "context": "module",
+    "source": "def f(c):\n    if c:\n        def g(a):\n            1\n    else:\n        def g(a):\n            2\n    g()\n",
+    "expected": "ok"
+  },
+  {
+    "name": "two_top_level_defs_same_name_in_cell_error",
+    "context": "cell",
+    "source": "if True:\n    def h(a):\n        a\nelse:\n    def h(a):\n        2\nh(1)\n",
+    "expected": "name 'h' is already defined in this cell"
+  }
+]

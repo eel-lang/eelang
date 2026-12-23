@@ -1,155 +1,58 @@
 # Eel for PyCharm
 
-Language support for [eel](https://github.com/eel-lang/eelang) — Python syntax with Erlang
-semantics on the BEAM — in PyCharm and in IntelliJ IDEA with the Python plugin.
+Language support for [eel](https://github.com/eel-lang/eelang) — Python-like syntax with Erlang/BEAM semantics — in PyCharm and in IntelliJ IDEA with the Python plugin.
 
-The plugin targets the eel compiler in this repository (`spec.md`). Eel is a dialect of
-Python, so the plugin does not parse anything itself: the Python plugin's parser, highlighter,
-navigation and formatter work on eel unchanged. What the plugin adds is what eel reads
-differently, and what eel does not have:
+The normative specification is [`spec.md`](../spec.md). Eel is close to Python in surface syntax, so the plugin uses the Python plugin's parser, highlighting, navigation and formatter and applies eel's language rules on top. The main checks are in `EelAnalysis.kt`:
 
-- `.eel` files are a language of their own (`Eel`), so a Python project can hold eel modules
-  side by side with `.py` files;
-- flat modules with canonical CapWords names: `Lists.map(f, xs)` is a direct remote call, and
-  `from Lists import map [as m]` imports a function. `import Lists`, hierarchical imports and
-  relative imports are errors; module names are checked (`HttpServer` is canonical, `HTTPServer`
-  and `lists` are not);
-- frozen function references: a function used as a value needs its arity — `f/1`,
-  `Lists.map/2`; a bare module/imported/builtin function name is an error. Module
-  functions overload by arity (`f/1` and `f/2` can both exist);
-- one binding per name and all-paths checking: a name assigned in only some branches is
-  `unsafe variable` when read, matched, captured or used in a guard afterwards; a rebind in
-  `x = 1; x = 2` is a runtime match, not a compile error;
-- imports, function names, parameters, comprehension targets and import aliases are validated,
-  including collisions with imported names and the reserved names (`receive`, `Timeout`,
-  `eel_rt`, `eel_on_load`, `__eel_match__`, `__eel_key__`);
-- slices and simple f-strings are supported: slice bounds and f-string fields go through the
-  normal analysis; f-string conversions and format specifiers are errors;
-- `try/except/else/finally` with static error-kind selectors (`except Badarith:`,
-  `except (Badarith, BadIndex) as e:`, `except Error:` and bare `except:`); branch scoping
-  follows the compiler — handlers start at the try entry, `finally` treats names from the
-  try/handlers as unsafe, and only names bound on every completion path leave the statement;
-- errors for syntax eel forbids: loops, classes, `del`, `with`, `global`, `nonlocal`,
-  `assert`, `raise`, `yield`, async functions, sets, template strings, bytes, starred
-  expressions, walrus, `is`/`is not`, bitwise operators (except dictionary union `|`), comparison chains, complex and
-  ellipsis literals, and augmented assignment (including `|=`);
-- pattern rules: a single plain `case` branch is an error (use `=`); type patterns and
-  or-patterns are allowed; duplicate names in `case` patterns are errors; `case Timeout(ms):`
-  is only the last clause of `match receive():`, with one argument and no guard; no as-pattern,
-  no `**rest`, one trailing star only in a list pattern;
-- guards stay Erlang guards: calls, `in`, indexing, comprehensions, `a if c else b`, `%`, `//`,
-  `**` and unary `+` are errors;
-- stdlib methods are a closed whitelist (`list`/`tuple`/`dict`/`str` methods such as `filter`,
-  `count`, `keys`, `get`, `split`, `replace`); unknown methods and wrong arities are errors;
-  `map` and `reduce` are overridable builtins, not methods;
-- decorators on top-level and local `def`s; a decorator is a name (including a local
-  variable, parameter or nested `def`), `Module.function` or a call of them, checked for
-  arity/existence where it is known; a decorated local `def` cannot be recursive (recursion
-  would bypass its decorators), a `def` at the top level of a notebook cell included (its
-  message suggests moving the function to a module), while a recursive decorated
-  module-level `def` is allowed;
-- Jupyter notebooks run by the eel kernel follow [spec.md](../spec.md) (part II, §13–§26):
-  the successfully executed cells in the runtime are the source of truth, so a cell sees
-  every successfully executed cell regardless of position and unexecuted cells of the
-  document do not matter. With a cell id the executed code is used without reading the
-  saved `.ipynb`; without one the target is identified by exact code match in the saved
-  notebook. Declarations (definitely-bound names, `def`s, import aliases) are owned by one
-  executed cell: a new cell cannot redeclare a name held by another executed cell, and
-  only the last successfully executed cell can be executed again with its own names:
-  re-executing it replaces its names after success. Every earlier cell is frozen until
-  the kernel is restarted; trying to amend or remove one of its names reports an error
-  that says so. Editing or deleting a cell without executing it does not remove its
-  runtime names. A cell cannot read the old value of a name it declares (`x = x + 1` is
-  a compile error); a `def` inside a branch cannot replace a binding either. The IDE
-  does not see the kernel session, so its notebook analysis approximates the executed
-  workspace with the union of all cells' definitely-bound declarations; cell position
-  does not matter;
-- executing a real cell of an eel notebook first saves the document. PyCharm sends no
-  `cellId` and normally saves a notebook only lazily, so the eel kernel could not match an
-  edited cell's source against the saved `.ipynb`; the `jupyterRuntimeListener` saves it
-  before the execute request is submitted (Run Cell, Run All and Debug Cell included).
-  Silent service tasks and notebooks of other kernels are left alone. The kernel's
-  `EEL_SAVE_WAIT` grace period (20 seconds by default) covers the rest of the save race;
-- completion offers only eel's own names — parameters, locals, module functions, imports, the
-  builtins (`print`, `repr`, `zip`, `len`, `send`, `self`, `spawn`, …), `receive`/`Timeout`, and the
-  atoms spelled in the file — never Python's builtins and exceptions;
-- the Python inspections are told what eel means: a body's last value is the body's value,
-  discarded values / unused bindings / rebinding are not warnings, a literal or keyword on the
-  left of `=` is a match pattern, `{"key": x} = data` is a pattern rather than an assignment to
-  a dictionary literal, and `case {Ok: x}:` is an atom key rather than a Python error.
+- `.eel` files have their own `Eel` language and file type; flat modules with canonical `CapWords` names (`Lists.map`, `from Lists import map [as m]`); `import`, hierarchical and relative imports are errors;
+- function values only with explicit arity (`f/1`, `Lists.map/2`, `map/1`), arity overloads, decorators on top-level and local `def`s;
+- one binding per name (`=` is a pattern match), all-paths (`unsafe variable`) rules, pattern rules (type patterns, or-patterns over fresh names, duplicate captures in `case` rejected, `Timeout` only as the last clause of `match receive():`);
+- **single-branch `match` is allowed** with any pattern and optional guard: it behaves like Erlang `case` and raises `case_clause` on mismatch; `case x:` captures a fresh `x`;
+- Erlang-style guards: no calls, `in`, indexing or `%`/`//`/`**`; `and`/`or` are boolean/truthiness connectives and are rejected in value positions such as `(a and b) == 1` with `a guard cannot compute`; `not` and arithmetic/comparisons follow the compiler's `value_pos` rules;
+- duplicate parameters are reported as `duplicate parameter 'x'` (`_` may repeat); `zip` accepts 0..N arguments; stdlib methods are a closed whitelist with arity checks (`EEL_METHODS`).
 
-Not implemented yet: exact diagnostics from the running compiler itself (`ExternalAnnotator`)
-and arity-aware completion of overloaded functions.
+## Notebooks in the IDE (`П2=A`)
 
-`EelCorpusTest` runs the annotator over `tests/differential_programs/*.eel` — programs
-the eel suite compiles and runs — and asserts it says nothing: a rule stricter than the compiler
-fails there first.
+Only local, within-cell static errors of a cell are shown in red. The union of `D(C)` across all cells of the document (not just cells above) supplies names that might be live, so referencing a name declared in another cell is not flagged. Cross-cell ownership conflicts (two cells declaring `x`) and `last`/freeze rules are checked only by the kernel at execution time — **the absence of an IDE diagnostic in a notebook does not guarantee error-free execution or ownership in the kernel**. A `def` inside a branch over a name from another cell is an ownership question for the kernel, while a `def` in a branch over a name bound earlier in the *same* cell (or scope) is a local language error and is reported.
 
-## Build
+Before executing a cell (`EelJupyterExecutionListener`), the plugin saves **only the document of that notebook** (`saveDocument`), leaving other unsaved documents of the user untouched. If saving fails with a non-cancellation exception, `EEL_SAVE_WAIT` in the kernel covers the race; coroutine cancellation (`CancellationException`) is rethrown rather than swallowed. Saving locally narrows, but cannot eliminate, the asynchronous upload race with the Jupyter server — that residual race is covered by the kernel's `EEL_SAVE_WAIT` (default 20 seconds; errors without a notebook path or with ambiguous code fail immediately).
 
-The plugin is built against the PyCharm installed on the machine — no IDE is downloaded. Two
-things must be set up once:
+## Shared conformance and tables
 
-1. **Where PyCharm is.** The build reads the `pycharmHome` Gradle property, or the
-   `PYCHARM_HOME` environment variable. Put it in the machine-wide
-   `~/.gradle/gradle.properties` (Windows: `C:\Users\<you>\.gradle\gradle.properties`):
+Both the Python test suite and this plugin run `tests/conformance/*.json` (cases with `context` `"module"` or `"cell"`, optional `notebook_cells`) and compare `tests/conformance/tables.json` against their tables (`EelConformanceTest`, `EelTablesTest`, `EelCorpusTest`). `EelCorpusTest` runs the annotator over all `tests/differential_programs/*.eel` files and asserts `emptyList()` diagnostics.
 
-   ```properties
-   pycharmHome=C:/Users/<you>/<where>/PyCharm
-   ```
+## Build and checks
 
-2. **A JDK for Gradle.** PyCharm ships a JBR without `javap`/`jar`, and the Gradle IntelliJ
-   Platform plugin needs a real JDK. IDEA's *Download JDK* leaves one in `~/.jdks` — any
-   JDK 17+ works:
+Requirements:
 
-   ```bash
-   export JAVA_HOME='C:\Users\<you>\.jdks\jbr-25.0.5.1'   # or a Temurin JDK
-   ```
+- **JDK 25** (`JAVA_HOME` must point to a full JDK 25, e.g. Temurin 25 — check `JAVA_HOME/bin/java -version`, not a JBR without compiler tools);
+- a local PyCharm build **`263+` (`2026.3.x`, e.g. `2026.3.2` build `263.9005.85`)** containing the `python` (`PythonCore`) and `jupyter-plugin` (`intellij.jupyter`) plugins. Auto-download of the IDE in Gradle is **off**: Gradle resolves only `local(pycharmHome)` offline.
 
-Behind a TLS-inspecting antivirus or a proxy, the same file takes
-`systemProp.javax.net.ssl.trustStoreType=WINDOWS-ROOT` and
-`systemProp.http(s).proxyHost` / `proxyPort`.
-
-Then, from this directory:
+Pass PyCharm via `-PpycharmHome=<path>` on the command line, the `PYCHARM_HOME` environment variable, or `pycharmHome` in `~/.gradle/gradle.properties`. Standard checks (all run with the default Gradle configuration cache enabled — no `-x patchPluginXml`, no `--no-configuration-cache`):
 
 ```bash
-export JAVA_HOME='...'
-./gradlew test --console=plain        # the test suite (~20 s warm)
-./gradlew compileKotlin               # just compile
-./gradlew runIde                      # a sandbox PyCharm with the plugin
-./gradlew buildPlugin                 # build/distributions/eel-ide-<version>.zip
-./gradlew verifyPluginStructure       # plugin.xml and the archive, offline
-./gradlew verifyPlugin                # binary compatibility against the local PyCharm
-                                      # (downloads the verifier CLI the first time)
+export JAVA_HOME=<path to JDK 25>
+./gradlew test -PpycharmHome=<path to PyCharm> --console=plain
+./gradlew buildPlugin -PpycharmHome=<path to PyCharm> --console=plain
+./gradlew verifyPluginStructure -PpycharmHome=<path to PyCharm> --console=plain
 ```
 
-`runIde` opens a sandbox IDE in which this repository can be opened: `examples.ipynb` (an eel
-notebook) and `tests/differential_programs/*.eel` are the files to look at. To use the plugin in
-the real PyCharm: **Settings → Plugins → ⚙ → Install Plugin from Disk…** and pick the zip from
-`build/distributions`.
+Or all three in one invocation:
 
-Test reports are in `build/reports/tests/test/index.html`; the raw results, including the diff of
-expected vs. actual highlighting for a failing test, are in `build/test-results/test/TEST-*.xml`.
+```bash
+./gradlew test buildPlugin verifyPluginStructure -PpycharmHome=<path to PyCharm> --console=plain
+```
 
-## How it works
+Plugin version is `0.5.0` (`gradle.properties` and `plugin.xml`). `patchPluginXml` runs normally as part of `buildPlugin` and fills `<change-notes>` from `CHANGELOG.md` (`## [Unreleased]`). The built distribution is `build/distributions/eel-ide-0.5.0.zip`.
+
+In CI (`plugin-linux`), a step downloads `https://download.jetbrains.com/python/pycharm-2026.3.2.tar.gz` and its `.sha256`, verifies the sha256, unpacks the archive into `$RUNNER_TEMP/pycharm`, finds the unpacked IDE directory and passes it to the same three Gradle tasks above with `-PpycharmHome=...` and `actions/setup-java` Temurin 25.
+
+## Plugin files
 
 | File | What it does |
 |---|---|
-| `EelLanguage.kt` | `Eel` is a `Language` whose base is Python |
-| `EelFileType.kt`, `EelFile.kt`, `EelParserDefinition.kt` | `.eel` gets its own file type, PSI file and parser definition; the parser is Python's |
-| `EelContext.kt` | `isEel()`: a `.eel` file, or the Python view of a notebook whose kernel is eel |
-| `EelAnalysis.kt` | the new-era checks, one cached pass over the file: imports, module shape, scopes, all-paths binding, patterns, guards, calls, methods, decorators |
-| `EelAnnotator.kt` | reports the analysis diagnostics and highlights atoms |
-| `EelInspectionExtension.kt` | what the Python inspections must not report in eel |
-| `EelHighlightInfoFilter.kt` | the Python errors eel reads differently (literal/keyword assignment targets, dict patterns, atom mapping keys, pattern annotations) |
-| `EelNames.kt` | builtins, reserved names, module-name validation, atom/snake-case helpers |
-| `EelScope.kt` | what a scope binds, for completion |
-| `EelImportResolver.kt` | `from Lists import map` → `src/lists.eel`, so navigation reaches the flat module |
-| `EelCompletionContributor.kt` | completion offers eel's own names only, and stops the Python contributors |
-| `EelJupyterExecutionListener.kt` | before an eel cell is executed, saves the notebook so the kernel's source match sees the current code |
-
-Everything is registered for the Python language and asks `isEel()` first, so one code path
-serves `.eel` files and notebook cells. The one thing that must be registered in the Python
-plugin's own namespace is the inspection extension: `<extensions defaultExtensionNs="Pythonid">`.
-The Jupyter execution listener is optional and lives in its own optional-dependency config
-`META-INF/eel-jupyter.xml`, so the plugin still loads in a PyCharm without the Jupyter plugin.
+| `EelAnalysis.kt` | language rules, scopes, guards, patterns and notebook analysis (`EEL_METHODS`) |
+| `EelNames.kt` | builtins, reserved names, `ERROR_KINDS`, module-name validation and `snakeCase` (underscores preserved) |
+| `EelHighlightInfoFilter.kt` | filters Python highlight messages that eel reinterprets (literal/keyword targets, dict patterns, atom keys) |
+| `EelJupyterExecutionListener.kt` | saves only the target eel notebook before a cell run, with cancellation-safe error handling |
+| `EelContext.kt` | `isEel()`: `.eel` file or the Python view of a notebook with the `eel` kernel |

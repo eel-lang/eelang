@@ -1,0 +1,62 @@
+[
+  {
+    "name": "single_branch_literal_module",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case 1:\n            2\n",
+    "expected": "ok"
+  },
+  {
+    "name": "single_branch_capture_module",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case y:\n            y\n",
+    "expected": "ok"
+  },
+  {
+    "name": "single_branch_tuple_module",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case (a, b):\n            a\n",
+    "expected": "ok"
+  },
+  {
+    "name": "single_branch_mapping_module",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case {\"k\": v}:\n            v\n",
+    "expected": "ok"
+  },
+  {
+    "name": "single_branch_guard_plain_pattern_ok",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case x if x > 0:\n            1\n",
+    "expected": "ok"
+  },
+  {
+    "name": "single_branch_capture_in_cell_exports_name",
+    "context": "cell",
+    "source": "match 1:\n    case v:\n        y = v\ny\n",
+    "expected": "ok"
+  },
+  {
+    "name": "two_branch_all_paths_join_cell",
+    "context": "cell",
+    "source": "match (1, 2):\n    case (a, b):\n        c = a + b\n    case _:\n        c = 0\nc\n",
+    "expected": "ok"
+  },
+  {
+    "name": "type_pattern_or_in_match_ok",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case int() | float():\n            1\n        case _:\n            0\n",
+    "expected": "ok"
+  },
+  {
+    "name": "guarded_multiple_cases_ok",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case 1:\n            y = 10\n        case z if z > 2:\n            y = z\n        case _:\n            y = 20\n    y\n",
+    "expected": "ok"
+  },
+  {
+    "name": "timeout_outside_receive_error",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case Timeout(10):\n            1\n",
+    "expected": "Timeout is only allowed inside `match receive():`"
+  }
+]

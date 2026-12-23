@@ -670,10 +670,6 @@ class EelHighlightingTest : BasePlatformTestCase() {
 
     fun test_single_branch_match_and_timeout_rules() {
         assertMessage(
-            "a single-branch match with a plain pattern is not allowed — use `=`",
-            "def f(x):\n    match x:\n        case 1:\n            2",
-        )
-        assertMessage(
             "Timeout is only allowed inside `match receive():`",
             "def f(x):\n    match x:\n        case Timeout(100):\n            1\n        case _:\n            2",
         )
@@ -738,7 +734,7 @@ class EelHighlightingTest : BasePlatformTestCase() {
         )
         assertMessage(
             "or-pattern alternatives must bind the same names",
-            "def f(v):\n    match v:\n        case (Ok, v) | Error:\n            1\n        case _:\n            0",
+            "def f(v):\n    match v:\n        case (Ok, w) | Error:\n            w\n        case _:\n            0",
         )
     }
 
@@ -858,4 +854,48 @@ class EelHighlightingTest : BasePlatformTestCase() {
         )
         myFixture.checkHighlighting()
     }
+fun test_single_branch_match_is_allowed() {
+    for (code in listOf(
+        "def f(x):\n    match x:\n        case 1:\n            2",
+        "def f(x):\n    match x:\n        case y:\n            y",
+        "def f(x):\n    match x:\n        case (a, b):\n            a",
+        "def f(x):\n    match x:\n        case {\"k\": v}:\n            v",
+        "def f(x):\n    match x:\n        case x if x > 0:\n            1",
+    )) {
+        assertEquals(emptyList<String>(), messages(code))
+    }
+}
+
+fun test_parameter_def_branch_or_and_zip_rules() {
+    assertMessage("duplicate parameter 'x'", "def f(x, x):\n    x")
+    assertMessage("duplicate parameter 'x'", "def f():\n    g = lambda x, x: x\n    g")
+    assertEquals(emptyList<String>(), messages("def f(_, _):\n    1"))
+    assertEquals(emptyList<String>(), messages("def f():\n    a = zip()\n    b = zip([1])\n    c = zip([1], [2], [3])\n    (a, b, c)"))
+    assertEquals(
+        emptyList<String>(),
+        messages("def f(x, v):\n    match v:\n        case x | 10:\n            x\n        case _:\n            0"),
+    )
+    assertTrue(messages("def f(c):\n    x = 1\n    if c:\n        def x():\n            1\n    x")
+        .any { "name 'x' is already defined" in it })
+    assertEquals(
+        emptyList<String>(),
+        messages("def f(c):\n    if c:\n        def g(a):\n            1\n    else:\n        def g(a):\n            2\n    g()"),
+    )
+}
+
+fun test_merge_paths_fun_arities_for_new_names() {
+    assertEquals(
+        emptyList<String>(),
+        messages("def g(a):\n    a\ndef h(a):\n    a\ndef f(c):\n    if c:\n        fn = g/1\n    else:\n        fn = h/1\n    fn(1)"),
+    )
+}
+
+fun test_guard_value_pos_and_not_rules() {
+    assertMessage("a guard cannot compute", "def f(x):\n    match x:\n        case y if (y and 1) == 1:\n            y\n        case _:\n            0")
+    assertMessage("a guard cannot compute", "def f(x):\n    match x:\n        case (a, b) if (a and b, 1):\n            a\n        case _:\n            0")
+    assertEquals(
+        emptyList<String>(),
+        messages("def f(a, b, x):\n    match x:\n        case y if a and b and not x == 0:\n            y\n        case _:\n            0"),
+    )
+}
 }

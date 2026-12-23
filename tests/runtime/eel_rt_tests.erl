@@ -136,17 +136,9 @@ display_test_() ->
             eel_rt:repr({ok, [<<"a">>], #{1 => 2}, 2.5, nil}),
             eel_rt:str({ok, [<<"a">>], #{1 => 2}, 2.5, nil})
         ),
-        %% print writes the same text: to the captured output of a cell
-        ?_assertEqual(
-            <<"{Ok: [1, 'a']}\n">>,
-            begin
-                put(eel_out, []),
-                eel_rt:print(#{ok => [1, <<"a">>]}),
-                Out = unicode:characters_to_binary(lists:reverse(get(eel_out))),
-                erase(eel_out),
-                Out
-            end
-        )
+        %% print writes through the group leader
+        ?_assertEqual(<<"{Ok: [1, 'a']}\n">>,
+                      capture_print(fun() -> eel_rt:print(#{ok => [1, <<"a">>]}) end))
     ].
 
 repr_test_() ->
@@ -154,6 +146,7 @@ repr_test_() ->
         ?_assertEqual(<<"Ok">>, eel_rt:repr(ok)),
         ?_assertEqual(<<"MyError">>, eel_rt:repr(my_error)),
         ?_assertEqual(<<"A_B">>, eel_rt:repr(a_b)),
+        ?_assertEqual(<<"A__B">>, eel_rt:repr('a__b')),
         ?_assertEqual(<<"none">>, eel_rt:repr(none)),
         ?_assertEqual(<<"True">>, eel_rt:repr(true)),
         ?_assertEqual(<<"False">>, eel_rt:repr(false)),
@@ -252,4 +245,79 @@ map_reduce_test_() ->
                       eel_rt:map(1, [1])),
         ?_assertError({bad_argument, reduce, []},
                       eel_rt:reduce(fun(A, B) -> A + B end, []))
+    ].
+
+capture_print(Fun) ->
+    OldGL = erlang:group_leader(),
+    Pid = spawn(fun() -> print_io_loop([]) end),
+    erlang:group_leader(Pid, self()),
+    try
+        Fun(),
+        Ref = make_ref(),
+        Pid ! {take_print, self(), Ref},
+        receive {print_reply, Ref, Bin} -> Bin after 2000 -> timeout end
+    after
+        erlang:group_leader(OldGL, self()),
+        exit(Pid, kill)
+    end.
+
+print_io_loop(AccRev) ->
+    receive
+        {io_request, From, ReplyAs, Req} ->
+            {Chunk, Reply} = io_chunk(Req),
+            From ! {io_reply, ReplyAs, Reply},
+            NewAcc = case Chunk of
+                         <<>> -> AccRev;
+                         _ -> [Chunk | AccRev]
+                     end,
+            print_io_loop(NewAcc);
+        {take_print, From, Ref} ->
+            From ! {print_reply, Ref, iolist_to_binary(lists:reverse(AccRev))},
+            print_io_loop(AccRev)
+    end.
+
+io_chunk({put_chars, _Enc, Chars}) -> {unicode:characters_to_binary(Chars), ok};
+io_chunk({put_chars, Chars}) -> {unicode:characters_to_binary(Chars), ok};
+io_chunk({put_string, _Enc, S}) -> {unicode:characters_to_binary(S), ok};
+io_chunk({put_string, S}) -> {unicode:characters_to_binary(S), ok};
+io_chunk({format, _Enc, Fmt, Args}) -> {unicode:characters_to_binary(io_lib:format(Fmt, Args)), ok};
+io_chunk({format, Fmt, Args}) -> {unicode:characters_to_binary(io_lib:format(Fmt, Args)), ok};
+io_chunk(_) -> {<<>>, eof}.
+
+catch_error(F) ->
+    try F() of
+        V -> {returned, V}
+    catch
+        C:R -> {C, R}
+    end.
+
+extra_iter_zip_test_() ->
+    [
+        ?_assertEqual([], eel_rt:zip([])),
+        ?_assertEqual([{1, 10}, {2, 20}], eel_rt:zip([[1, 2, 3], [10, 20]])),
+        ?_assertEqual([{1}, {2}], eel_rt:zip([[1, 2]])),
+        ?_assertEqual([{a, <<"x">>}, {b, <<"y">>}], eel_rt:zip([{a, b}, <<"xy">>])),
+        ?_assertEqual({error, {bad_argument, zip, 123}}, catch_error(fun() -> eel_rt:zip([123]) end)),
+        ?_assertEqual([1, 2], eel_rt:iter({1, 2})),
+        ?_assertEqual({error, {bad_generator, 5}}, catch_error(fun() -> eel_rt:iter(5) end)),
+        ?_assertEqual([{5, a}, {6, b}], eel_rt:enumerate(5, {a, b})),
+        ?_assertEqual([{0, <<"x">>}, {1, <<"y">>}], eel_rt:enumerate(0, <<"xy">>)),
+        ?_assertEqual({error, {bad_argument, enumerate, [bad, [1]]}}, catch_error(fun() -> eel_rt:enumerate(bad, [1]) end)),
+        ?_assertEqual(true, eel_rt:contains(<<"abc">>, <<>>)),
+        ?_assertEqual(true, eel_rt:contains(<<>>, <<>>)),
+        ?_assertEqual(true, eel_rt:contains([<<>>], <<>>)),
+        ?_assertEqual(false, eel_rt:contains([1, 2], <<>>))
+    ].
+
+length_and_splitlines_test_() ->
+    EAcute = unicode:characters_to_binary([$e, 16#301]),
+    CRLF = unicode:characters_to_binary([13, 10]),
+    SepStr = unicode:characters_to_binary([$a, 11, $b, 12, $c, 16#1C, $d, 16#1D, $e, 16#1E, $f, 16#85, $g, 16#2028, $h, 16#2029]),
+    [
+        ?_assertEqual(2, eel_rt:length(CRLF)),
+        ?_assertEqual(2, eel_rt:length(EAcute)),
+        ?_assertEqual([<<"a">>, <<"b">>, <<"c">>, <<"d">>, <<"e">>, <<"f">>, <<"g">>, <<"h">>], eel_rt:method(splitlines, SepStr, [])),
+        ?_assertEqual([], eel_rt:method(splitlines, <<>>, [])),
+        ?_assertEqual([<<>>], eel_rt:method(splitlines, <<"\n">>, [])),
+        ?_assertEqual([<<"a">>, <<>>], eel_rt:method(splitlines, <<"a\n\n">>, []))
     ].

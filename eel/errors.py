@@ -6,6 +6,7 @@ the path in front (``eel: src/x.eel:3: text``). ``line`` is kept as a field for 
 
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 
 
@@ -30,7 +31,17 @@ def nesting_limit(where: str):
     """The frontend, the analysis and the generator go over the tree by recursion: a
     nesting of several hundred levels exhausts the Python stack. That is a property of
     the program, so it is reported as one — with its place — never as a traceback."""
+    old_limit = sys.getrecursionlimit()
+    changed = old_limit < 10000
+    if changed:
+        sys.setrecursionlimit(10000)
     try:
         yield
     except RecursionError as exc:
         raise EelError(f"{where}: the code is nested too deeply") from exc
+    finally:
+        if changed:
+            try:
+                sys.setrecursionlimit(old_limit)
+            except RecursionError:
+                pass

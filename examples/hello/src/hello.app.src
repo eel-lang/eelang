@@ -1,8 +1,0 @@
-{application, hello, [
-    {description, "eel hello example"},
-    {vsn, "0.1.0"},
-    {registered, []},
-    {applications, [kernel, stdlib, eel_rt]},
-    {env, []},
-    {modules, []}
-]}.

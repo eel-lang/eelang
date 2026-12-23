@@ -1,0 +1,24 @@
+def pick(v):
+    match v:
+        case (1, w) | (2, w):
+            r = w
+        case _:
+            r = 0
+    return r
+
+def prebound(x, v):
+    match v:
+        case x | 10:
+            r = 1
+        case _:
+            r = 2
+    return r
+
+def main():
+    print(pick((1, 7)))
+    print(pick((2, 8)))
+    print(pick((9, 3)))
+    print(prebound(10, 10))
+    print(prebound(10, 11))
+    f = lambda a: a * 3
+    print(f(4))

@@ -1,8 +1,8 @@
-"""A persistent Erlang REPL: an escript subprocess exchanging abstract forms."""
+"""A persistent Erlang REPL over binary ETF frames (spec.md §7.1, §21)."""
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import itertools
 import os
 import pathlib
@@ -12,165 +12,250 @@ import subprocess
 import sys
 import tempfile
 
+from .compiler import COMPILER, _runtime_path
 from .emit import variable_name
 from .errors import EelError
-from .term import Atom, term_to_erlang
-from .toolchain import erlang_bin, find_escript  # noqa: F401 — the one place that looks for Erlang
+from .rpc import FrameClient, RpcError
+from .term import Atom
+from .toolchain import erlang_bin, find_escript  # noqa: F401 — erlang_bin re-exported for kernel.install_kernelspec
 
 ESCRIPT = pathlib.Path(__file__).parent / "repl.escript"
-_RUNTIME_CANDIDATES = (
-    pathlib.Path(__file__).resolve().parent.parent / "eel_rt" / "src" / "eel_rt.erl",
-    pathlib.Path(__file__).parent / "runtime" / "eel_rt.erl",
-)
-RUNTIME = next((p for p in _RUNTIME_CANDIDATES if p.exists()), _RUNTIME_CANDIDATES[0])
+DEFAULT_POOL_SIZE = 1024
 
 _NODE_SEQ = itertools.count(1)
 
 
-class ErlangRepl:
-    """The REPL node: it starts with `+D` and a distributed name (for the `edb` debugger)
-    and runs every cell as a module in memory (see `repl.escript`)."""
+def _pool_size_from(pool_size: int | None) -> int:
+    if pool_size is None:
+        raw = os.environ.get("EEL_CELL_SLOT_POOL")
+        if raw is None or raw == "":
+            return DEFAULT_POOL_SIZE
+        try:
+            pool_size = int(raw)
+        except ValueError:
+            raise EelError(
+                f"EEL_CELL_SLOT_POOL={raw!r} is not an integer pool size >= 1"
+            ) from None
+    if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
+        raise EelError(f"cell slot pool size must be an integer >= 1, got {pool_size!r}")
+    return pool_size
 
-    def __init__(self, node_name: str | None = None, cookie: str | None = None):
+
+def _compile_runtime_into(src: pathlib.Path, dest_dir: pathlib.Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    COMPILER.runtime(str(src), str(dest_dir))
+
+
+def _shared_runtime_dir(src: pathlib.Path, escript: str) -> pathlib.Path:
+    """Compile `eel_rt.beam` once per (source sha256, escript path) into the OS temp cache."""
+    digest = hashlib.sha256(
+        src.read_bytes() + b"\x00" + str(pathlib.Path(escript).resolve()).encode("utf-8")
+    ).hexdigest()
+    cache_root = pathlib.Path(tempfile.gettempdir()) / "eel-rt-cache" / digest
+    beam_path = cache_root / "eel_rt.beam"
+    if beam_path.is_file() and beam_path.stat().st_size > 0:
+        return cache_root
+    cache_root.parent.mkdir(parents=True, exist_ok=True)
+    build_dir = pathlib.Path(
+        tempfile.mkdtemp(prefix="eel-rt-build-", dir=str(cache_root.parent))
+    )
+    try:
+        _compile_runtime_into(src, build_dir)
+        built = build_dir / "eel_rt.beam"
+        if not built.is_file():
+            raise EelError("runtime compilation did not produce eel_rt.beam")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(str(built), str(beam_path))
+        except OSError:
+            # Another process populated the cache concurrently: use its complete file.
+            if not beam_path.is_file():
+                raise
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+    return cache_root
+
+
+class ErlangRepl:
+    """The REPL node: starts with `+D` and a distributed name (for `edb`) and runs every
+    cell in a pool slot module (see `repl.escript` and spec.md §21)."""
+
+    def __init__(self, node_name: str | None = None, cookie: str | None = None,
+                 pool_size: int | None = None):
+        self._pool_size = _pool_size_from(pool_size)
         escript = find_escript()
         if escript is None:
             raise EelError("escript is not found — install Erlang/OTP or add its bin to PATH")
-        # Several REPLs may live in one Python process (tests, restarts): a pid-only
-        # name would collide, so the process id gets a per-process sequence number.
         self.node_name = node_name or (
             f"eel-{os.getpid()}-{next(_NODE_SEQ)}@127.0.0.1"
         )
-        # A per-kernel random cookie: the debugger attaches over Erlang distribution, and
-        # a fixed, well-known cookie would let any process on the machine run code on the
-        # node via rpc. Loopback-only distribution below is the primary defence; the random
-        # cookie is the second line.
         self.cookie = cookie or secrets.token_hex(16)
-        # the runtime is compiled by the escript itself (one source, module and REPL alike)
-        runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
-        runtime_src = runtime_dir / RUNTIME.name
-        # bytes, not text: a text copy would rewrite newlines, and a character literal
-        # for a newline in the source would silently change on Windows
-        shutil.copyfile(RUNTIME, runtime_src)
-        self._runtime_dir = runtime_dir
+        self._cells_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-cells-"))
+        self._runtime_dir: pathlib.Path | None = None  # instance-owned fallback only
+        src = _runtime_path()
+        try:
+            runtime_dir = _shared_runtime_dir(src, escript)
+        except (OSError, EelError):
+            self._runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix="eel-rt-"))
+            try:
+                _compile_runtime_into(src, self._runtime_dir)
+            except Exception:
+                shutil.rmtree(self._runtime_dir, ignore_errors=True)
+                self._runtime_dir = None
+                shutil.rmtree(self._cells_dir, ignore_errors=True)
+                raise
+            runtime_dir = self._runtime_dir
+
         env = dict(os.environ)
-        flags = f"-name {self.node_name} -setcookie {self.cookie} -kernel inet_dist_use_interface {{127,0,0,1}}"
+        flags = (
+            f"-name {self.node_name} -setcookie {self.cookie} "
+            "-kernel inet_dist_use_interface {127,0,0,1}"
+        )
         if os.environ.get("ERL_FLAGS"):
             flags = f"{flags} {os.environ['ERL_FLAGS']}"
         env["ERL_FLAGS"] = flags
         self.proc = subprocess.Popen(
-            [escript, str(ESCRIPT), str(runtime_src)],
+            [escript, str(ESCRIPT), str(runtime_dir), str(self._pool_size)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
             env=env,
-            # its own session: a group SIGINT (ipykernel's interrupt) must not hit the node
-            # directly — interruption goes through `$interrupt` on stdin, which is deliberate.
+            # Binary pipes (no text=True): 4-byte BE length + ETF must not be recoded.
             start_new_session=True,
         )
+        self._client = FrameClient(self.proc, default_timeout=120.0)
         self._cell = 0
+        self._closed = False
 
-    def _send(self, term) -> str:
-        self.proc.stdin.write(term_to_erlang(term) + ".\n")
-        self.proc.stdin.flush()
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                stderr = self.proc.stderr.read().strip() if self.proc.stderr else ""
-                raise RuntimeError("repl process exited" + (f": {stderr}" if stderr else ""))
-            if line.startswith("OUT "):
-                # whatever the cell printed goes to stdout before the value
-                sys.stdout.write(base64.b64decode(line[4:]).decode("utf-8"))
-                sys.stdout.flush()
-                continue
-            if line.startswith("INT no cell running"):
-                continue  # a stale interrupt reply — nothing was running
-            if line.startswith(("OK", "ERR", "INT", "PP ")):
-                return line.rstrip("\n")
-            # Anything else was written directly to the node's stdout by runtime
-            # code (a logger INFO REPORT from application:start/stop, for example),
-            # not by the reply protocol: skip it and keep reading the reply.
+    def _rpc(self, tail: tuple, timeout: float | None = 120.0) -> tuple:
+        if self._closed:
+            raise RuntimeError("repl process is closed")
+        try:
+            return self._client.request(tail, timeout=timeout)
+        except RpcError as exc:
+            # The escript died or the frame channel broke: Bindings in its memory are gone.
+            raise RuntimeError(f"repl process is no longer running: {exc}") from exc
 
     @staticmethod
-    def _parse_reply(line: str) -> tuple[str, str]:
-        if line.startswith("INT"):
-            return "error", "interrupted"
-        if line.startswith("OKV "):
-            return "ok", base64.b64decode(line[4:]).decode("utf-8")
-        if line.startswith("OK "):
-            return "ok", line[3:]
-        if line.startswith("ERR "):
-            return "error", line[4:]
-        raise RuntimeError(f"unexpected repl reply: {line!r}")
+    def _decode_text(value) -> str:
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).decode("utf-8", errors="replace")
+        return str(value)
+
+    def _cell_reply(self, reply: tuple) -> tuple[str, str, str]:
+        status, payload, extra = reply
+        printed = self._decode_text(extra).replace("\r\n", "\n") if extra else ""
+        text = self._decode_text(payload) if payload else ""
+        if status == Atom("ok"):
+            return "ok", printed, text
+        return "error", printed, text
+
+    @staticmethod
+    def _removal_atoms(removals) -> list[Atom]:
+        # Bindings keys in erl_eval are Erlang variable atoms ('X' for eel `x`).
+        return [Atom(variable_name(name)) for name in removals]
+
+    def eval_cell(self, forms: list, removals=(), commit: bool = True) -> tuple[str, str, str]:
+        """Compile and run a cell in a pool slot; return ``(status, printed, value_text)``.
+
+        ``status`` is ``"ok"`` or ``"error"``; for ``"error"`` `value_text` is the reason
+        text without the ``eel runtime error:`` prefix (``Runner`` adds that prefix).
+        On a fatal transport/process failure raises ``RuntimeError`` (no cell reply exists).
+        """
+        commit_atom = Atom("true") if commit else Atom("false")
+        reply = self._rpc(
+            (
+                Atom("cell"),
+                str(self._cells_dir),
+                forms,
+                self._removal_atoms(removals),
+                commit_atom,
+            ),
+            timeout=None,
+        )
+        return self._cell_reply(reply)
+
+    def compile_cell(
+        self, forms: list, cells_dir=None, removals=(), commit: bool = True
+    ) -> tuple[int, str, str]:
+        """Compile and load a cell into a pool slot without running it (Debug Cell).
+
+        Returns ``(slot_index, source_path_str, module_atom_str)``.  Raises ``EelError``
+        on compile/load/pool-exhaustion failure (the REPL itself stays alive).
+        """
+        commit_atom = Atom("true") if commit else Atom("false")
+        dir_str = str(cells_dir) if cells_dir is not None else str(self._cells_dir)
+        status, payload, _extra = self._rpc(
+            (
+                Atom("compile_cell"),
+                dir_str,
+                forms,
+                self._removal_atoms(removals),
+                commit_atom,
+            ),
+            timeout=120.0,
+        )
+        if status != Atom("ok"):
+            raise EelError(self._decode_text(payload))
+        slot_index, source_bin, mod_atom = payload
+        return int(slot_index), self._decode_text(source_bin), str(mod_atom)
+
+    def run_cell(self, slot_index: int) -> tuple[str, str, str]:
+        """Run a module previously loaded by ``compile_cell`` into ``slot_index``."""
+        reply = self._rpc((Atom("run_cell"), int(slot_index)), timeout=None)
+        return self._cell_reply(reply)
+
+    def eval_forms(self, forms: list) -> tuple[str, str]:
+        """Compatibility wrapper for ``shell`` and tests such as `repl_has_binding`.
+
+        Returns ``(status, value_text)``; captured cell `printed` is written to
+        `sys.stdout` here only.  `Runner` never calls `eval_forms`.
+        """
+        status, printed, value = self.eval_cell(forms, (), True)
+        if printed:
+            sys.stdout.write(printed)
+            sys.stdout.flush()
+        return status, value
 
     def reserve_cell(self) -> int:
-        """The module number of the next cell (no REPL round trip)."""
+        """Monotonic local number for a stable `dumpCell` filename (no RPC, no module atom).
+
+        Only `debug.py` `_dump_cell` uses this to pick `<cells_dir>/eel_cell_<N>.eel`;
+        the actual module/slot at execution time is chosen by the REPL pool.
+        """
         self._cell += 1
         return self._cell
 
-    def eval_forms(self, forms: list) -> tuple[str, str]:
-        """Compile a cell into module `eel_cell_<N>` and run it (the non-debug path).
-        Returns ("ok" | "error", the value or error text); `print` output goes to stdout."""
-        n = self.reserve_cell()
-        line = self._send((Atom("cell"), n, f"eel_cell_{n}.eel", forms))
-        return self._parse_reply(line)
-
-    def compile_cell(self, forms: list, n: int, source_path: str) -> None:
-        """Compile a cell into module `eel_cell_<n>` and load it, without running it (so
-        the debugger can set breakpoints before the cell runs)."""
-        line = self._send((Atom("compile_cell"), n, source_path, forms))
-        if not line.startswith("OK "):
-            raise EelError(f"cell compile failed: {line!r}")
-
-    def run_cell(self, n: int) -> tuple[str, str]:
-        """Run the previously compiled module `eel_cell_<n>`."""
-        line = self._send((Atom("run_cell"), n))
-        return self._parse_reply(line)
-
-    def drop_bindings(self, names) -> None:
-        """Delete variable bindings by name from the session.
-
-        Used after a successful re-execution of a cell for its old names that the new
-        code no longer declares as values.
-
-        A binding is stored under its Erlang variable name (`x` is `X`, as in the cell
-        forms that export it), so that is the name to remove.
-        """
-        variables = [variable_name(name) for name in names]
-        if not variables:
-            return
-        line = self._send((Atom("$drop"), variables))
-        if not line.startswith("OK"):
-            raise EelError(f"cannot drop bindings: {line!r}")
-
-    def interrupt(self, drain: bool = False) -> None:
-        """Kill the running cell (its process dies, the bindings stay at the pre-cell
-        state). With `drain`, the escript's `INT` reply is consumed here — for callers
-        with no concurrent reader (the shell); the kernel's signal handler leaves the
-        reply for the blocked `eval_forms`, which reports the interruption."""
-        try:
-            self.proc.stdin.write(term_to_erlang(Atom("$interrupt")) + ".\n")
-            self.proc.stdin.flush()
-        except OSError:
-            return
-        if drain:
-            self.proc.stdout.readline()
-
     def pp(self, form) -> str:
-        """The Erlang source of a form (through erl_pp), for printing the equivalent."""
-        line = self._send((Atom("$pp"), form))
-        if not line.startswith("PP "):
-            raise RuntimeError(f"unexpected repl reply: {line!r}")
-        return base64.b64decode(line[3:]).decode("utf-8")
+        """The Erlang source of a form (via `erl_pp` in the REPL), for diagnostics."""
+        status, payload, _extra = self._rpc((Atom("pp"), form), timeout=30.0)
+        if status != Atom("ok"):
+            raise EelError(self._decode_text(payload))
+        return self._decode_text(payload)
+
+    def interrupt(self) -> None:
+        """Nonblocking fire-and-forget interrupt (self-pipe inside `FrameClient`).
+
+        No `drain` parameter, no `readline`, no direct write to `proc.stdin`, safe to
+        call from `_sigint` / `KeyboardInterrupt` handling.  Replies to `interrupt`
+        frames carry `IntReqId` values that are never added to `_expected`, so the
+        reader thread drops them without growing `_ready` or shifting other replies.
+        """
+        if not self._closed:
+            self._client.notify_interrupt()
 
     def close(self) -> None:
+        """Idempotent, never raises; never removes the shared runtime cache."""
+        if self._closed:
+            return
+        self._closed = True
         try:
-            shutil.rmtree(self._runtime_dir, ignore_errors=True)
-        except OSError:
+            self._client.close()
+        except Exception:
             pass
-        try:
-            self.proc.stdin.close()
-        except OSError:
-            pass
-        self.proc.wait(timeout=5)
+        for directory in (self._cells_dir, self._runtime_dir):
+            if directory is not None:
+                try:
+                    shutil.rmtree(directory, ignore_errors=True)
+                except Exception:
+                    pass

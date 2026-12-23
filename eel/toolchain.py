@@ -7,6 +7,7 @@ else in the package calls ``shutil.which`` on its own — the compiler, the buil
 
 from __future__ import annotations
 
+import glob
 import os
 import pathlib
 import shutil
@@ -33,16 +34,17 @@ def erlang_bin() -> pathlib.Path | None:
     """The directory holding `escript`/`erl`: PATH first, then the usual install locations."""
     found = shutil.which("escript")
     if found:
-        return pathlib.Path(found).parent
-    name = "escript.exe" if os.name == "nt" else "escript"
+        return pathlib.Path(found).resolve().parent
+    exe_name = "escript.exe" if os.name == "nt" else "escript"
     for pattern in _ERLANG_DIRS:
-        roots = (sorted(pathlib.Path(".").glob(pattern)) if "*" in pattern
-                 else [pathlib.Path(pattern).expanduser()])
-        for root in roots:
-            candidate = root / "bin" / name
+        expanded = os.path.expanduser(pattern)
+        roots = sorted(glob.glob(expanded))
+        for root_str in roots:
+            root = pathlib.Path(root_str)
+            candidate = root / "bin" / exe_name
             if candidate.exists():
                 return candidate.parent
-            if (root / name).exists():
+            if (root / exe_name).exists():
                 return root
     return None
 

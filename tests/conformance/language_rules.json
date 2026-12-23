@@ -1,0 +1,86 @@
+[
+  {
+    "name": "zip_arities_module_ok",
+    "context": "module",
+    "source": "def f(a):\n    b0 = zip()\n    b1 = zip(a)\n    b3 = zip(a, a, a)\n    (b0, b1, b3)\n",
+    "expected": "ok"
+  },
+  {
+    "name": "zip_cell_ok",
+    "context": "cell",
+    "source": "z = zip([1, 2], [3, 4])\nz\n",
+    "expected": "ok"
+  },
+  {
+    "name": "subscript_assignment_error",
+    "context": "cell",
+    "source": "x = [1]\nx[0] = 2\n",
+    "expected": "unsupported assignment pattern"
+  },
+  {
+    "name": "comparison_chain_error",
+    "context": "module",
+    "source": "def f(x):\n    1 < x < 3\n",
+    "expected": "comparison chains are not supported yet"
+  },
+  {
+    "name": "named_arguments_error",
+    "context": "module",
+    "source": "def f(a):\n    a\n\ndef g():\n    f(a=1)\n",
+    "expected": "named arguments are not supported"
+  },
+  {
+    "name": "aug_assign_error",
+    "context": "module",
+    "source": "def f():\n    x = 1\n    x += 1\n    x\n",
+    "expected": "augmented assignment is not supported"
+  },
+  {
+    "name": "set_literal_error",
+    "context": "module",
+    "source": "def f():\n    {1, 2}\n",
+    "expected": "sets are not supported"
+  },
+  {
+    "name": "bytes_literal_error",
+    "context": "module",
+    "source": "def f():\n    b\"abc\"\n",
+    "expected": "bytes literals are not supported"
+  },
+  {
+    "name": "identity_is_error",
+    "context": "module",
+    "source": "def f(x):\n    x is None\n",
+    "expected": "identity comparisons (is/is not) are not supported"
+  },
+  {
+    "name": "async_def_error",
+    "context": "module",
+    "source": "async def f():\n    1\n",
+    "expected": "async functions are not supported"
+  },
+  {
+    "name": "except_star_error",
+    "context": "module",
+    "source": "def f():\n    try:\n        1\n    except* Badarith:\n        2\n",
+    "expected": "except* is not supported"
+  },
+  {
+    "name": "undefined_lowercase_module_error",
+    "context": "module",
+    "source": "def f():\n    zzz_missing_var\n",
+    "expected": "name 'zzz_missing_var' is not defined"
+  },
+  {
+    "name": "underscore_rebinding_pattern_error",
+    "context": "module",
+    "source": "def f():\n    _ = 1\n    _\n",
+    "expected": "wildcard '_'"
+  },
+  {
+    "name": "module_read_before_assign_error",
+    "context": "module",
+    "source": "def f():\n    x = x + 1\n    x\n",
+    "expected": "name 'x' is not defined"
+  }
+]

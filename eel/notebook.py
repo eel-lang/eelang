@@ -375,6 +375,11 @@ class PreparedCell:
         self.removals = removals
 
 
+def _format_wait_seconds(seconds: float) -> str:
+    text = f"{seconds:.2f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
 class NotebookSession:
     """The runtime state of one notebook kernel.
 
@@ -446,53 +451,64 @@ class NotebookSession:
     def _target_id(self, code: str, cell_id: str | None,
                    save_wait: float = 0.0, on_wait=None) -> str:
         if cell_id is not None:
-            # The frontend knows the cell identity; the saved document is irrelevant
-            # (the cell may be unsaved, edited or even no longer in the notebook).
             return cell_id
+        path = self.notebook_path()
+        if not path:
+            raise EelError("notebook path is not configured")
+
         deadline = time.monotonic() + save_wait
-        cells = self._read_cells()
         notified = False
+        did_wait = False
+        last_read_error: EelError | None = None
         while True:
-            matches = [cell for cell in cells if same_code(cell.source, code)]
-            if not matches:
-                # PyCharm does not send metadata.cellId, and its editor saves the
-                # notebook lazily: the execute_request may arrive before the new
-                # source is on disk.  Give the frontend a moment to save it; the
-                # target is still identified by an exact, unique code match.
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    if on_wait is not None and not notified:
-                        on_wait(remaining)
-                        notified = True
-                    time.sleep(min(0.2, remaining))
-                    try:
-                        cells = self._read_cells()
-                    except EelError:
-                        # a non-atomic save can be observed for a moment as invalid
-                        # JSON or as a missing file; retry until the deadline
-                        if time.monotonic() >= deadline:
-                            raise
-                    continue
-                # the notice went to a stream; the error is what the notebook keeps
-                waited = (
-                    f" after waiting {save_wait:.0f} s for the notebook to be saved"
-                    if save_wait > 0 else ""
-                )
-                raise EelError(
-                    "cannot identify the executed cell: no code cell has the executed "
-                    f"source{waited}; pass the cell id or save the notebook"
-                )
-            if len(matches) > 1:
-                raise EelError(
-                    f"cannot identify the executed cell: {_cell_list(matches)} have the "
-                    "same source"
-                )
-            target = matches[0]
-            if not target.id:
-                raise EelError(
-                    f"executed cell (code cell {target.ordinal}) has no id"
-                )
-            return target.id
+            read_failed = False
+            try:
+                cells = self._read_cells()
+                last_read_error = None
+            except EelError as exc:
+                read_failed = True
+                last_read_error = exc
+                cells = ()
+
+            if not read_failed:
+                matches = [cell for cell in cells if same_code(cell.source, code)]
+                if len(matches) > 1:
+                    raise EelError(
+                        f"cannot identify the executed cell: {_cell_list(matches)} have the "
+                        "same source"
+                    )
+                if len(matches) == 1:
+                    target = matches[0]
+                    if not target.id:
+                        raise EelError(
+                            f"executed cell (code cell {target.ordinal}) has no id"
+                        )
+                    return target.id
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if on_wait is not None and not notified:
+                on_wait(remaining)
+                notified = True
+            did_wait = True
+            time.sleep(min(0.2, remaining))
+
+        waited = (
+            f" after waiting {_format_wait_seconds(save_wait)} s for the notebook to be saved"
+            if did_wait and save_wait > 0 else ""
+        )
+        if last_read_error is not None:
+            reason = (
+                "cannot read the saved notebook "
+                f"({last_read_error.message})"
+            )
+        else:
+            reason = "no code cell has the executed source"
+        raise EelError(
+            f"cannot identify the executed cell: {reason}{waited}; "
+            "pass the cell id or save the notebook"
+        )
 
     # --- the checks before an execution ---
 
@@ -571,9 +587,22 @@ class NotebookSession:
             name: binding.entry for name, binding in self.imports.items()
             if binding.origin != target and binding.entry is not None
         }
-        return compile_cell(
+        return compile_cell_language(
             prepared.source, prepared.declarations, live_values, live_imports
         )
+
+
+    def compile_service(self, code: str) -> CompiledCell:
+        """Language pass for `silent=True` without `cellId`: no ownership (`prepare`) check,
+        no model mutation (except the read-only `_scan_cache`), `declarations` from this code."""
+        scan = self._scan(code)
+        live_values = dict(self.values)
+        live_imports = {
+            name: binding.entry
+            for name, binding in self.imports.items()
+            if binding.entry is not None
+        }
+        return compile_cell_language(code, scan.names, live_values, live_imports)
 
     def commit(self, prepared: PreparedCell, compiled: CompiledCell) -> None:
         origin = prepared.target
@@ -603,12 +632,21 @@ def compile_cell(
     live_values: dict[str, RuntimeBinding],
     live_imports: dict[str, Import],
 ) -> CompiledCell:
-    """Compile the target cell.
+    """Compatibility name for the cell language pass (`compile_cell_language`)."""
+    return compile_cell_language(source, declarations, live_values, live_imports)
 
-    Declarations are fresh bindings (no old value is an input); live values the cell
-    mentions become parameters; live import aliases and the cell's own imports are
-    compile-time aliases.  Names declared here are hidden from the builtin and runtime
-    fallbacks in the analyzer, so reading one before binding is a compile error.
+
+def compile_cell_language(
+    source: str,
+    declarations: frozenset[str],
+    live_values: dict[str, RuntimeBinding],
+    live_imports: dict[str, Import],
+) -> CompiledCell:
+    """Language pass of a cell without notebook ownership (`prepare`) and without running.
+
+    Used by `NotebookSession.compile`, `compile_service`, conformance and example tests.
+    Empty / import-only cells get body `[Pass()]` and `only_definitions=True`, so `Runner`
+    always executes one `Forms` call and commits removals atomically in the REPL.
     """
     with nesting_limit("1"):
         tree, chars = parse_cell(source)
@@ -617,9 +655,54 @@ def compile_cell(
         node for node in tree.body
         if not isinstance(node, (ast.Import, ast.ImportFrom))
     ]
-    if not remaining:
-        return CompiledCell([], True, declarations, own_imports, {})
+    only_definitions = not remaining or all(
+        isinstance(node, ast.FunctionDef) for node in remaining
+    )
+    body_nodes = remaining if remaining else [ast.Pass(lineno=1, col_offset=0)]
+    value_names = sorted(
+        name for name in declarations if name not in own_imports
+    )
+    return _compile_nodes(
+        tree, chars, body_nodes, declarations, own_imports,
+        live_values, live_imports, value_names, only_definitions,
+    )
 
+
+def compile_expression(
+    expr_str: str,
+    live_values: dict[str, RuntimeBinding],
+    live_imports: dict[str, Import],
+) -> list:
+    """Compile one `user_expressions` entry to cell `forms` with `value_names = []`.
+
+    Wrapped in parentheses on separate lines and parsed by `parse_cell` (eel rewrites
+    included; `compile()` is never called).  Only a single expression is accepted.
+    """
+    if not isinstance(expr_str, str):
+        raise EelError("user expression must be a string", 1)
+    wrapped = "(\n" + expr_str + "\n)\n"
+    with nesting_limit("1"):
+        tree, chars = parse_cell(wrapped)
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
+        raise EelError("user expression must be a single expression", 1)
+    body_nodes = [tree.body[0]]
+    return _compile_nodes(
+        tree, chars, body_nodes, frozenset(), {},
+        live_values, live_imports, [], False,
+    ).forms
+
+
+def _compile_nodes(
+    tree: ast.Module,
+    chars,
+    body_nodes: list,
+    declarations: frozenset[str],
+    own_imports: dict[str, Import],
+    live_values: dict[str, RuntimeBinding],
+    live_imports: dict[str, Import],
+    value_names: list[str],
+    only_definitions: bool,
+) -> CompiledCell:
     input_values = {
         name: binding for name, binding in live_values.items()
         if name not in declarations
@@ -630,7 +713,7 @@ def compile_cell(
     }
 
     defs: dict[str, tuple[int, int]] = {}
-    for name, line, _arity, top_level in cell_defs(remaining):
+    for name, line, _arity, top_level in cell_defs(body_nodes):
         if name in defs:
             raise EelError(f"name {name!r} is already defined in this cell", line)
         if (name in input_values or name in input_imports) and not top_level:
@@ -640,9 +723,9 @@ def compile_cell(
             )
         defs[name] = (line, _arity)
 
-    mentioned = mentioned_names(remaining)
+    mentioned = mentioned_names(body_nodes)
     params = sorted(name for name in input_values if name in mentioned)
-    fn = synthetic_function(remaining, params)
+    fn = synthetic_function(body_nodes, params)
 
     imports = dict(input_imports)
     imports.update(own_imports)
@@ -656,8 +739,6 @@ def compile_cell(
         functions=[fn],
         chars=chars,
     )
-    # The analyzer resolves live cell-level functions for the explicit `f/N` syntax
-    # and refuses to fall back to builtins/runtime for names this cell declares.
     module.cell_functions = {
         name: binding.arity for name, binding in input_values.items()
         if binding.arity is not None
@@ -673,17 +754,13 @@ def compile_cell(
         name: arity for name, arity in (scope.fun_arities.items() if scope else [])
         if name in declarations and name not in own_imports
     }
-    value_names = sorted(
-        name for name in declarations if name not in own_imports
-    )
     for name in value_names:
         if name not in bound:
             raise CompilerBug(
                 f"declaration {name!r} is not bound after analysis"
             )
 
-    only_definitions = all(isinstance(node, ast.FunctionDef) for node in remaining)
     return CompiledCell(
-        cell_form(remaining, fn, module, params, value_names),
+        cell_form(body_nodes, fn, module, params, value_names),
         only_definitions, declarations, own_imports, fun_arities,
     )

@@ -191,21 +191,21 @@ def test_module_names_in_the_compiler_api():
 
 
 @needs_erl
+@needs_erl
 def test_guard_value_contexts_and_containers():
+    for g in ("(v or 0) == 0", "(v and 2) == 2", "1 + (v or 1)", "-(v and 1)"):
+        with pytest.raises(EelError, match="a guard cannot compute"):
+            compile_source(
+                f"def f(v):\n    match v:\n        case _ if {g}:\n            1\n        case _:\n            0\n",
+                "src/m.eel", "M",
+            )
     src = """
-def f(x):
-    match x:
-        case v if (v or 0) == 0:
-            "zeroish"
-        case _:
-            "nonzero"
-
 def g(x):
     match x:
-        case v if (v and 2) == 2:
+        case v if v == 2 and v < 5:
             "two"
         case _:
-            "not two"
+            "other"
 
 def h(x):
     match x:
@@ -214,16 +214,9 @@ def h(x):
         case _:
             "no"
 """
-    assert run_module(src, [
-        "m:f(0)", "m:f(nil)", "m:f([])", "m:f(5)",
-        "m:g(1)", "m:g(0)", "m:g(nil)", "m:g(3)",
-        "m:h(ok)", "m:h(0)",
-    ]) == [
-        '<<"zeroish">>', '<<"zeroish">>', '<<"zeroish">>', '<<"nonzero">>',
-        '<<"two">>', '<<"not two">>', '<<"not two">>', '<<"two">>',
-        '<<"container">>', '<<"container">>',
+    assert run_module(src, ["m:g(2)", "m:g(0)", "m:h(ok)", "m:h(0)"]) == [
+        '<<"two">>', '<<"other">>', '<<"container">>', '<<"container">>',
     ]
-    # a guard that cannot compute is false, even inside a container
     code, out, err = eval_module(
         "def f(x):\n    match x:\n        case v if (v + 1,):\n            'yes'\n"
         "        case _:\n            'no'\n",
@@ -231,6 +224,8 @@ def h(x):
     )
     assert code == 0, err
     assert squeeze(out) == '<<"no">><<"yes">>'
+
+
 
 
 @needs_erl

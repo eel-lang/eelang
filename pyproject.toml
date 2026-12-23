@@ -18,9 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Software Development :: Compilers",
 ]
-dependencies = [
-    "ipykernel>=7.4.0",
-]
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/eel-lang/eelang"
@@ -30,13 +28,13 @@ eel = "eel.__main__:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
-notebook = ["ipykernel"]
+notebook = ["ipykernel>=7.4.0", "jupyter_client"]
 
 [tool.setuptools]
 packages = ["eel"]
 
 [tool.setuptools.package-data]
-eel = ["*.escript"]
+eel = ["*.escript", "runtime/*.erl", "runtime/*.app.src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

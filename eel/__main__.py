@@ -7,7 +7,9 @@ ETF term; diagnostics are ``eel: path:line: text`` on stderr and a non-zero exit
 from __future__ import annotations
 
 import argparse
+import io
 import pathlib
+import tokenize
 import re
 import subprocess
 import sys
@@ -49,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
     sh = sub.add_parser("shell", help="an interactive eel session (the REPL in the terminal)")
     sh.add_argument("dir", nargs="?", default=None, help="project root (accepted for compatibility)")
 
+    rn = sub.add_parser("run-notebook", help="run code cells of a notebook by cell id")
+    rn.add_argument("file", help="path to the .ipynb file")
+
     k = sub.add_parser("install-kernel", help="register the eel kernelspec for Jupyter")
     k.add_argument("action", nargs="?", choices=["install"], default="install")
     k.add_argument(
@@ -64,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
         return _build(args)
     if args.command == "run":
         return _run(args)
+    if args.command == "run-notebook":
+        return _run_notebook(args)
     if args.command == "shell":
         return _shell(args)
     if args.command == "install-kernel":
@@ -89,8 +96,8 @@ def _compile(args) -> int:
 
     path = pathlib.Path(args.file)
     try:
-        source = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        source = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
         return _error(f"cannot read {args.file}: {exc}")
     try:
         try:
@@ -116,7 +123,7 @@ def _compile(args) -> int:
             return 0
         compiler.compile_forms_to_beam(forms, args.file, pathlib.Path(args.output))
         return 0
-    except (EelError, CompilerBug) as exc:
+    except (EelError, OSError) as exc:
         return _error(str(exc))
 
 
@@ -198,8 +205,10 @@ def _install_kernel(prefix: str | None = None) -> int:
     try:
         from .kernel import install_kernelspec, kernelspec_problems, kernelspec_warnings
         path = install_kernelspec(prefix)
-    except ImportError as exc:  # ipykernel/jupyter_core are optional
-        return _error(f"{exc} — pip install ipykernel")
+    except ImportError:  # ipykernel / jupyter_core / jupyter_client not installed
+        return _error(
+            'Jupyter kernel support is not installed — pip install "eelang[notebook]"'
+        )
     print(f"kernelspec: {path}")
     problems = kernelspec_problems(path, prefix)
     for problem in problems:
@@ -209,8 +218,113 @@ def _install_kernel(prefix: str | None = None) -> int:
     return 1 if problems else 0
 
 
+def _print_shell_error(text: str) -> None:
+    line = text if text.startswith("eel") else f"eel: {text}"
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+
+
+def _run_notebook(args) -> int:
+    from .kernel import run_notebook_file
+
+    report = run_notebook_file(args.file)
+    for _cid, status, printed, value in report.entries:
+        if printed:
+            sys.stdout.write(printed)
+            if not printed.endswith("\n"):
+                sys.stdout.write("\n")
+        if status == "ok" and value:
+            sys.stdout.write(value + "\n")
+        elif status == "error":
+            _print_shell_error(value)
+    sys.stdout.flush()
+    if report.error is not None:
+        _print_shell_error(report.error)
+    return report.exit_code
+
+
+def _has_open_tokens(buf: str) -> bool:
+    try:
+        list(tokenize.generate_tokens(io.StringIO(buf).readline))
+    except (tokenize.TokenError, IndentationError):
+        return True
+    except SyntaxError:
+        return False
+    return False
+
+
+def _significant_tokens(buf: str) -> list:
+    tokens = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(buf).readline):
+            if tok.type in (
+                tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT,
+                tokenize.COMMENT, tokenize.ENDMARKER, tokenize.ENCODING,
+            ):
+                continue
+            tokens.append(tok)
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return tokens
+
+
+def _ends_with_colon(buf: str) -> bool:
+    tokens = _significant_tokens(buf)
+    if not tokens:
+        return False
+    last = tokens[-1]
+    return last.type == tokenize.OP and last.string == ":"
+
+
+def _read_shell_block(read_line=input) -> tuple[str | None, bool]:
+    """Read one eel shell block -> `(block_text, reached_eof)`.
+
+    Returns `(None, True)` only on EOF before any non-empty first line.  Ctrl+C at any
+    prompt prints `interrupted` and starts again at a fresh `eel> `.
+    """
+    while True:
+        buf_lines: list[str] = []
+        eof_during_first = False
+        while not buf_lines:
+            try:
+                line = read_line("eel> ")
+            except KeyboardInterrupt:
+                print("interrupted", file=sys.stderr)
+                continue
+            except EOFError:
+                eof_during_first = True
+                break
+            if line.strip():
+                buf_lines.append(line)
+        if eof_during_first:
+            return None, True
+
+        buf = "\n".join(buf_lines)
+        if not (_has_open_tokens(buf) or _ends_with_colon(buf)):
+            return buf, False
+
+        cancelled = False
+        reached_eof = False
+        while True:
+            try:
+                line = read_line("... ")
+            except KeyboardInterrupt:
+                print("interrupted", file=sys.stderr)
+                cancelled = True
+                break
+            except EOFError:
+                reached_eof = True
+                break
+            if line.strip() == "":
+                break
+            buf_lines.append(line)
+        if cancelled:
+            continue
+        return "\n".join(buf_lines), reached_eof
+
+
 def _shell(args) -> int:
-    """An interactive session: a line is compiled as a cell and evaluated in the REPL."""
+    """Interactive eel shell on `session.py` with deterministic multiline blocks (§7)."""
     from .errors import EelError
     from .repl import ErlangRepl
     from .session import Session, compile_cell, error_text
@@ -219,32 +333,33 @@ def _shell(args) -> int:
     repl = ErlangRepl()
     try:
         while True:
-            try:
-                line = input("eel> ")
-            except KeyboardInterrupt:
-                print("interrupted", file=sys.stderr)
-                continue
-            except EOFError:
+            block, eof = _read_shell_block(input)
+            if block is None:
                 print()
                 return 0
-            if not line.strip():
-                continue
-            if line.strip() in ("quit", "exit", ":q"):
+            stripped = block.strip()
+            if stripped and stripped in ("quit", "exit", ":q"):
                 return 0
             try:
-                forms, only_definitions = compile_cell(line + "\n", session)
+                forms, only_definitions = compile_cell(block + "\n", session)
             except EelError as exc:
                 print(error_text(exc), file=sys.stderr)
+                if eof:
+                    return 0
                 continue
             if not forms:
                 session.commit()
+                if eof:
+                    return 0
                 continue
             try:
                 status, value = repl.eval_forms(forms)
             except KeyboardInterrupt:
-                repl.interrupt(drain=True)
+                repl.interrupt()
                 session.failed()
                 print("interrupted", file=sys.stderr)
+                if eof:
+                    return 0
                 continue
             if status == "error":
                 session.failed()
@@ -256,6 +371,8 @@ def _shell(args) -> int:
                 session.commit()
                 if not only_definitions and value != "None":
                     print(value)
+            if eof:
+                return 0
     finally:
         repl.close()
 

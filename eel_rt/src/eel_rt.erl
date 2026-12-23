@@ -16,7 +16,7 @@
     truthy/1, add/2, merge/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
     not_/1,
-    iter/1, map/2, reduce/2, reduce/3, range/3, zip/2, enumerate/2, join/2,
+    iter/1, map/2, reduce/2, reduce/3, range/3, zip/1, enumerate/2, join/2,
     at/2, slice/4, length/1, contains/2, count/2,
     method/3,
     spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
@@ -114,10 +114,23 @@ not_(A) -> not truthy(A).
 %% --- iteration and comprehensions ---
 
 %% a dict iterates by keys, a list by elements, a string by its characters
-iter(M) when is_map(M) -> maps:keys(M);
-iter(L) when is_list(L) -> L;
-iter(B) when is_binary(B) -> [<<C/utf8>> || C <- unicode:characters_to_list(B)];
-iter(V) -> erlang:error({bad_generator, V}).
+iterable_list(M) when is_map(M) -> maps:keys(M);
+iterable_list(L) when is_list(L) -> L;
+iterable_list(T) when is_tuple(T) -> tuple_to_list(T);
+iterable_list(B) when is_binary(B) -> [<<C/utf8>> || C <- unicode:characters_to_list(B)];
+iterable_list(_) -> not_iterable.
+
+iter(V) ->
+    case iterable_list(V) of
+        not_iterable -> erlang:error({bad_generator, V});
+        L when is_list(L) -> L
+    end.
+
+map_items(Method, V) ->
+    case iterable_list(V) of
+        not_iterable -> erlang:error({bad_argument, Method, V});
+        L when is_list(L) -> L
+    end.
 
 range(Start, Stop, Step) when is_integer(Start), is_integer(Stop), is_integer(Step) ->
     case Step of
@@ -135,13 +148,23 @@ range_(Start, Stop, Step, Acc) when Step > 0, Start < Stop -> range_(Start + Ste
 range_(Start, Stop, Step, Acc) when Step < 0, Start > Stop -> range_(Start + Step, Stop, Step, [Start | Acc]);
 range_(_Start, _Stop, _Step, Acc) -> lists:reverse(Acc).
 
-zip(A, B) when is_list(A), is_list(B) -> zip_(A, B, []);
-zip(A, B) -> erlang:error({bad_argument, zip, [A, B]}).
+zip([]) -> [];
+zip(Colls) when is_list(Colls) ->
+    Lists = [map_items(zip, C) || C <- Colls],
+    zip_rows(Lists);
+zip(Bad) ->
+    erlang:error({bad_argument, zip, Bad}).
 
-zip_([X | Xs], [Y | Ys], Acc) -> zip_(Xs, Ys, [{X, Y} | Acc]);
-zip_(_, _, Acc) -> lists:reverse(Acc).
+zip_rows(Lists) ->
+    case lists:any(fun(L) -> L =:= [] end, Lists) of
+        true -> [];
+        false ->
+            Heads = [hd(L) || L <- Lists],
+            Tails = [tl(L) || L <- Lists],
+            [list_to_tuple(Heads) | zip_rows(Tails)]
+    end.
 
-enumerate(Start, L) when is_integer(Start), is_list(L) -> enum_(L, Start, []);
+enumerate(Start, L) when is_integer(Start) -> enum_(map_items(enumerate, L), Start, []);
 enumerate(Start, L) -> erlang:error({bad_argument, enumerate, [Start, L]}).
 
 enum_([], _Index, Acc) -> lists:reverse(Acc);
@@ -169,13 +192,6 @@ reduce(Fun, Coll, Init) ->
 
 reduce_(_Fun, Acc, []) -> Acc;
 reduce_(Fun, Acc, [X | Xs]) -> reduce_(Fun, Fun(Acc, X), Xs).
-
-map_items(_Method, M) when is_map(M) -> maps:keys(M);
-map_items(_Method, L) when is_list(L) -> L;
-map_items(_Method, T) when is_tuple(T) -> tuple_to_list(T);
-map_items(_Method, B) when is_binary(B) ->
-    [<<C/utf8>> || C <- unicode:characters_to_list(B)];
-map_items(Method, V) -> erlang:error({bad_argument, Method, V}).
 
 join(Sep, Parts) when is_binary(Sep), is_list(Parts) ->
     case [P || P <- Parts, not is_binary(P)] of
@@ -297,7 +313,7 @@ slice_skip(L, 0) -> L;
 slice_skip([_ | Rest], N) -> slice_skip(Rest, N - 1);
 slice_skip([], _N) -> [].
 
-length(X) when is_binary(X) -> string:length(X);
+length(X) when is_binary(X) -> erlang:length(unicode:characters_to_list(X));
 length(X) when is_list(X) -> erlang:length(X);
 length(X) when is_tuple(X) -> tuple_size(X);
 length(X) when is_map(X) -> map_size(X);
@@ -306,6 +322,7 @@ length(X) -> erlang:error({bad_argument, length, X}).
 contains(X, Y) when is_map(X) -> maps:is_key(Y, X);
 contains(L, Y) when is_list(L) -> lists:member(Y, L);
 contains(T, Y) when is_tuple(T) -> lists:member(Y, tuple_to_list(T));
+contains(S, <<>>) when is_binary(S) -> true;
 contains(S, Y) when is_binary(S), is_binary(Y) -> binary:match(S, Y) =/= nomatch;
 contains(X, Y) -> erlang:error({bad_argument, contains, [X, Y]}).
 
@@ -628,14 +645,27 @@ str_replace(_Recv, Old, New) ->
     erlang:error({bad_argument, replace, [Old, New]}).
 
 str_splitlines(<<>>) -> [];
-str_splitlines(Recv) ->
-    Parts = binary:split(
-        Recv, [<<"\r\n">>, <<"\n">>, <<"\r">>], [global]
-    ),
-    case lists:last(Parts) of
-        <<>> -> lists:droplast(Parts);
-        _ -> Parts
+str_splitlines(Recv) when is_binary(Recv) ->
+    Chars = unicode:characters_to_list(Recv),
+    Parts = scan_splitlines(Chars, [], []),
+    [unicode:characters_to_binary(P) || P <- Parts].
+
+scan_splitlines([], [], LinesRev) -> lists:reverse(LinesRev);
+scan_splitlines([], CurRev, LinesRev) ->
+    lists:reverse([lists:reverse(CurRev) | LinesRev]);
+scan_splitlines([13, 10 | Rest], CurRev, LinesRev) ->
+    scan_splitlines(Rest, [], [lists:reverse(CurRev) | LinesRev]);
+scan_splitlines([13 | Rest], CurRev, LinesRev) ->
+    scan_splitlines(Rest, [], [lists:reverse(CurRev) | LinesRev]);
+scan_splitlines([C | Rest], CurRev, LinesRev) ->
+    case is_line_break_cp(C) of
+        true -> scan_splitlines(Rest, [], [lists:reverse(CurRev) | LinesRev]);
+        false -> scan_splitlines(Rest, [C | CurRev], LinesRev)
     end.
+
+is_line_break_cp(C) when C =:= 10; C =:= 11; C =:= 12; C =:= 16#1C; C =:= 16#1D;
+                         C =:= 16#1E; C =:= 16#85; C =:= 16#2028; C =:= 16#2029 -> true;
+is_line_break_cp(_) -> false.
 
 str_split_ws(Recv) ->
     string:lexemes(Recv, " \t\n\r\f\v").
@@ -1224,14 +1254,8 @@ looks_like_supervisor(Pid) ->
 
 %% --- print and the Python-like value display ---
 
-%% The REPL sets `eel_out` in its process dictionary to capture what a cell prints;
-%% in a module build there is no such entry and the text goes to stdout.
 print(X) ->
-    Text = str(X),
-    case get(eel_out) of
-        undefined -> io:format("~ts~n", [Text]);
-        Acc -> put(eel_out, [$\n, Text | Acc])
-    end,
+    io:put_chars([str(X), $\n]),
     nil.
 
 %% As in Python: a string is shown as it is, every other value exactly as
@@ -1406,7 +1430,7 @@ capitalize_part([C | Rest]) -> string:uppercase([C]) ++ Rest.
 %% The same conversion as frontend.snake_case/1: used only to check that the
 %% chosen spelling really decodes back to the atom.
 snake_case_chars(Chars) ->
-    collapse_underscores(string:lowercase(insert_word_breaks(Chars))).
+    string:lowercase(insert_word_breaks(Chars)).
 
 insert_word_breaks([]) -> [];
 insert_word_breaks([C | Rest]) -> [C | insert_word_breaks_after(C, Rest)].
@@ -1426,15 +1450,6 @@ is_lower_or_digit(C) ->
 starts_lower([C | _]) -> C >= $a andalso C =< $z;
 starts_lower([]) -> false.
 
-collapse_underscores(Chars) -> collapse_underscores(Chars, false, []).
-
-collapse_underscores([], _PrevUnderscore, Acc) -> lists:reverse(Acc);
-collapse_underscores([$_ | Rest], true, Acc) ->
-    collapse_underscores(Rest, true, Acc);
-collapse_underscores([$_ | Rest], false, Acc) ->
-    collapse_underscores(Rest, true, [$_ | Acc]);
-collapse_underscores([C | Rest], _PrevUnderscore, Acc) ->
-    collapse_underscores(Rest, false, [C | Acc]).
 
 %% Python float repr: the shortest round-trip digits (the same ones
 %% float_to_binary/2 gives) with Python's layout: scientific notation for

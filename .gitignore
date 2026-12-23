@@ -1,23 +1,23 @@
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
+.venv-linux/
 build/
+dist/
 erl_crash.dump
 *.beam
-*.erl
-!eel_rt/src/*.erl
-!tests/runtime/*.erl
 *.abstr
 .idea/
-gleam/
 *.egg-info/
 _build/
 .jupyter-runtime/
-# temp directories of the compiler, the REPL, the debugger and the tests: they land
-# in the current directory when the system temp directory is not writable
+# temp directories of the compiler, the REPL, the debugger and the tests
 eel-compile-*/
 eel-pp-*/
 eel-rt-*/
+eel-rt-build-*/
+eel-rt-cache/
 eel-cells-*/
 eel-run-*/
 pytest-of-*/

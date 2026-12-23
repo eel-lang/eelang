@@ -192,12 +192,27 @@ def test_run_validates_names(tmp_path):
 def test_deep_nesting_error_has_a_place(tmp_path):
     project = tmp_path / "deep"
     (project / "src").mkdir(parents=True)
-    levels = 1500
-    source = "def heavy(c):\n    v = 0\n" + "".join(
-        f"    {'if' if i == 0 else 'elif'} c > {i}:\n        v = v + {i}\n"
-        for i in range(levels)
-    ) + "    v\n"
+    expr = "1" + " ** 1" * 600
+    source = f"def heavy():\n    {expr}\n"
     (project / "src" / "m.eel").write_text(source)
     out = cli_build(project, check=False)
     assert out.returncode == 1
-    assert out.stderr.strip() == "eel: src/m.eel: the code is nested too deeply"
+    import re
+    err = out.stderr.strip()
+    assert err.startswith("eel: src/m.eel:") and err.endswith(": the code is nested too deeply"), err
+    assert re.fullmatch(r"eel: src/m\.eel:\d+: the code is nested too deeply", err) is not None
+
+
+def test_compile_accepts_utf8_bom_and_forms_is_exact_etf(tmp_path):
+    f = tmp_path / "bom.eel"
+    source = "def main():\n    6 * 7\n"
+    f.write_bytes(b"\xef\xbb\xbf" + source.encode("utf-8"))
+    proc = subprocess.run(
+        [sys.executable, "-m", "eel", "compile", str(f), "--forms"],
+        capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0
+    assert proc.stderr == b""
+    assert proc.stdout[0] == 131
+    forms = etf.decode(proc.stdout)
+    assert isinstance(forms, list) and forms

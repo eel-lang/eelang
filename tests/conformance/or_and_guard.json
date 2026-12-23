@@ -1,0 +1,44 @@
+[
+  {
+    "name": "or_pattern_fresh_tuple_names_ok",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case (1, a) | (2, a):\n            a\n        case _:\n            0\n",
+    "expected": "ok"
+  },
+  {
+    "name": "or_pattern_prebound_param_value_ok",
+    "context": "module",
+    "source": "def f(x, v):\n    match v:\n        case x | 10:\n            x\n        case _:\n            0\n",
+    "expected": "ok"
+  },
+  {
+    "name": "guard_bool_truth_chain_ok",
+    "context": "module",
+    "source": "def f(a, b, x):\n    match x:\n        case y if a and b and not x == 0:\n            y\n        case _:\n            0\n",
+    "expected": "ok"
+  },
+  {
+    "name": "guard_bool_in_compare_rejected",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case y if (y and 1) == 1:\n            y\n        case _:\n            0\n",
+    "expected": "a guard cannot compute"
+  },
+  {
+    "name": "guard_bool_in_tuple_value_rejected",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case (a, b) if (a and b, 1):\n            a\n        case _:\n            0\n",
+    "expected": "a guard cannot compute"
+  },
+  {
+    "name": "guard_not_bool_operand_truth_pos_ok",
+    "context": "module",
+    "source": "def f(a, b, x):\n    match x:\n        case y if not (a and b) and x > 0:\n            y\n        case _:\n            0\n",
+    "expected": "ok"
+  },
+  {
+    "name": "guard_arithmetic_int_ok",
+    "context": "module",
+    "source": "def f(x):\n    match x:\n        case y if x + 1 > y and x - 1 != y:\n            y\n        case _:\n            0\n",
+    "expected": "ok"
+  }
+]

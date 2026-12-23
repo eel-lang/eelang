@@ -80,7 +80,7 @@ class EelHighlightInfoFilter : HighlightInfoFilter {
 
     private companion object {
         val CANT_ASSIGN_TO_LITERAL = PyPsiBundle.message("ANN.cant.assign.to.literal")
-        val KEYWORD_ASSIGNMENT = "Assignment to keyword"
+        val KEYWORD_ASSIGNMENT = PyPsiBundle.message("ANN.assignment.to.keyword")
         val TUPLE_ANNOTATION = "A variable annotation cannot be combined with tuple unpacking"
         val KEY_PATTERN_ONLY_VALUE_OR_LITERAL = PyPsiBundle.message("ANN.patterns.key.pattern.can.only.be.value.or.literal.pattern")
         val UNREACHABLE_CASE = PyPsiBundle.message("ANN.patterns.pattern.makes.remaining.case.clauses.unreachable")

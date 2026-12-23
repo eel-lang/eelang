@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import pytest
 
@@ -65,7 +66,7 @@ def _kernel_with(runner):
     kernel.send_response = lambda socket, kind, content: None
     kernel.iopub_socket = None
     kernel.debug_bridge = SimpleNamespace(
-        cell_for=lambda code: None, _log=lambda text: None
+        cell_for=lambda code, cell_id=None: None, _log=lambda text: None
     )
     kernel.runner = runner
     return kernel
@@ -210,7 +211,7 @@ def test_the_front_end_always_gets_a_reply_even_on_an_internal_error():
     sent = []
     kernel.send_response = lambda socket, kind, content: sent.append((kind, content))
     kernel.iopub_socket = None
-    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code, cell_id=None: None, _log=lambda text: None)
 
     def broken_run(code, cell_id=None, *, execution_count=None, save_wait=None):
         raise RuntimeError("repl process exited")
@@ -248,7 +249,7 @@ def test_the_kernel_passes_its_execution_number_to_the_runner():
     kernel.log.disabled = True
     kernel.send_response = lambda socket, kind, content: None
     kernel.iopub_socket = None
-    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code: None, _log=lambda text: None)
+    kernel.debug_bridge = SimpleNamespace(cell_for=lambda code, cell_id=None: None, _log=lambda text: None)
     seen = []
 
     def run(code, cell_id=None, *, execution_count=None, save_wait=None):
@@ -396,7 +397,7 @@ def test_runner_save_wait_does_not_guess_a_target(tmp_path):
         assert "cannot identify the executed cell" in value
         assert time.monotonic() - started >= 0.04
         # the notice went to a stream; the error that stays in the notebook tells of the wait
-        assert "after waiting 0 s for the notebook to be saved" in value
+        assert "after waiting 0.05 s for the notebook to be saved" in value
         assert runner.session.names == set()
 
         # without a grace period there was no wait to speak of
@@ -408,12 +409,8 @@ def test_runner_save_wait_does_not_guess_a_target(tmp_path):
 
 
 def test_silent_helper_cells_do_not_wait_for_a_save():
-    """PyCharm's variable-view helpers are not notebook cells and must not be stalled.
-
-    The wait is an argument of the call (both the plain and the debug path), not a
-    setting of the runner that the kernel would change for a while: the runner's own
-    grace period stays what it was.
-    """
+    """Helper strings answer instantly; silent with cellId passes save_wait=0; silent
+    without cellId goes to run_service (no save_wait at all); runner.save_wait unchanged."""
     pytest.importorskip("ipykernel")
     import logging
     from types import SimpleNamespace
@@ -422,7 +419,7 @@ def test_silent_helper_cells_do_not_wait_for_a_save():
 
     kernel_class = _kernel_class()
     kernel = kernel_class.__new__(kernel_class)
-    kernel.execution_count = 0
+    kernel.execution_count = 7
     kernel.log = logging.getLogger("eel.test.kernel")
     kernel.log.disabled = True
     kernel.send_response = lambda socket, kind, content: None
@@ -436,29 +433,50 @@ def test_silent_helper_cells_do_not_wait_for_a_save():
             self.cell = cell
 
         def run(self, code, cell_id=None, *, execution_count=None, save_wait=None):
-            self.seen.append(("plain", save_wait))
+            self.seen.append(("plain", save_wait, cell_id))
             return "ok", "", ""
 
         def run_debug(self, code, cell, bridge, cell_id=None, *, execution_count=None,
                       save_wait=None):
-            self.seen.append(("debug", save_wait))
+            self.seen.append(("debug", save_wait, cell_id))
+            return "ok", "", ""
+
+        def run_service(self, code):
+            self.seen.append(("service", None, None))
             return "ok", "", ""
 
     def bridge_of(runner):
         return SimpleNamespace(
-            cell_for=lambda code: runner.cell, _log=lambda text: None
+            cell_for=lambda code, cell_id=None: runner.cell, _log=lambda text: None
         )
 
     for path, cell in (("plain", None), ("debug", "a cell")):
         runner = FakeRunner(cell)
         kernel.debug_bridge = bridge_of(runner)
         kernel.runner = runner
-        assert kernel.do_execute("helper()", silent=True)["status"] == "ok"
-        assert runner.seen == [(path, 0.0)]
-        assert kernel.do_execute("1 + 1", silent=False)["status"] == "ok"
-        # None: the runner decides with its own setting
-        assert runner.seen == [(path, 0.0), (path, None)]
+
+        # 1) The two debug helper strings are swallowed without touching runner at all.
+        assert kernel.do_execute("pass", silent=True)["status"] == "ok"
+        assert kernel.do_execute(
+            "import debugpy\ndebugpy.debug_this_thread()", silent=True
+        )["status"] == "ok"
+        assert runner.seen == []
+
+        # 2) Silent with a cellId runs with save_wait=0 through the normal cell path.
+        assert kernel.do_execute("helper()", silent=True, cell_id="c1")["status"] == "ok"
+        assert runner.seen == [(path, 0.0, "c1")]
+
+        # 3) Non-silent leaves save_wait=None (runner's own setting) and does not touch it.
+        assert kernel.do_execute("1 + 1", silent=False, cell_id="c1")["status"] == "ok"
+        assert runner.seen[-1] == (path, None, "c1")
         assert runner.save_wait == 30.0
+
+        # 4) Silent without cellId is a service run without prepare/save_wait.
+        before = list(runner.seen)
+        assert kernel.do_execute("helper()", silent=True)["status"] == "ok"
+        assert runner.seen == before + [("service", None, None)]
+        assert runner.save_wait == 30.0
+        assert kernel.execution_count == 7
 
 
 def test_a_real_pass_cell_is_not_swallowed_as_a_debug_helper():
@@ -504,17 +522,58 @@ def test_a_real_pass_cell_becomes_the_last_cell_through_the_kernel(
 
 
 @needs_erl
-def test_a_silent_execute_request_is_still_a_notebook_cell(tmp_path, start_runner):
-    """`silent` is a delivery/history flag, not a different namespace."""
+def test_silent_with_cell_id_is_fixed_and_follows_ownership_rules(tmp_path, start_runner):
+    """silent=True with cellId commits by the normal ownership/last rules, suppresses
+    IOPub and never increments kernel execution_count (§15.2)."""
     nb = _notebook(tmp_path, ("a", "x = 1"))
     runner = start_runner(nb)
     kernel = _kernel_with(runner)
+    sent = []
+    kernel.send_response = lambda socket, kind, content: sent.append(kind)
     assert kernel.do_execute("x = 1", silent=False, cell_id="a")["status"] == "ok"
+    kernel.execution_count = 5
+    sent.clear()
     assert kernel.do_execute("1 + 1", silent=True, cell_id="h")["status"] == "ok"
     assert runner.session.last == "h"
+    assert kernel.execution_count == 5
+    assert sent == []
     reply = kernel.do_execute("x = 2", silent=False, cell_id="a")
     assert reply["status"] == "error"
     assert "no longer the last executed cell" in reply["evalue"]
+
+
+@needs_erl
+def test_silent_without_cell_id_is_service_only_and_not_fixed(tmp_path, start_runner):
+    """silent=True without cellId and not a helper never changes values/imports/numbers/last,
+    never touches REPL Bindings and suppresses IOPub (§15.2, §26 (37))."""
+    nb = _notebook(tmp_path, ("a", "x = 10"))
+    runner = start_runner(nb)
+    kernel = _kernel_with(runner)
+    sent = []
+    kernel.send_response = lambda socket, kind, content: sent.append(kind)
+
+    assert kernel.do_execute("x = 10", silent=False, cell_id="a")["status"] == "ok"
+    kernel.execution_count = 3
+    snapshot_values = dict(runner.session.values)
+    snapshot_imports = dict(runner.session.imports)
+    snapshot_numbers = dict(runner.session.numbers)
+    snapshot_last = runner.session.last
+    sent.clear()
+
+    for code in ("x + 5", "z_new = 99", "x = 77"):
+        reply = kernel.do_execute(code, silent=True)
+        assert reply["status"] == "ok", (code, reply)
+        assert reply["execution_count"] == 3
+
+    assert runner.session.values.keys() == snapshot_values.keys()
+    for name, binding in snapshot_values.items():
+        assert runner.session.values[name].origin == binding.origin
+    assert runner.session.imports == snapshot_imports
+    assert runner.session.numbers == snapshot_numbers
+    assert runner.session.last == snapshot_last
+    assert kernel.execution_count == 3
+    assert sent == []
+    assert runner.eval_user_expressions({"cur": "x"})["cur"]["data"]["text/plain"] == "10"
 
 
 @needs_erl
@@ -598,7 +657,7 @@ def test_interrupt_kills_the_cell_but_not_the_session(tmp_path, start_runner):
     thread = threading.Thread(target=evaluate)
     thread.start()
     time.sleep(0.5)
-    runner.repl.interrupt()          # like the kernel's SIGINT handler: write, no drain
+    runner.repl.interrupt()          # fire-and-forget interrupt; reply matched by ReqId
     thread.join(30)
     assert not thread.is_alive()
     assert result["reply"][0] == "error"
@@ -611,7 +670,8 @@ def test_interrupt_kills_the_cell_but_not_the_session(tmp_path, start_runner):
 def test_interrupt_with_no_cell_running_is_harmless(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "1 + 1"))
     runner = start_runner(nb)
-    runner.repl.interrupt()          # the reply is drained by the next evaluation
+    runner.repl.interrupt()          # fire-and-forget interrupt; reply matched by ReqId
+    time.sleep(0.15)                 # let the self-pipe wake thread enqueue the interrupt frame
     run_ok(runner, nb, "a", "2")
 
 
@@ -825,13 +885,11 @@ def test_install_kernel_reports_a_shadowing_eel_kernelspec(tmp_path, monkeypatch
 
 
 @needs_erl
-@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT cannot be delivered to a console child on Windows")
 def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
     """A real SIGINT to the kernel process kills the running cell, not the kernel."""
     pytest.importorskip("jupyter_client")
     import os
     import queue
-    import signal
     import time
 
     from jupyter_client.manager import KernelManager
@@ -845,7 +903,7 @@ def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
         "    case _:\n"
         "        0\n"
     )
-    nb = _notebook(tmp_path, ("a", blocking), ("b", "21 * 2"))
+    nb = _notebook(tmp_path, ("x", "x = 5"), ("a", blocking), ("c", "x"), ("b", "21 * 2"))
 
     monkeypatch.setenv("JUPYTER_DATA_DIR", str(tmp_path / "jupyter"))
     from eel.kernel import install_kernelspec
@@ -879,12 +937,15 @@ def test_kernel_sigint_interrupts_a_blocked_cell(tmp_path, monkeypatch):
         return messages
 
     try:
+        assert ("result", "5") in drain(kc.execute("x = 5"))
         msg_id = kc.execute(blocking)
         time.sleep(1.0)
-        os.kill(km.provisioner.process.pid, signal.SIGINT)
+        km.interrupt_kernel()
         messages = drain(msg_id)
         assert any(m[0] == "stream" and "interrupted" in m[2] for m in messages), messages
-        assert ("result", "42") in drain(kc.execute("21 * 2"))  # the session survived
+        assert km.is_alive()
+        assert ("result", "5") in drain(kc.execute("x"))
+        assert ("result", "42") in drain(kc.execute("21 * 2"))
     finally:
         kc.stop_channels()
         km.shutdown_kernel(now=True)

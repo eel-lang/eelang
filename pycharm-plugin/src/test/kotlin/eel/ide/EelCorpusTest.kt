@@ -10,7 +10,7 @@ import java.io.File
  */
 class EelCorpusTest : BasePlatformTestCase() {
     fun test_the_differential_corpus_has_no_errors() {
-        val directory = File("../tests/differential_programs")
+        val directory = System.getProperty("eel.tests.dir")?.let { File(it, "differential_programs") } ?: File("../tests/differential_programs")
         val programs = directory.listFiles { file -> file.extension == "eel" }?.sortedBy { it.name }.orEmpty()
         assertTrue("no eel programs found in ${directory.absolutePath}", programs.size >= 10)
         for (program in programs) {

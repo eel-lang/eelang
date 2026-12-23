@@ -1016,8 +1016,9 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
 
 - Транспорт кадров — стандартные потоки процесса `escript` (`fd 0` и `fd 1`).
   На стороне Erlang чтение и запись кадров выполняются **только** через выделенный
-  порт `erlang:open_port({fd, 0, 1}, [binary, {packet, 4}, eof])`, а не через
-  `io:get_line`/`io:put_chars` и не через процесс `user` / group leader.
+  порт `erlang:open_port({fd, 0, 1}, [binary, eof])` (сырой бинарный поток без опции
+  `{packet, 4}`), а не через `io:get_line`/`io:put_chars` и не через процесс
+  `user` / group leader.
 - **Владелец порта — один процесс `Reader` (и чтение, и запись кадров в нём).**
   Порт `open_port({fd, 0, 1}, ...)` открывается внутри отдельного процесса `Reader`
   (`Reader` получает `{Port, {data, Bin}}`, `{Port, eof}` и `'EXIT'` порта), а не в
@@ -1056,20 +1057,23 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     в `fd 2` и не попадают в `fd 1`; `type` нельзя менять через `set_handler_config` — только
     `remove_handler` + `add_handler`). Вторичный поток Python, читающий `proc.stderr`,
     дренирует эти отчёты в кольцевой буфер и логгер Python.
-- Префикс длины — ровно 4 байта big-endian unsigned. При `{packet, 4}` в опциях
-  порта Erlang сам добавляет префикс при `port_command` и сам снимает его при
-  доставке `{Port, {data, Bin}}` (в `Bin` лежит чистый ETF с байтом `131` без
-  префикса). Поэтому Erlang не должен вручную приклеивать ещё один заголовок к
-  `term_to_binary(...)`; Python наоборот сам дописывает `struct.pack(">I", len(payload))`
-  перед отправкой и считывает 4 байта заголовка + ровно `len` байт тела из pipe.
-- Основная платформа транспорта — **Linux/POSIX**: связка `%%! -noinput` + логгер на
-  `standard_error` + `open_port({fd, 0, 1}, [binary, {packet, 4}, eof])` и сырой ETF внутри
-  кадра (без base64 внутри кадра) проверена на Linux OTP 29 на 302/302 случайных бинарных
-  полезных нагрузках до 30 КБ (включая все байты `0x00..0xFF`, `\r` и фрагментированную запись
-  в pipe) с точным побайтовым совпадением ответов. На **Windows** драйвер `"0/1"` на anonymous
-  pipe дополнительно искажает потоковую сборку кадров `{packet, 4}` — это известное ограничение
-  вторичной платформы: Windows CI job идёт с `continue-on-error: true` и не блокирует гейты
-  (см. §9.7).
+- Префикс длины — ровно 4 байта big-endian unsigned. Порт открыт в режиме сырого
+  потока (`[binary, eof]`, без `{packet, 4}`): Erlang сам накапливает байты из
+  `{Port, {data, Data}}` в буфере `Reader`, вырезает из него завершённые кадры
+  `<<Len:32/big, Body:Len/binary, Rest/binary>>` (поддерживая произвольную
+  фрагментацию и склейку чанков pipe) и передаёт в декодер только `Body` — чистый
+  ETF с байтом `131` без префикса. При записи Erlang сам дописывает заголовок:
+  `port_command(Port, <<(byte_size(Payload)):32/big, Payload/binary>>)` для
+  `Payload = term_to_binary(ReplyTuple)`. Python дописывает
+  `struct.pack(">I", len(payload))` перед отправкой и считывает 4 байта заголовка +
+  ровно `len` байт тела из pipe (Python-сторона от смены схемы кадрирования не меняется).
+- Основная платформа проверок — **Linux/POSIX**, но схема с ручным кадрированием на
+  сыром потоке работает и на **Windows**. На Windows драйвер `"0/1"` на anonymous pipe
+  искажал потоковую сборку кадров при опции `{packet, 4}` (сбивался размер кадра,
+  `binary_to_term` давал `badarg`, REPL уходил в `port_fatal`/`halt(2)`); ручное
+  разбиение потока по 4-байтовому заголовку устраняет этот дефект, сохраняя
+  `%%! -noinput` и логгер на `standard_error`. Windows CI job по-прежнему идёт с
+  `continue-on-error: true` и не блокирует гейты (см. §9.7).
 - В Python дочерний процесс запускается в **двоичных** потоках (`Popen` без
   `text=True` — иначе перекодировка или перевод `\n` в `\r\n` на Windows портит ETF).
   Запись кадра в `proc.stdin` целиком атомарна относительно других потоков Python
@@ -1440,8 +1444,9 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
 
 **Протокол `CompilerProcess` / `eel_compile.escript`:**
 
-- Использует тот же бинарный кадровый формат `open_port({fd, 0, 1}, [binary, {packet, 4}, eof])`
-  + ETF вместо текстовых строк с `erl_scan` и base64. Запросы — плоские кортежи:
+- Использует тот же бинарный кадровый формат (`open_port({fd, 0, 1}, [binary, eof])`
+  с ручным 4-байтовым BE заголовком на стороне Erlang) + ETF вместо текстовых строк
+  с `erl_scan` и base64. Запросы — плоские кортежи:
   - `{ReqId, compile, EtfPath, ErlBool}` (`EtfPath` — `str` путь к ETF-файлу со
     списком заданий `Jobs`, как сейчас в `read_etf`/`compile_jobs`; каждое задание
     — `{Base, Forms, Source}` с charlist `Base` и `Source` — запись `.beam` в

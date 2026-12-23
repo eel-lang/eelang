@@ -85,12 +85,101 @@ def truthy_chain(v: tuple) -> tuple:
     return unary_op(line, "not", any_false)
 
 
+def _contains_match_or(pat: ast.AST) -> bool:
+    if isinstance(pat, ast.MatchOr):
+        return True
+    return any(_contains_match_or(child) for child in ast.iter_child_nodes(pat))
+
+
+def _pattern_capture_names(pat: ast.AST) -> list[str]:
+    names: set[str] = set()
+
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            name = getattr(node, "name", None)
+            if name and name != "_" and not name[:1].isupper():
+                names.add(name)
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    walk(pat)
+    return sorted(names)
+
+
+def _skeleton_capture_names(pat: ast.AST) -> list[str]:
+    """Capture names outside MatchOr subtrees (names inside MatchOr belong to holes)."""
+    names: set[str] = set()
+
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, ast.MatchOr):
+            return
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            name = getattr(node, "name", None)
+            if name and name != "_" and not name[:1].isupper():
+                names.add(name)
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    walk(pat)
+    return sorted(names)
+
+
+def _rename_pattern_vars(form, mapping: dict):
+    if isinstance(form, tuple):
+        if len(form) == 3 and form[0] == Atom("var") and form[2] in mapping:
+            return (form[0], form[1], mapping[form[2]])
+        return tuple(_rename_pattern_vars(item, mapping) for item in form)
+    if isinstance(form, list):
+        return [_rename_pattern_vars(item, mapping) for item in form]
+    return form
+
+
+def _pattern_var_names(form) -> set[str]:
+    found: set[str] = set()
+    stack = [form]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, tuple):
+            if len(item) == 3 and item[0] == Atom("var"):
+                found.add(str(item[2]))
+            stack.extend(item)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
+def _count_form_nodes(root, limit: int = 2_000_000) -> int:
+    stack = [root]
+    total = 0
+    while stack:
+        item = stack.pop()
+        if isinstance(item, tuple):
+            total += 1
+            if total > limit:
+                return total
+            stack.extend(item)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return total
+
+
 class Emitter:
     def __init__(self, module):
         self.module = module
         self.chars = module.chars
         self.imports = module.imports
         self.temp = 0
+        self._ast_depth = 0
+
+    def _enter_ast_depth(self, node) -> int:
+        self._ast_depth += 1
+        if self._ast_depth > 500:
+            self._ast_depth -= 1
+            raise EelError("the code is nested too deeply", getattr(node, "lineno", None) or 1)
+        return self._ast_depth
+
+    def _leave_ast_depth(self) -> None:
+        self._ast_depth -= 1
 
     def fresh(self, kind: str) -> Atom:
         self.temp += 1
@@ -127,7 +216,10 @@ class Emitter:
         line = fn.lineno
         params = [var(line, variable_name(arg.arg)) for arg in fn.args.args]
         body = self.emit_block(fn.body)
-        return function_(line, name, len(params), [clause(line, params, [], body)])
+        form = function_(line, name, len(params), [clause(line, params, [], body)])
+        if _count_form_nodes(form) > 2_000_000:
+            raise EelError("generated code is too large", line)
+        return form
 
     def emit_wrapper(self, fn: ast.FunctionDef) -> tuple:
         line = fn.lineno
@@ -191,50 +283,54 @@ class Emitter:
         return out
 
     def emit_stmt(self, node: ast.stmt) -> list:
-        line = node.lineno
-        if isinstance(node, ast.FunctionDef):
-            return [self.emit_nested_def(node)]
-        if isinstance(node, ast.Assign):
-            if len(node.targets) != 1:
-                raise EelError("chained assignment a = b = … is not supported", line)
-            target = self.target_pattern(node.targets[0])
-            value = self.emit_expr(node.value)
-            return [match_(line, target, value)]
-        if isinstance(node, ast.AnnAssign):
-            if node.value is None:
-                raise EelError("annotation without a value is not supported", line)
-            target = self.target_pattern(node.target)
-            value = self.emit_expr(node.value)
-            return [match_(line, target, value)]
-        if isinstance(node, ast.Expr):
-            return [self.emit_expr(node.value)]
-        if isinstance(node, ast.Return):
-            if node.value is None:
+        self._enter_ast_depth(node)
+        try:
+            line = node.lineno
+            if isinstance(node, ast.FunctionDef):
+                return [self.emit_nested_def(node)]
+            if isinstance(node, ast.Assign):
+                if len(node.targets) != 1:
+                    raise EelError("chained assignment a = b = … is not supported", line)
+                target = self.target_pattern(node.targets[0])
+                value = self.emit_expr(node.value)
+                return [match_(line, target, value)]
+            if isinstance(node, ast.AnnAssign):
+                if node.value is None:
+                    raise EelError("annotation without a value is not supported", line)
+                target = self.target_pattern(node.target)
+                value = self.emit_expr(node.value)
+                return [match_(line, target, value)]
+            if isinstance(node, ast.Expr):
+                return [self.emit_expr(node.value)]
+            if isinstance(node, ast.Return):
+                if node.value is None:
+                    return [atom(line, "nil")]
+                return [self.emit_expr(node.value)]
+            if isinstance(node, ast.Pass):
                 return [atom(line, "nil")]
-            return [self.emit_expr(node.value)]
-        if isinstance(node, ast.Pass):
-            return [atom(line, "nil")]
-        if isinstance(node, ast.If):
-            return [self.emit_if(node)]
-        if isinstance(node, ast.Match):
-            return [self.emit_match(node)]
-        if isinstance(node, ast.Try):
-            return [self.emit_try(node)]
-        if isinstance(node, ast.TryStar):
-            raise EelError("except* is not supported", line)
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            raise EelError("imports are only allowed at the top level", line)
-        if isinstance(node, (ast.For, ast.While)):
-            raise EelError(
-                f"loop {type(node).__name__} is forbidden — eel has no mutation", line
-            )
-        if isinstance(node, ast.ClassDef):
-            raise EelError("classes are not supported — eel has no types", line)
-        if isinstance(node, ast.Assert):
-            raise EelError("assert is not supported", line)
-        if isinstance(node, ast.Delete):
-            raise EelError("del is forbidden", line)
-        raise EelError(f"statement {type(node).__name__} is not supported", line)
+            if isinstance(node, ast.If):
+                return [self.emit_if(node)]
+            if isinstance(node, ast.Match):
+                return [self.emit_match(node)]
+            if isinstance(node, ast.Try):
+                return [self.emit_try(node)]
+            if isinstance(node, ast.TryStar):
+                raise EelError("except* is not supported", line)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                raise EelError("imports are only allowed at the top level", line)
+            if isinstance(node, (ast.For, ast.While)):
+                raise EelError(
+                    f"loop {type(node).__name__} is forbidden — eel has no mutation", line
+                )
+            if isinstance(node, ast.ClassDef):
+                raise EelError("classes are not supported — eel has no types", line)
+            if isinstance(node, ast.Assert):
+                raise EelError("assert is not supported", line)
+            if isinstance(node, ast.Delete):
+                raise EelError("del is forbidden", line)
+            raise EelError(f"statement {type(node).__name__} is not supported", line)
+        finally:
+            self._leave_ast_depth()
 
     def emit_nested_def(self, node: ast.FunctionDef) -> tuple:
         line = node.lineno
@@ -265,36 +361,35 @@ class Emitter:
     def emit_match(self, node: ast.Match) -> tuple:
         line = node.lineno
         receive = is_receive_subject(node.subject)
-        subject_form = None if receive else self.emit_expr(node.subject)
-        clauses = []
-        timeout_form = None
-        after_body = None
-        for case in node.cases:
-            pat = case.pattern
-            if (
-                isinstance(pat, ast.MatchClass)
-                and isinstance(pat.cls, ast.Name)
-                and pat.cls.id == "Timeout"
-            ):
-                timeout_form = self.emit_expr(pat._eel_timeout_expr)
-                after_body = self.emit_block(case.body)
-                continue
-            body_forms = self.emit_block(case.body)
-            guard_form = self.emit_guard(case.guard) if case.guard is not None else None
-            variants = self.pattern_variants(pat)
-            case_line = getattr(pat, "lineno", line)
-            for pat_form, type_guards in variants:
-                guard_exprs = []
-                if guard_form is not None:
-                    guard_exprs.append(guard_form)
-                guard_exprs.extend(type_guards)
-                guard = [guard_exprs] if guard_exprs else []
-                clauses.append(clause(case_line, [pat_form], guard, body_forms))
-        if timeout_form is not None:
-            return receive_(line, clauses, timeout_form, after_body)
         if receive:
+            clauses = []
+            timeout_form = None
+            after_body = None
+            for case in node.cases:
+                pat = case.pattern
+                if (
+                    isinstance(pat, ast.MatchClass)
+                    and isinstance(pat.cls, ast.Name)
+                    and pat.cls.id == "Timeout"
+                ):
+                    timeout_form = self.emit_expr(pat._eel_timeout_expr)
+                    after_body = self.emit_block(case.body)
+                    continue
+                body_forms = self.emit_block(case.body)
+                guard_form = self.emit_guard(case.guard) if case.guard is not None else None
+                variants = self.pattern_variants(pat)
+                case_line = getattr(pat, "lineno", line)
+                for pat_form, type_guards in variants:
+                    guard_exprs = []
+                    if guard_form is not None:
+                        guard_exprs.append(guard_form)
+                    guard_exprs.extend(type_guards)
+                    guard = [guard_exprs] if guard_exprs else []
+                    clauses.append(clause(case_line, [pat_form], guard, body_forms))
+            if timeout_form is not None:
+                return receive_(line, clauses, timeout_form, after_body)
             return receive_(line, clauses)
-        return case_(line, subject_form, clauses)
+        return self.emit_value_match(node, line)
 
     # --- try / except / else / finally ---
 
@@ -496,66 +591,70 @@ class Emitter:
     # --- targets and patterns ---
 
     def target_pattern(self, node: ast.AST) -> tuple:
-        line = getattr(node, "lineno", 1)
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name == "_":
-                return var(line, "_")
-            if name[:1].isupper():
-                return atom(line, snake_case(name))
-            return var(line, variable_name(name))
-        if isinstance(node, ast.Tuple):
-            items = []
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    raise EelError("* is not allowed in a tuple pattern", line)
-                items.append(self.target_pattern(item))
-            return tuple_(line, items)
-        if isinstance(node, ast.List):
-            elts = list(node.elts)
-            tail = nil(line)
-            if elts and isinstance(elts[-1], ast.Starred):
-                star = elts.pop()
-                value = star.value
-                if not isinstance(value, ast.Name):
-                    raise EelError("star is only allowed for a lowercase name", line)
-                if value.id == "_":
-                    tail = var(line, "_")
-                elif value.id[:1].isupper():
-                    raise EelError("star is only allowed for a lowercase name", line)
-                else:
-                    tail = var(line, variable_name(value.id))
-            forms = [self.target_pattern(item) for item in elts]
-            out = tail
-            for form in reversed(forms):
-                out = cons(line, form, out)
-            return out
-        if isinstance(node, ast.Dict):
-            fields = []
-            for key, value in zip(node.keys, node.values):
-                if key is None:
-                    raise EelError("** in a pattern is not supported", line)
-                fields.append(map_field_exact(
-                    line, self.pattern_key_form(key), self.target_pattern(value)
-                ))
-            return map_(line, fields)
-        if isinstance(node, ast.Constant):
-            return self.constant_form(node)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-            if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (
-                int, float
-            ):
-                value = -node.operand.value if isinstance(node.op, ast.USub) \
-                    else node.operand.value
-                if isinstance(value, int):
-                    return int_(line, value)
-                return float_(line, value)
+        self._enter_ast_depth(node)
+        try:
+            line = getattr(node, "lineno", 1)
+            if isinstance(node, ast.Name):
+                name = node.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name == "_":
+                    return var(line, "_")
+                if name[:1].isupper():
+                    return atom(line, snake_case(name))
+                return var(line, variable_name(name))
+            if isinstance(node, ast.Tuple):
+                items = []
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError("* is not allowed in a tuple pattern", line)
+                    items.append(self.target_pattern(item))
+                return tuple_(line, items)
+            if isinstance(node, ast.List):
+                elts = list(node.elts)
+                tail = nil(line)
+                if elts and isinstance(elts[-1], ast.Starred):
+                    star = elts.pop()
+                    value = star.value
+                    if not isinstance(value, ast.Name):
+                        raise EelError("star is only allowed for a lowercase name", line)
+                    if value.id == "_":
+                        tail = var(line, "_")
+                    elif value.id[:1].isupper():
+                        raise EelError("star is only allowed for a lowercase name", line)
+                    else:
+                        tail = var(line, variable_name(value.id))
+                forms = [self.target_pattern(item) for item in elts]
+                out = tail
+                for form in reversed(forms):
+                    out = cons(line, form, out)
+                return out
+            if isinstance(node, ast.Dict):
+                fields = []
+                for key, value in zip(node.keys, node.values):
+                    if key is None:
+                        raise EelError("** in a pattern is not supported", line)
+                    fields.append(map_field_exact(
+                        line, self.pattern_key_form(key), self.target_pattern(value)
+                    ))
+                return map_(line, fields)
+            if isinstance(node, ast.Constant):
+                return self.constant_form(node)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (
+                    int, float
+                ):
+                    value = -node.operand.value if isinstance(node.op, ast.USub) \
+                        else node.operand.value
+                    if isinstance(value, int):
+                        return int_(line, value)
+                    return float_(line, value)
+                raise EelError("unsupported assignment pattern", line)
+            if isinstance(node, ast.Starred):
+                raise EelError("star is only allowed in a list pattern", line)
             raise EelError("unsupported assignment pattern", line)
-        if isinstance(node, ast.Starred):
-            raise EelError("star is only allowed in a list pattern", line)
-        raise EelError("unsupported assignment pattern", line)
+        finally:
+            self._leave_ast_depth()
 
     def pattern_key_form(self, node: ast.AST) -> tuple:
         line = getattr(node, "lineno", 1)
@@ -605,116 +704,120 @@ class Emitter:
         raise EelError("unsupported literal pattern", line)
 
     def pattern_variants(self, pat: ast.AST) -> list:
-        """A pattern → [(form, type-pattern guard forms)]: one per alternative of an
-        or-pattern, with nested or-patterns distributed over the constructors."""
-        line = getattr(pat, "lineno", 1)
-        if isinstance(pat, ast.MatchValue):
-            return [(self.literal_pattern_form(pat.value), [])]
-        if isinstance(pat, ast.MatchSingleton):
-            if pat.value is True:
-                return [(atom(line, "true"), [])]
-            if pat.value is False:
-                return [(atom(line, "false"), [])]
-            return [(atom(line, "nil"), [])]
-        if isinstance(pat, ast.MatchAs):
-            if pat.pattern is not None:
-                raise EelError("as-pattern is not supported", line)
-            if pat.name is None or pat.name == "_":
-                return [(var(line, "_"), [])]
-            if pat.name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if pat.name[:1].isupper():
-                return [(atom(line, snake_case(pat.name)), [])]
-            return [(var(line, variable_name(pat.name)), [])]
-        if isinstance(pat, ast.MatchStar):
-            if pat.name is None or pat.name == "_":
-                return [(var(line, "_"), [])]
-            if pat.name[:1].isupper():
-                raise EelError("star is only allowed for a lowercase name", line)
-            return [(var(line, variable_name(pat.name)), [])]
-        if isinstance(pat, ast.MatchSequence):
-            is_list = pattern_bracket(pat, self.chars) == "["
-            items = list(pat.patterns)
-            star = None
-            if items and isinstance(items[-1], ast.MatchStar):
-                if not is_list:
-                    raise EelError("* is only allowed in a list pattern", line)
-                star = items.pop()
-            variant_lists = [self.pattern_variants(item) for item in items]
-            combos = [([], [])]
-            for variants in variant_lists:
-                new = []
+        self._enter_ast_depth(pat)
+        try:
+            """A pattern → [(form, type-pattern guard forms)]: one per alternative of an
+            or-pattern, with nested or-patterns distributed over the constructors."""
+            line = getattr(pat, "lineno", 1)
+            if isinstance(pat, ast.MatchValue):
+                return [(self.literal_pattern_form(pat.value), [])]
+            if isinstance(pat, ast.MatchSingleton):
+                if pat.value is True:
+                    return [(atom(line, "true"), [])]
+                if pat.value is False:
+                    return [(atom(line, "false"), [])]
+                return [(atom(line, "nil"), [])]
+            if isinstance(pat, ast.MatchAs):
+                if pat.pattern is not None:
+                    raise EelError("as-pattern is not supported", line)
+                if pat.name is None or pat.name == "_":
+                    return [(var(line, "_"), [])]
+                if pat.name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if pat.name[:1].isupper():
+                    return [(atom(line, snake_case(pat.name)), [])]
+                return [(var(line, variable_name(pat.name)), [])]
+            if isinstance(pat, ast.MatchStar):
+                if pat.name is None or pat.name == "_":
+                    return [(var(line, "_"), [])]
+                if pat.name[:1].isupper():
+                    raise EelError("star is only allowed for a lowercase name", line)
+                return [(var(line, variable_name(pat.name)), [])]
+            if isinstance(pat, ast.MatchSequence):
+                is_list = pattern_bracket(pat, self.chars) == "["
+                items = list(pat.patterns)
+                star = None
+                if items and isinstance(items[-1], ast.MatchStar):
+                    if not is_list:
+                        raise EelError("* is only allowed in a list pattern", line)
+                    star = items.pop()
+                variant_lists = [self.pattern_variants(item) for item in items]
+                combos = [([], [])]
+                for variants in variant_lists:
+                    new = []
+                    for forms, guards in combos:
+                        for form, more in variants:
+                            new.append((forms + [form], guards + more))
+                    combos = new
+                out = []
                 for forms, guards in combos:
-                    for form, more in variants:
-                        new.append((forms + [form], guards + more))
-                combos = new
-            out = []
-            for forms, guards in combos:
-                if is_list:
-                    if star is not None:
-                        tail = self.pattern_variants(star)[0][0]
+                    if is_list:
+                        if star is not None:
+                            tail = self.pattern_variants(star)[0][0]
+                        else:
+                            tail = nil(line)
+                        form = tail
+                        for f in reversed(forms):
+                            form = cons(line, f, form)
                     else:
-                        tail = nil(line)
-                    form = tail
-                    for f in reversed(forms):
-                        form = cons(line, f, form)
-                else:
-                    form = tuple_(line, forms)
-                out.append((form, guards))
-            return out
-        if isinstance(pat, ast.MatchMapping):
-            if pat.rest:
-                raise EelError("**rest in a pattern is not supported", line)
-            keys = [self.pattern_key_form(key) for key in pat.keys]
-            variant_lists = [self.pattern_variants(value) for value in pat.patterns]
-            combos = [([], [])]
-            for variants in variant_lists:
-                new = []
+                        form = tuple_(line, forms)
+                    out.append((form, guards))
+                return out
+            if isinstance(pat, ast.MatchMapping):
+                if pat.rest:
+                    raise EelError("**rest in a pattern is not supported", line)
+                keys = [self.pattern_key_form(key) for key in pat.keys]
+                variant_lists = [self.pattern_variants(value) for value in pat.patterns]
+                combos = [([], [])]
+                for variants in variant_lists:
+                    new = []
+                    for forms, guards in combos:
+                        for form, more in variants:
+                            new.append((forms + [form], guards + more))
+                    combos = new
+                out = []
                 for forms, guards in combos:
-                    for form, more in variants:
-                        new.append((forms + [form], guards + more))
-                combos = new
-            out = []
-            for forms, guards in combos:
-                fields = [
-                    map_field_exact(line, key, form)
-                    for key, form in zip(keys, forms)
-                ]
-                out.append((map_(line, fields), guards))
-            return out
-        if isinstance(pat, ast.MatchClass):
-            if not isinstance(pat.cls, ast.Name):
+                    fields = [
+                        map_field_exact(line, key, form)
+                        for key, form in zip(keys, forms)
+                    ]
+                    out.append((map_(line, fields), guards))
+                return out
+            if isinstance(pat, ast.MatchClass):
+                if not isinstance(pat.cls, ast.Name):
+                    raise EelError(
+                        f"pattern {type(pat.cls).__name__} is not supported", line
+                    )
+                name = pat.cls.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name in TYPE_CHECKERS:
+                    if pat.patterns or pat.kwd_patterns:
+                        raise EelError(f"{name}() takes no arguments", line)
+                    temp = self.fresh("tp")
+                    guard = remote_call(
+                        line, "erlang", TYPE_GUARDS[name], [var(line, temp)]
+                    )
+                    return [(var(line, temp), [guard])]
+                if name[:1].isupper():
+                    raise EelError(
+                        "capitalized pattern takes no arguments — "
+                        "eel has no types in this release",
+                        line,
+                    )
                 raise EelError(
-                    f"pattern {type(pat.cls).__name__} is not supported", line
-                )
-            name = pat.cls.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name in TYPE_CHECKERS:
-                if pat.patterns or pat.kwd_patterns:
-                    raise EelError(f"{name}() takes no arguments", line)
-                temp = self.fresh("tp")
-                guard = remote_call(
-                    line, "erlang", TYPE_GUARDS[name], [var(line, temp)]
-                )
-                return [(var(line, temp), [guard])]
-            if name[:1].isupper():
-                raise EelError(
-                    "capitalized pattern takes no arguments — "
-                    "eel has no types in this release",
+                    f"unknown pattern {name}(…) — "
+                    f"type patterns are {', '.join(TYPE_CHECKERS)}",
                     line,
                 )
-            raise EelError(
-                f"unknown pattern {name}(…) — "
-                f"type patterns are {', '.join(TYPE_CHECKERS)}",
-                line,
-            )
-        if isinstance(pat, ast.MatchOr):
-            out = []
-            for alt in pat.patterns:
-                out.extend(self.pattern_variants(alt))
-            return out
-        raise EelError(f"pattern {type(pat).__name__} is not supported", line)
+            if isinstance(pat, ast.MatchOr):
+                out = []
+                for alt in pat.patterns:
+                    out.extend(self.pattern_variants(alt))
+                return out
+            raise EelError(f"pattern {type(pat).__name__} is not supported", line)
+        finally:
+            self._leave_ast_depth()
 
     # --- expressions ---
 
@@ -746,133 +849,135 @@ class Emitter:
         return remote_call(getattr(expr, "lineno", 1), "eel_rt", "truthy", [form])
 
     def emit_expr(self, node: ast.AST) -> tuple:
-        line = getattr(node, "lineno", 1)
-        if isinstance(node, ast.Constant):
-            return self.constant_form(node)
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name == "Timeout":
-                raise EelError(TIMEOUT_ONLY, line)
-            if name == "_":
-                raise EelError("wildcard '_' cannot be read as a variable", line)
-            if name[:1].isupper():
-                return atom(line, snake_case(name))
-            return var(line, variable_name(name))
-        if isinstance(node, ast.Tuple):
-            items = []
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    raise EelError("starred expressions are not supported", line)
-                items.append(self.emit_expr(item))
-            return tuple_(line, items)
-        if isinstance(node, ast.List):
-            items = []
-            for item in node.elts:
-                if isinstance(item, ast.Starred):
-                    raise EelError("unpacking in a list literal is not supported", line)
-                items.append(self.emit_expr(item))
-            return list_(line, items)
-        if isinstance(node, ast.Dict):
-            fields = []
-            for key, value in zip(node.keys, node.values):
-                if key is None:
-                    raise EelError("dict unpacking is not supported", line)
-                fields.append(map_field_assoc(
-                    line, self.emit_expr(key), self.emit_expr(value)
-                ))
-            return map_(line, fields)
-        if isinstance(node, ast.UnaryOp):
-            operand = self.emit_expr(node.operand)
-            if isinstance(node.op, ast.USub):
-                return unary_op(line, "-", operand)
-            if isinstance(node.op, ast.UAdd):
-                return operand
-            if isinstance(node.op, ast.Not):
-                return remote_call(line, "eel_rt", "not_", [operand])
-            raise EelError(
-                f"operator {type(node.op).__name__} is not supported", line
-            )
-        if isinstance(node, ast.BinOp):
-            funref = getattr(node, "_eel_funref", None)
-            if funref is not None:
-                if funref[0] == "var":
-                    return var(line, variable_name(funref[1]))
-                if funref[0] == "local":
-                    return local_fun(line, funref[1], funref[2])
-                return remote_fun(line, funref[1], funref[2], funref[3])
-            left = self.emit_expr(node.left)
-            right = self.emit_expr(node.right)
-            if isinstance(node.op, ast.Add):
-                return remote_call(line, "eel_rt", "add", [left, right])
-            if isinstance(node.op, ast.Sub):
-                return op(line, "-", left, right)
-            if isinstance(node.op, ast.Mult):
-                return op(line, "*", left, right)
-            if isinstance(node.op, ast.Div):
-                return op(line, "/", left, right)
-            if isinstance(node.op, ast.FloorDiv):
-                return remote_call(line, "eel_rt", "floordiv", [left, right])
-            if isinstance(node.op, ast.Mod):
-                return remote_call(line, "eel_rt", "mod", [left, right])
-            if isinstance(node.op, ast.Pow):
-                return remote_call(line, "eel_rt", "pow", [left, right])
-            if isinstance(node.op, ast.BitOr):
-                return remote_call(line, "eel_rt", "merge", [left, right])
-            raise EelError(
-                f"operator {type(node.op).__name__} is not supported", line
-            )
-        if isinstance(node, ast.BoolOp):
-            is_and = isinstance(node.op, ast.And)
-            return self._boolop_chain(node.values, is_and, line)
-        if isinstance(node, ast.Compare):
-            return self.emit_compare(node)
-        if isinstance(node, ast.Call):
-            return self.emit_call(node)
-        if isinstance(node, ast.Lambda):
-            params = [var(line, variable_name(arg.arg)) for arg in node.args.args]
-            body = self.emit_expr(node.body)
-            return fun_(line, [clause(line, params, [], [body])])
-        if isinstance(node, ast.Subscript):
-            value = self.emit_expr(node.value)
-            if isinstance(node.slice, ast.Slice):
-                parts = [
-                    self.emit_expr(part) if part is not None else atom(line, "nil")
-                    for part in (node.slice.lower, node.slice.upper, node.slice.step)
-                ]
-                return remote_call(line, "eel_rt", "slice", [value, *parts])
-            index = self.emit_expr(node.slice)
-            return remote_call(line, "eel_rt", "at", [value, index])
-        if isinstance(node, ast.IfExp):
-            subject = self.truthy_expr(node.test)
-            return case_(line, subject, [
-                clause(line, [atom(line, "true")], [], [self.emit_expr(node.body)]),
-                clause(line, [atom(line, "false")], [], [self.emit_expr(node.orelse)]),
-            ])
-        if isinstance(node, ast.ListComp):
-            quals = self.emit_qualifiers(node.generators)
-            return lc(line, self.emit_expr(node.elt), quals)
-        if isinstance(node, ast.DictComp):
-            quals = self.emit_qualifiers(node.generators)
-            return mc(line, self.emit_expr(node.key), self.emit_expr(node.value), quals)
-        if isinstance(node, (ast.SetComp,)):
-            raise EelError(
-                "eel has no sets — set comprehension is not supported", line
-            )
-        if isinstance(node, ast.GeneratorExp):
-            raise EelError("generator expressions are not supported yet", line)
-        if isinstance(node, ast.JoinedStr):
-            return self.emit_joined_str(node)
-        if isinstance(node, ast.FormattedValue):
-            raise EelError("f-string formatting is not supported", line)
-        if isinstance(node, ast.NamedExpr):
-            raise EelError("walrus operator := is not supported", line)
-        if isinstance(node, ast.Attribute):
-            raise EelError(
-                "module functions are called as Module.function(...) and need an "
-                "explicit arity as values",
-                line,
-            )
-        raise EelError(f"unsupported expression {type(node).__name__}", line)
+        self._enter_ast_depth(node)
+        try:
+            line = getattr(node, "lineno", 1)
+            if isinstance(node, ast.Constant):
+                return self.constant_form(node)
+            if isinstance(node, ast.Name):
+                name = node.id
+                if name == "Timeout":
+                    raise EelError(TIMEOUT_ONLY, line)
+                if name == "_":
+                    raise EelError("wildcard '_' cannot be read as a variable", line)
+                if name[:1].isupper():
+                    return atom(line, snake_case(name))
+                return var(line, variable_name(name))
+            if isinstance(node, ast.Tuple):
+                items = []
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError("starred expressions are not supported", line)
+                    items.append(self.emit_expr(item))
+                return tuple_(line, items)
+            if isinstance(node, ast.List):
+                items = []
+                for item in node.elts:
+                    if isinstance(item, ast.Starred):
+                        raise EelError("unpacking in a list literal is not supported", line)
+                    items.append(self.emit_expr(item))
+                return list_(line, items)
+            if isinstance(node, ast.Dict):
+                fields = []
+                for key, value in zip(node.keys, node.values):
+                    if key is None:
+                        raise EelError("dict unpacking is not supported", line)
+                    fields.append(map_field_assoc(
+                        line, self.emit_expr(key), self.emit_expr(value)
+                    ))
+                return map_(line, fields)
+            if isinstance(node, ast.UnaryOp):
+                operand = self.emit_expr(node.operand)
+                if isinstance(node.op, ast.USub):
+                    return unary_op(line, "-", operand)
+                if isinstance(node.op, ast.Not):
+                    return remote_call(line, "eel_rt", "not_", [operand])
+                raise EelError(
+                    f"operator {type(node.op).__name__} is not supported", line
+                )
+            if isinstance(node, ast.BinOp):
+                funref = getattr(node, "_eel_funref", None)
+                if funref is not None:
+                    if funref[0] == "var":
+                        return var(line, variable_name(funref[1]))
+                    if funref[0] == "local":
+                        return local_fun(line, funref[1], funref[2])
+                    return remote_fun(line, funref[1], funref[2], funref[3])
+                left = self.emit_expr(node.left)
+                right = self.emit_expr(node.right)
+                if isinstance(node.op, ast.Add):
+                    return remote_call(line, "eel_rt", "add", [left, right])
+                if isinstance(node.op, ast.Sub):
+                    return op(line, "-", left, right)
+                if isinstance(node.op, ast.Mult):
+                    return op(line, "*", left, right)
+                if isinstance(node.op, ast.Div):
+                    return op(line, "/", left, right)
+                if isinstance(node.op, ast.FloorDiv):
+                    return remote_call(line, "eel_rt", "floordiv", [left, right])
+                if isinstance(node.op, ast.Mod):
+                    return remote_call(line, "eel_rt", "mod", [left, right])
+                if isinstance(node.op, ast.Pow):
+                    return remote_call(line, "eel_rt", "pow", [left, right])
+                if isinstance(node.op, ast.BitOr):
+                    return remote_call(line, "eel_rt", "merge", [left, right])
+                raise EelError(
+                    f"operator {type(node.op).__name__} is not supported", line
+                )
+            if isinstance(node, ast.BoolOp):
+                is_and = isinstance(node.op, ast.And)
+                return self._boolop_chain(node.values, is_and, line)
+            if isinstance(node, ast.Compare):
+                return self.emit_compare(node)
+            if isinstance(node, ast.Call):
+                return self.emit_call(node)
+            if isinstance(node, ast.Lambda):
+                params = [var(line, variable_name(arg.arg)) for arg in node.args.args]
+                body = self.emit_expr(node.body)
+                return fun_(line, [clause(line, params, [], [body])])
+            if isinstance(node, ast.Subscript):
+                value = self.emit_expr(node.value)
+                if isinstance(node.slice, ast.Slice):
+                    parts = [
+                        self.emit_expr(part) if part is not None else atom(line, "nil")
+                        for part in (node.slice.lower, node.slice.upper, node.slice.step)
+                    ]
+                    return remote_call(line, "eel_rt", "slice", [value, *parts])
+                index = self.emit_expr(node.slice)
+                return remote_call(line, "eel_rt", "at", [value, index])
+            if isinstance(node, ast.IfExp):
+                subject = self.truthy_expr(node.test)
+                return case_(line, subject, [
+                    clause(line, [atom(line, "true")], [], [self.emit_expr(node.body)]),
+                    clause(line, [atom(line, "false")], [], [self.emit_expr(node.orelse)]),
+                ])
+            if isinstance(node, ast.ListComp):
+                quals = self.emit_qualifiers(node.generators)
+                return lc(line, self.emit_expr(node.elt), quals)
+            if isinstance(node, ast.DictComp):
+                quals = self.emit_qualifiers(node.generators)
+                return mc(line, self.emit_expr(node.key), self.emit_expr(node.value), quals)
+            if isinstance(node, (ast.SetComp,)):
+                raise EelError(
+                    "eel has no sets — set comprehension is not supported", line
+                )
+            if isinstance(node, ast.GeneratorExp):
+                raise EelError("generator expressions are not supported yet", line)
+            if isinstance(node, ast.JoinedStr):
+                return self.emit_joined_str(node)
+            if isinstance(node, ast.FormattedValue):
+                raise EelError("f-string formatting is not supported", line)
+            if isinstance(node, ast.NamedExpr):
+                raise EelError("walrus operator := is not supported", line)
+            if isinstance(node, ast.Attribute):
+                raise EelError(
+                    "module functions are called as Module.function(...) and need an "
+                    "explicit arity as values",
+                    line,
+                )
+            raise EelError(f"unsupported expression {type(node).__name__}", line)
+        finally:
+            self._leave_ast_depth()
 
     def emit_joined_str(self, node: ast.JoinedStr) -> tuple:
         line = node.lineno
@@ -999,7 +1104,7 @@ class Emitter:
         if name == "repr":
             return remote_call(line, "eel_rt", "repr", args)
         if name == "zip":
-            return remote_call(line, "eel_rt", "zip", args)
+            return remote_call(line, "eel_rt", "zip", [list_(line, args)])
         if name == "enumerate":
             start = args[1] if len(args) == 2 else int_(line, 0)
             return remote_call(line, "eel_rt", "enumerate", [start, args[0]])
@@ -1071,152 +1176,98 @@ class Emitter:
     # --- guards ---
 
     def emit_guard(self, expr: ast.AST) -> tuple:
-        return self.guard_truth(expr)
+        return self.guard_truth_form(expr)
 
-    def guard_truth(self, expr: ast.AST) -> tuple:
+    def guard_value_form(self, expr: ast.AST) -> tuple:
         line = getattr(expr, "lineno", 1)
         if isinstance(expr, ast.Constant):
-            return atom(line, "true" if literal_truth(expr.value) else "false")
+            return self.constant_form(expr)
         if isinstance(expr, ast.Name):
-            name = expr.id
-            if name[:1].isupper():
-                atom_name = snake_case(name)
-                return atom(
-                    line, "false" if atom_name in ("false", "nil") else "true"
-                )
-            return truthy_chain(var(line, variable_name(name)))
-        if isinstance(expr, (ast.Tuple, ast.List, ast.Dict)):
-            if isinstance(expr, ast.Dict):
-                if not expr.keys:
-                    return atom(line, "false")
-                elements = []
-                for key, value in zip(expr.keys, expr.values):
-                    elements.append(key)
-                    elements.append(value)
-            else:
-                if not expr.elts:
-                    return atom(line, "false")
-                elements = list(expr.elts)
-            return self.guard_effects(elements)
-        if isinstance(expr, ast.UnaryOp):
-            if isinstance(expr.op, ast.Not):
-                return unary_op(line, "not", self.guard_truth(expr.operand))
-            if isinstance(expr.op, ast.USub):
-                return self.guard_value(
-                    expr, lambda f: op(line, "/=", f, int_(line, 0))
-                )
-            raise EelError("a guard cannot compute", line)
-        if isinstance(expr, ast.BinOp):
-            if not isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-                raise EelError("a guard cannot compute", line)
-            return self.guard_value(
-                expr, lambda f: op(line, "/=", f, int_(line, 0))
-            )
-        if isinstance(expr, ast.BoolOp):
-            is_and = isinstance(expr.op, ast.And)
-            forms = [self.guard_truth(value) for value in expr.values]
-            form = forms[0]
-            for other in forms[1:]:
-                form = op(line, "andalso" if is_and else "orelse", form, other)
-            return form
-        if isinstance(expr, ast.Compare):
-            return self.guard_value(expr, lambda f: f)
-        raise EelError("a guard cannot compute", line)
-
-    def guard_effects(self, elements: list) -> tuple:
-        line = getattr(elements[0], "lineno", 1) if elements else 1
-        forms = []
-        for element in elements:
-            forms.append(self.guard_value(
-                element,
-                lambda f: op(
-                    line, "orelse",
-                    op(line, "=:=", f, f),
-                    atom(line, "true"),
-                ),
-            ))
-        if not forms:
-            return atom(line, "true")
-        form = forms[0]
-        for other in forms[1:]:
-            form = op(line, "andalso", form, other)
-        return form
-
-    def guard_value(self, expr: ast.AST, cont) -> tuple:
-        line = getattr(expr, "lineno", 1)
-        if isinstance(expr, ast.BoolOp):
-            is_and = isinstance(expr.op, ast.And)
-            return self._guard_boolop_value(expr.values, is_and, cont, line)
-        if isinstance(expr, ast.Constant):
-            return cont(self.constant_form(expr))
-        if isinstance(expr, ast.Name):
-            name = expr.id
-            if name[:1].isupper():
-                return cont(atom(line, snake_case(name)))
-            return cont(var(line, variable_name(name)))
-        if isinstance(expr, ast.UnaryOp):
-            if isinstance(expr.op, ast.Not):
-                return cont(unary_op(line, "not", self.guard_truth(expr.operand)))
-            if isinstance(expr.op, ast.USub):
-                return self.guard_value(
-                    expr.operand, lambda f: cont(unary_op(line, "-", f))
-                )
-            raise EelError("a guard cannot compute", line)
+            if expr.id[:1].isupper():
+                return atom(line, snake_case(expr.id))
+            return var(line, variable_name(expr.id))
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            operand = self.guard_truth_form(expr.operand)
+            return unary_op(line, "not", operand)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            operand = self.guard_value_form(expr.operand)
+            return unary_op(line, "-", operand)
         if isinstance(expr, ast.BinOp):
             symbol = self.guard_binop_symbol(expr.op)
-            if symbol is None:
-                raise EelError("a guard cannot compute", line)
-            return self.guard_value(
-                expr.left,
-                lambda lf: self.guard_value(
-                    expr.right, lambda rf: cont(op(line, symbol, lf, rf))
-                ),
-            )
+            if symbol is not None:
+                left = self.guard_value_form(expr.left)
+                right = self.guard_value_form(expr.right)
+                return op(line, symbol, left, right)
+            raise EelError("a guard cannot compute", line)
+        if isinstance(expr, ast.BoolOp):
+            raise EelError("a guard cannot compute", line)
         if isinstance(expr, ast.Compare):
             if len(expr.ops) != 1:
                 raise EelError("a guard cannot compute", line)
             symbol = self.guard_compare_symbol(expr.ops[0])
             if symbol is None:
                 raise EelError("a guard cannot compute", line)
-            return self.guard_value(
-                expr.left,
-                lambda lf: self.guard_value(
-                    expr.comparators[0],
-                    lambda rf: cont(op(line, symbol, lf, rf)),
-                ),
-            )
+            left = self.guard_value_form(expr.left)
+            right = self.guard_value_form(expr.comparators[0])
+            return op(line, symbol, left, right)
         if isinstance(expr, ast.Tuple):
-            return self._guard_container(
-                expr.elts, lambda forms: tuple_(line, forms), cont, line
-            )
+            return tuple_(line, [self.guard_value_form(e) for e in expr.elts])
         if isinstance(expr, ast.List):
-            return self._guard_container(
-                expr.elts, lambda forms: list_(line, forms), cont, line
-            )
+            return list_(line, [self.guard_value_form(e) for e in expr.elts])
         if isinstance(expr, ast.Dict):
-            pairs = []
+            fields = []
             for key, value in zip(expr.keys, expr.values):
-                pairs.append(key)
-                pairs.append(value)
-            return self._guard_container(
-                pairs,
-                lambda forms: map_(line, [
-                    map_field_assoc(line, forms[i], forms[i + 1])
-                    for i in range(0, len(forms), 2)
-                ]),
-                cont,
-                line,
-            )
+                if key is None:
+                    raise EelError("a guard cannot compute", line)
+                key_form = self.guard_value_form(key)
+                value_form = self.guard_value_form(value)
+                fields.append(map_field_assoc(line, key_form, value_form))
+            return map_(line, fields)
         raise EelError("a guard cannot compute", line)
 
-    def _guard_container(self, elements: list, build, cont, line: int) -> tuple:
-        def go(forms, rest):
-            if not rest:
-                return cont(build(forms))
-            return self.guard_value(
-                rest[0], lambda f: go(forms + [f], rest[1:])
-            )
-        return go([], elements)
+    def guard_truth_form(self, expr: ast.AST) -> tuple:
+        line = getattr(expr, "lineno", 1)
+        if isinstance(expr, ast.Constant):
+            return atom(line, "true" if literal_truth(expr.value) else "false")
+        if isinstance(expr, ast.Name):
+            if expr.id[:1].isupper():
+                atom_name = snake_case(expr.id)
+                return atom(line, "false" if atom_name in ("false", "nil") else "true")
+            return truthy_chain(var(line, variable_name(expr.id)))
+        if isinstance(expr, ast.BoolOp):
+            forms = [self.guard_truth_form(value) for value in expr.values]
+            symbol = "andalso" if isinstance(expr.op, ast.And) else "orelse"
+            acc = forms[0]
+            for other in forms[1:]:
+                acc = op(line, symbol, acc, other)
+            return acc
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            operand = self.guard_truth_form(expr.operand)
+            return unary_op(line, "not", operand)
+        if isinstance(expr, (ast.UnaryOp, ast.BinOp)):
+            value_form = self.guard_value_form(expr)
+            return op(line, "/=", value_form, int_(line, 0))
+        if isinstance(expr, ast.Compare):
+            return self.guard_value_form(expr)
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Dict)):
+            if isinstance(expr, (ast.Tuple, ast.List)) and not expr.elts:
+                return atom(line, "false")
+            if isinstance(expr, ast.Dict) and not expr.keys:
+                return atom(line, "false")
+            if isinstance(expr, ast.Dict):
+                items = list(expr.keys) + [v for v in expr.values]
+            else:
+                items = list(expr.elts)
+            checks = []
+            for item in items:
+                form = self.guard_value_form(item)
+                checks.append(remote_call(line, "erlang", "is_tuple", [tuple_(line, [form])]))
+            acc = checks[0]
+            for check in checks[1:]:
+                acc = op(line, "andalso", acc, check)
+            return acc
+        raise EelError("a guard cannot compute", line)
+
 
     def guard_binop_symbol(self, op_node) -> str | None:
         if isinstance(op_node, ast.Add):
@@ -1244,25 +1295,221 @@ class Emitter:
             return ">="
         return None
 
-    def _guard_boolop_value(self, operands: list, is_and: bool, cont, line: int) -> tuple:
-        first = operands[0]
-        if len(operands) == 1:
-            return self.guard_value(first, cont)
-        condition = self.guard_truth(first)
-        first_branch = self.guard_value(first, cont)
-        rest_branch = self._guard_boolop_value(operands[1:], is_and, cont, line)
-        if is_and:
-            return op(
-                line, "orelse",
-                op(line, "andalso", condition, rest_branch),
-                op(line, "andalso", unary_op(line, "not", condition), first_branch),
+
+
+    def _map_kv_form(self, line: int, pairs: list) -> tuple:
+        return map_(line, [map_field_assoc(line, atom(line, k), vform) for k, vform in pairs])
+
+
+    def _skeleton_variants(self, pat: ast.AST, holes: list) -> list:
+        """Like pattern_variants, but each MatchOr is one fresh hole variable and is
+        appended to ``holes`` as ``(temp_atom, match_or_ast)`` in DFS order.
+        Returns a 1-element list of ``(pattern_form, type_guards)``."""
+        line = getattr(pat, "lineno", 1)
+        if isinstance(pat, ast.MatchOr):
+            temp = self.fresh("hole")
+            holes.append((temp, pat))
+            return [(var(line, temp), [])]
+        if isinstance(pat, ast.MatchSequence):
+            is_list = pattern_bracket(pat, self.chars) == "["
+            items = list(pat.patterns)
+            star = items.pop() if items and isinstance(items[-1], ast.MatchStar) else None
+            if star is not None and not is_list:
+                raise EelError("* is only allowed in a list pattern", line)
+            sub_forms = []
+            sub_guards = []
+            for item in items:
+                variants = self._skeleton_variants(item, holes)
+                if len(variants) != 1:
+                    raise CompilerBug("internal skeleton variant count")
+                sub_forms.append(variants[0][0])
+                sub_guards.extend(variants[0][1])
+            if is_list:
+                tail = self._skeleton_variants(star, holes)[0][0] if star is not None else nil(line)
+                built = tail
+                for form in reversed(sub_forms):
+                    built = cons(line, form, built)
+                return [(built, sub_guards)]
+            return [(tuple_(line, sub_forms), sub_guards)]
+        if isinstance(pat, ast.MatchMapping):
+            if pat.rest:
+                raise EelError("**rest in a pattern is not supported", line)
+            keys = [self.pattern_key_form(key) for key in pat.keys]
+            sub_forms = []
+            sub_guards = []
+            for value in pat.patterns:
+                variants = self._skeleton_variants(value, holes)
+                if len(variants) != 1:
+                    raise CompilerBug("internal skeleton variant count")
+                sub_forms.append(variants[0][0])
+                sub_guards.extend(variants[0][1])
+            fields = [map_field_exact(line, key, form) for key, form in zip(keys, sub_forms)]
+            return [(map_(line, fields), sub_guards)]
+        return self.pattern_variants(pat)
+
+
+    def _match_map_expr(self, subj_form: tuple, pat: ast.AST, scope_vars: dict, line: int) -> tuple:
+        """Expression returning a map (Atom keys for capture names of ``pat``) on match or
+        atom ``_eel_no_match`` on mismatch. Patterns inside use ONLY fresh '@' vars and
+        variables from ``scope_vars`` (all of which are bound in enclosing Erlang scope)."""
+        if isinstance(pat, ast.MatchOr):
+            keys_p = _pattern_capture_names(pat)
+            expr = atom(line, "_eel_no_match")
+            for alt in reversed(pat.patterns):
+                # Build child FIRST so fresh names allocated after it never occur inside sub:
+                sub = self._match_map_expr(subj_form, alt, dict(scope_vars), line)
+                mv = self.fresh("mv")
+                alt_keys = set(_pattern_capture_names(alt))
+                missing = [n for n in keys_p if n not in alt_keys]
+                mv_form = var(line, mv)
+                if missing:
+                    defaults = self._map_kv_form(
+                        line, [(n, var(line, scope_vars[n])) for n in missing]
+                    )
+                    value_expr = remote_call(line, "maps", "merge", [defaults, mv_form])
+                else:
+                    value_expr = mv_form
+                expr = case_(line, sub, [
+                    clause(line, [atom(line, "_eel_no_match")], [], [expr]),
+                    clause(line, [mv_form], [], [value_expr]),
+                ])
+            return expr
+
+        if not _contains_match_or(pat):
+            variants = self.pattern_variants(pat)
+            if len(variants) != 1:
+                raise CompilerBug(f"non-or pattern produced {len(variants)} variants")
+            pf, tgs = variants[0]
+            present = _pattern_var_names(pf)
+            rename = {}
+            var_for_name = {}
+            for name in _pattern_capture_names(pat):
+                vname = variable_name(name)
+                if name in scope_vars:
+                    var_for_name[name] = scope_vars[name]
+                elif vname in present:
+                    fresh_name = self.fresh("cap")
+                    rename[vname] = fresh_name
+                    var_for_name[name] = fresh_name
+                else:
+                    var_for_name[name] = vname
+            pf_renamed = _rename_pattern_vars(pf, rename)
+            tgs_renamed = [_rename_pattern_vars(g, rename) for g in tgs]
+            map_expr = self._map_kv_form(
+                line, [(n, var(line, var_for_name[n])) for n in sorted(var_for_name)]
             )
-        return op(
-            line, "orelse",
-            op(line, "andalso", condition, first_branch),
-            op(line, "andalso", unary_op(line, "not", condition), rest_branch),
+            return case_(line, subj_form, [
+                clause(line, [pf_renamed], [tgs_renamed] if tgs_renamed else [], [map_expr]),
+                clause(line, [var(line, "_")], [], [atom(line, "_eel_no_match")]),
+            ])
+
+        holes: list = []
+        skeleton_variants = self._skeleton_variants(pat, holes)
+        if len(skeleton_variants) != 1 or not holes:
+            raise CompilerBug("skeleton pattern produced invalid variant/hole count")
+        sk_pf, sk_tgs = skeleton_variants[0]
+        sk_names = _skeleton_capture_names(pat)
+        present = _pattern_var_names(sk_pf)
+        rename = {}
+        var_for_skel = {}
+        inner_scope_vars = dict(scope_vars)
+        for name in sk_names:
+            vname = variable_name(name)
+            if name in scope_vars:
+                var_for_skel[name] = scope_vars[name]
+            elif vname in present:
+                fresh_name = self.fresh("sk")
+                rename[vname] = fresh_name
+                var_for_skel[name] = fresh_name
+                inner_scope_vars[name] = fresh_name
+            else:
+                var_for_skel[name] = vname
+        sk_pf_final = _rename_pattern_vars(sk_pf, rename)
+        sk_tgs_final = [_rename_pattern_vars(g, rename) for g in sk_tgs]
+        outer_map = self._map_kv_form(
+            line, [(n, var(line, var_for_skel[n])) for n in sorted(var_for_skel)]
         )
 
+        # Build merge chain over all hole-result vars once; wrap hole cases from last to first.
+        mvs = [self.fresh("hm") for _ in holes]
+        combined = outer_map
+        for mv in mvs:
+            combined = remote_call(line, "maps", "merge", [combined, var(line, mv)])
+        for idx in range(len(holes) - 1, -1, -1):
+            hole_var, hole_pat = holes[idx]
+            hexpr = self._match_map_expr(var(line, hole_var), hole_pat, inner_scope_vars, line)
+            mv_form = var(line, mvs[idx])
+            combined = case_(line, hexpr, [
+                clause(line, [atom(line, "_eel_no_match")], [], [atom(line, "_eel_no_match")]),
+                clause(line, [mv_form], [], [combined]),
+            ])
+        return case_(line, subj_form, [
+            clause(line, [sk_pf_final], [sk_tgs_final] if sk_tgs_final else [], [combined]),
+            clause(line, [var(line, "_")], [], [atom(line, "_eel_no_match")]),
+        ])
+
+
+    def emit_value_match(self, node: ast.Match, line: int) -> tuple:
+        preb = node._eel_match_prebound
+        exports = list(node._eel_match_exports)
+        scope_vars = {name: variable_name(name) for name in sorted(preb)}
+        subject_form = self.emit_expr(node.subject)
+        subj_var = self.fresh("msubj")
+        subj_ref = var(line, subj_var)
+
+        block = [remote_call(line, "erlang", "error", [atom(line, "case_clause")])]
+        for case in reversed(list(node.cases)):
+            body_forms = self.emit_block(case.body)
+            branch_seq = list(body_forms)
+            value_tmp = self.fresh("bval")
+            branch_seq[-1] = match_(line, var(line, value_tmp), branch_seq[-1])
+            branch_seq.append(tuple_(
+                line,
+                [atom(line, "_eel_match_ok"), var(line, value_tmp)]
+                + [var(line, variable_name(n)) for n in exports],
+            ))
+            pattern = case.pattern
+            case_line = getattr(pattern, "lineno", line)
+            user_guards = [self.guard_truth_form(case.guard)] if case.guard is not None else []
+            if not _contains_match_or(pattern):
+                variants = self.pattern_variants(pattern)
+                if len(variants) != 1:
+                    raise CompilerBug(f"plain pattern produced {len(variants)} variants")
+                head_pat, type_guards = variants[0]
+                guards = user_guards + type_guards
+                inner_subject = subj_ref
+            else:
+                # Build map expression BEFORE allocating anything for head_pat (head_pat
+                # binds user variables; none of those fresh user names occur in map_expr).
+                map_expr = self._match_map_expr(subj_ref, pattern, scope_vars, line)
+                head_pat = map_(line, [
+                    map_field_exact(line, atom(line, name), var(line, variable_name(name)))
+                    for name in _pattern_capture_names(pattern)
+                ])
+                guards = user_guards
+                inner_subject = map_expr
+            inner_case = case_(line, inner_subject, [
+                clause(case_line, [head_pat], [guards] if guards else [], branch_seq),
+                clause(line, [var(line, "_")], [], [atom(line, "_eel_branch_miss")]),
+            ])
+            try_call = call_(line, fun_(line, [clause(line, [], [], [inner_case])]), [])
+            try_result_var = self.fresh("tries")
+            keep_var = self.fresh("mres")
+            selector_case = case_(line, var(line, try_result_var), [
+                clause(line, [atom(line, "_eel_branch_miss")], [], block),
+                clause(line, [var(line, keep_var)], [], [var(line, keep_var)]),
+            ])
+            block = [match_(line, var(line, try_result_var), try_call), selector_case]
+
+        runner_body = [match_(line, var(line, subj_var), subject_form)] + block
+        outer_subject = call_(line, fun_(line, [clause(line, [], [], runner_body)]), [])
+        outer_value_var = self.fresh("mval")
+        outer_pattern = tuple_(
+            line,
+            [atom(line, "_eel_match_ok"), var(line, outer_value_var)]
+            + [var(line, variable_name(name)) for name in exports],
+        )
+        return case_(line, outer_subject, [clause(line, [outer_pattern], [], [var(line, outer_value_var)])])
 
 def literal_truth(value) -> bool:
     if value is None or value is False:

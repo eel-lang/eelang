@@ -1,0 +1,17 @@
+def main():
+    match 5:
+        case n:
+            print(n + 1)
+    match 3:
+        case 3:
+            print("three")
+    match (1, 2):
+        case (a, b):
+            print(a + b)
+    x = 10
+    match x:
+        case v if v > 5:
+            print(v * 2)
+    match {"k": 7}:
+        case {"k": m}:
+            print(m)

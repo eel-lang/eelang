@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,21 +44,25 @@ def cli(*args, check: bool = True):
 
 def eval_module(source: str, calls, module: str = "m", prelude: str = ""):
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="eel-run-"))
-    (tmp / "src").mkdir()
-    (tmp / "src" / f"{module}.eel").write_text(source)
-    build(tmp)
-    ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
-    parts = []
-    if prelude.strip():
-        parts.append(prelude.strip().rstrip(","))
-    parts.extend(f'io:format("~p~n", [{call}])' for call in calls)
-    parts.append("halt().")
-    script = ", ".join(parts)
-    out = subprocess.run(
-        [ERL, "-noshell", "-pa", str(ebin), "-eval", script],
-        capture_output=True, text=True, cwd=tmp,
-    )
-    return out.returncode, out.stdout, out.stderr
+    try:
+        (tmp / "src").mkdir()
+        (tmp / "src" / f"{module}.eel").write_text(source, encoding="utf-8")
+        build(tmp)
+        ebin = tmp / "build" / "dev" / "erlang" / tmp.name / "ebin"
+        parts = []
+        if prelude.strip():
+            parts.append(prelude.strip().rstrip(","))
+        parts.extend(f'io:format("~p~n", [{call}])' for call in calls)
+        parts.append("halt().")
+        script = ", ".join(parts)
+        out = subprocess.run(
+            [ERL, "-noshell", "-pa", str(ebin), "-eval", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(tmp), timeout=60,
+        )
+        return out.returncode, out.stdout, out.stderr
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def run_module(source: str, calls, module: str = "m", prelude: str = ""):

@@ -7,30 +7,26 @@ There is no IR, no daemon and no incremental manifest: a build compiles every fi
 from __future__ import annotations
 
 import atexit
-import base64
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
+import threading
 
-from . import analysis, checks, emit, etf, frontend, toolchain
+from . import __version__, analysis, checks, emit, etf, frontend, toolchain
+from .rpc import FrameClient, RpcError
 from .errors import CompilerBug, EelError, nesting_limit
 from .term import Atom, term_to_erlang
 
 ESCRIPT = pathlib.Path(__file__).parent / "eel_compile.escript"
 
-# The runtime is an OTP application next to the Python package; the old package-data
-# location is kept as a fallback for an installed wheel.
+# Runtime source candidates: inside an installed wheel package first, then the checkout.
 _PACKAGE = pathlib.Path(__file__).resolve().parent
 _RUNTIME_CANDIDATES = (
-    _PACKAGE.parent / "eel_rt" / "src" / "eel_rt.erl",
     _PACKAGE / "runtime" / "eel_rt.erl",
-)
-
-#: Compatibility alias: the runtime source file when it exists.
-RUNTIME = next(
-    (candidate for candidate in _RUNTIME_CANDIDATES if candidate.exists()),
-    _RUNTIME_CANDIDATES[0],
+    _PACKAGE.parent / "eel_rt" / "src" / "eel_rt.erl",
 )
 
 
@@ -38,7 +34,7 @@ def _runtime_path() -> pathlib.Path:
     for candidate in _RUNTIME_CANDIDATES:
         if candidate.exists():
             return candidate
-    raise EelError("eel_rt.erl is not found next to the compiler")
+    raise EelError("eel_rt runtime source not found in package or checkout")
 
 
 def _wrap(path: str, exc: EelError) -> EelError:
@@ -94,10 +90,6 @@ def _escript() -> str:
     return found
 
 
-def _payload(reply: str) -> str:
-    return base64.b64decode(reply.split(" ", 1)[1]).decode("utf-8").strip()
-
-
 def _error(text: str) -> EelError:
     if "this is a compiler bug" in text:
         return CompilerBug(text)
@@ -105,103 +97,103 @@ def _error(text: str) -> EelError:
 
 
 class CompilerProcess:
-    """An escript inside the process: requests go over stdin, replies over stdout."""
+    """Binary ETF frame compiler helper process over FrameClient."""
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
+        self._client: FrameClient | None = None
+        self._lock = threading.RLock()
         self.starts = 0
 
-    def _ensure(self) -> subprocess.Popen:
-        if self._proc is None or self._proc.poll() is not None:
+    def _ensure(self) -> FrameClient:
+        with self._lock:
+            if (
+                self._client is not None
+                and not self._client._closed
+                and self._proc is not None
+                and self._proc.poll() is None
+            ):
+                return self._client
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
             self._proc = subprocess.Popen(
                 [_escript(), str(ESCRIPT)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
             )
+            client = FrameClient(self._proc, default_timeout=30.0)
+            self._client = client
             self.starts += 1
-        return self._proc
+            return client
 
-    def runtime(self, source: str, ebin: str) -> None:
-        """Compile `eel_rt.erl` into ebin through the in-process escript."""
-        self._send((Atom("runtime"), str(source), str(ebin)))
+    def _drop_client(self) -> None:
+        client, self._client = self._client, None
+        self._proc = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _call(self, tail: tuple, timeout: float):
+        with self._lock:
+            client = self._ensure()
+            try:
+                status, payload, _extra = client.request(tail, timeout=timeout)
+            except RpcError as exc:
+                self._drop_client()
+                label = "compiler process timed out" if "timed out" in str(exc) else "compiler process exited"
+                raise EelError(f"{label}: {exc}") from exc
+            if status == Atom("ok"):
+                return payload
+            if isinstance(payload, (bytes, bytearray)):
+                text = bytes(payload).decode("utf-8", errors="replace")
+            else:
+                text = str(payload)
+            raise _error(text)
 
     def compile(self, forms_path: pathlib.Path, erl: bool) -> None:
-        """Compile an ETF blob of forms; errors are EelError with the escript's text."""
-        self._send(
-            (Atom("compile"), str(forms_path), Atom("true") if erl else Atom("false"))
+        self._call(
+            (Atom("compile"), str(forms_path), Atom("true") if erl else Atom("false")),
+            timeout=120.0,
         )
 
+    def runtime(self, source: str, ebin: str) -> None:
+        self._call((Atom("runtime"), str(source), str(ebin)), timeout=30.0)
+
     def pp(self, forms_path: pathlib.Path) -> str:
-        """Pretty-print an ETF blob of forms with `erl_pp:form/1`."""
-        reply = self._request((Atom("pp"), str(forms_path)))
-        if reply == "OK":
+        payload = self._call((Atom("pp"), str(forms_path)), timeout=30.0)
+        text = bytes(payload).decode("utf-8")
+        if not text:
             return ""
-        if reply.startswith("OK "):
-            text = _payload(reply)
-            return text if text.endswith("\n") else text + "\n"
-        if reply.startswith("ERR "):
-            raise _error(_payload(reply))
-        raise EelError(f"unexpected compiler reply: {reply!r}")
-
-    def _request(self, request) -> str:
-        proc = self._ensure()
-        encoded = term_to_erlang(request) + ".\n"
-        try:
-            proc.stdin.write(encoded)
-            proc.stdin.flush()
-            line = proc.stdout.readline()
-        except (BrokenPipeError, OSError) as exc:
-            raise EelError("compiler process died") from exc
-        if not line:
-            stderr = proc.stderr.read().strip() if proc.stderr else ""
-            raise EelError(stderr or "compiler process exited")
-        return line.rstrip("\n")
-
-    def _send(self, request) -> None:
-        reply = self._request(request)
-        if reply == "OK":
-            return
-        if reply.startswith("ERR "):
-            raise _error(_payload(reply))
-        raise EelError(f"unexpected compiler reply: {reply!r}")
+        return text if text.endswith("\n") else text + "\n"
 
     def close(self) -> None:
-        if self._proc is None:
-            return
-        try:
-            self._proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            self._proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-        self._proc = None
+        with self._lock:
+            client, self._client = self._client, None
+            proc, self._proc = self._proc, None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            elif proc is not None:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 COMPILER = CompilerProcess()
 atexit.register(COMPILER.close)
-
-
-def _null_daemon() -> None:
-    """Compatibility placeholder: the new era has no compiler daemon."""
-
-
-class _NoDaemon:
-    @staticmethod
-    def ping():
-        return None
-
-    @staticmethod
-    def stop():
-        return False
-
-
-DAEMON = _NoDaemon()
-DaemonUnavailable = RuntimeError
 
 
 def compile_forms_to_beam(
@@ -210,16 +202,13 @@ def compile_forms_to_beam(
     """Write a single module's forms to ``out_beam`` through the Erlang helper."""
     out_beam = pathlib.Path(out_beam)
     out_beam.parent.mkdir(parents=True, exist_ok=True)
-    base = out_beam
-    if base.suffix == ".beam":
-        base = base.with_suffix("")
     with tempfile.TemporaryDirectory(prefix="eel-compile-") as d:
+        stage_base = pathlib.Path(d) / out_beam.stem
         blob = pathlib.Path(d) / "forms.etf"
-        blob.write_bytes(etf.encode([(str(base), forms, source_path)]))
+        blob.write_bytes(etf.encode([(str(stage_base), forms, source_path)]))
         COMPILER.compile(blob, False)
-    actual = pathlib.Path(str(base) + ".beam")
-    if actual != out_beam and actual.exists() and not out_beam.exists():
-        actual.replace(out_beam)
+        actual = pathlib.Path(str(stage_base) + ".beam")
+        shutil.move(str(actual), str(out_beam))
 
 
 def forms_to_erl_text(forms: list, source_path: str) -> str:
@@ -238,9 +227,10 @@ def build(
     daemon: bool = True,
     force: bool = False,
 ) -> pathlib.Path:
-    """Compile ``src/*.eel`` (flat) plus ``eel_rt`` into
-    ``build/dev/erlang/<project>/ebin``.  ``force`` and ``daemon`` are accepted as
-    compatibility no-ops."""
+    """Atomically build ``src/*.eel`` and ``eel_rt`` into ``ebin`` via a staging dir.
+
+    ``daemon`` and ``force`` are compatibility no-ops.
+    """
     root = pathlib.Path(root).resolve()
     src = root / "src"
     if not src.is_dir():
@@ -250,61 +240,73 @@ def build(
     artefacts = out / "_eel_artefacts"
     ebin = out / "ebin"
     artefacts.mkdir(parents=True, exist_ok=True)
-    ebin.mkdir(parents=True, exist_ok=True)
 
-    jobs = []
-    modules = []
-    abstr = {}
-    for path in sorted(src.glob("*.eel"), key=lambda p: p.name):
-        if not path.is_file():
-            continue
-        display = path.relative_to(root).as_posix()
-        try:
-            canonical, atom = frontend.module_from_file(path)
-        except EelError as exc:
-            raise _wrap(display, exc) from exc
-        source = path.read_text(encoding="utf-8")
-        forms = compile_source(
-            source, display, canonical, abs_path=str(path.resolve())
-        )
-        jobs.append((str(ebin / atom), forms, display))
-        modules.append(atom)
-        if dump_forms:
-            abstr[atom] = "".join(
-                term_to_erlang(form) + ".\n" for form in forms
+    stage = artefacts / "stage"
+    shutil.rmtree(stage, ignore_errors=True)
+    stage_ebin = stage / "ebin"
+    stage_ebin.mkdir(parents=True, exist_ok=True)
+    try:
+        jobs = []
+        modules = []
+        abstr = {}
+        for path in sorted(src.glob("*.eel"), key=lambda p: p.name):
+            if not path.is_file():
+                continue
+            display = path.relative_to(root).as_posix()
+            try:
+                canonical, atom = frontend.module_from_file(path)
+            except EelError as exc:
+                raise _wrap(display, exc) from exc
+            try:
+                source = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError) as exc:
+                raise EelError(f"cannot read {display}: {exc}", 1) from exc
+            forms = compile_source(
+                source, display, canonical, abs_path=str(path.resolve())
             )
+            jobs.append((str(stage_ebin / atom), forms, display))
+            modules.append(atom)
+            if dump_forms:
+                abstr[atom] = "".join(term_to_erlang(form) + ".\n" for form in forms)
 
-    if jobs:
-        forms_path = artefacts / "forms.etf"
+        forms_path = stage / "forms.etf"
         forms_path.write_bytes(etf.encode(jobs))
         COMPILER.compile(forms_path, erl)
-    else:
-        (artefacts / "forms.etf").write_bytes(etf.encode([]))
-    for atom, text in abstr.items():
-        (artefacts / f"{atom}.abstr").write_text(text)
 
-    runtime = _runtime_path()
-    COMPILER.runtime(str(runtime), str(ebin))
-    _write_runtime_app(runtime, ebin)
+        runtime = _runtime_path()
+        COMPILER.runtime(str(runtime), str(stage_ebin))
+        _write_runtime_app(runtime, stage_ebin)
 
-    # remove stale beams/erls from modules that disappeared (never eel_rt)
-    current = set(modules)
-    for stale in list(ebin.glob("*.beam")) + list(ebin.glob("*.erl")):
-        if stale.stem not in current and stale.stem != "eel_rt":
-            stale.unlink(missing_ok=True)
+        app_spec = (
+            Atom("application"),
+            Atom(app),
+            [
+                (Atom("vsn"), __version__),
+                (Atom("modules"), [Atom(m) for m in modules]),
+                (Atom("registered"), []),
+                (Atom("applications"), [Atom("kernel"), Atom("stdlib"), Atom("eel_rt")]),
+            ],
+        )
+        (stage_ebin / f"{app}.app").write_text(
+            term_to_erlang(app_spec) + ".\n", encoding="utf-8"
+        )
+        for atom, text in abstr.items():
+            (artefacts / f"{atom}.abstr").write_text(text, encoding="utf-8")
 
-    app_spec = (
-        Atom("application"),
-        Atom(app),
-        [
-            (Atom("vsn"), "0.1.0"),
-            (Atom("modules"), [Atom(m) for m in modules]),
-            (Atom("registered"), []),
-            (Atom("applications"), [Atom("kernel"), Atom("stdlib"), Atom("eel_rt")]),
-        ],
-    )
-    (ebin / f"{app}.app").write_text(term_to_erlang(app_spec) + ".\n")
+        ebin.mkdir(parents=True, exist_ok=True)
+        patterns = ["*.beam", "*.app"] + (["*.erl"] if erl else [])
+        for pattern in patterns:
+            for src_file in sorted(stage_ebin.glob(pattern)):
+                os.replace(str(src_file), str(ebin / src_file.name))
+        current = set(modules)
+        for stale in list(ebin.glob("*.beam")) + list(ebin.glob("*.erl")):
+            if stale.stem not in current and stale.stem != "eel_rt":
+                stale.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return out
+
+
 
 
 def _write_runtime_app(runtime: pathlib.Path, ebin: pathlib.Path) -> None:
@@ -318,6 +320,7 @@ def _write_runtime_app(runtime: pathlib.Path, ebin: pathlib.Path) -> None:
     source = runtime.with_name("eel_rt.app.src")
     if source.exists():
         text = source.read_text(encoding="utf-8")
+        text = re.sub(r'\{vsn\s*,\s*"[^"]*"\}', f'{{vsn, "{__version__}"}}', text, count=1)
         text = re.sub(
             r"\{modules\s*,\s*\[\s*\]\}", "{modules, [eel_rt]}", text, count=1
         )
@@ -328,7 +331,7 @@ def _write_runtime_app(runtime: pathlib.Path, ebin: pathlib.Path) -> None:
         Atom("eel_rt"),
         [
             (Atom("description"), "eel language runtime"),
-            (Atom("vsn"), "0.5.0"),
+            (Atom("vsn"), __version__),
             (Atom("registered"), []),
             (Atom("applications"), [Atom("kernel"), Atom("stdlib")]),
             (Atom("env"), []),

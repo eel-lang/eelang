@@ -3,12 +3,13 @@
 The bridge proxies Jupyter DAP requests to `edb dap` over stdio. Here the edb side is
 stubbed (`EelDebugBridge._request` is monkeypatched), so the request-handling logic is
 covered without edb/Erlang; the end-to-end scenarios against the real edb are one smoke
-test at the bottom (skipped when edb/escript are unavailable) — everything else the
-`eel-review` harness drives.
+test at the bottom (skipped only when edb/escript are unavailable and EEL_REQUIRE_EDB is not "1") — everything else the
+`eel-review` harness drives. The e2e tests are skipped only when edb/escript are unavailable and EEL_REQUIRE_EDB is not set to 1.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import pathlib
 import shutil
@@ -355,10 +356,25 @@ def test_silent_debug_cell_swallows_only_the_two_known_cells(code, swallowed):
 
 
 def _edb_available() -> bool:
+    from eel.debug import find_edb
+    from eel.errors import EelError
     from eel.toolchain import find_escript
 
-    return find_escript() is not None and \
-        bool(os.environ.get("EEL_EDB") or shutil.which("edb"))
+    if find_escript() is None:
+        return False
+    try:
+        find_edb()
+    except EelError:
+        return False
+    return True
+
+
+def _require_edb_or_skip() -> None:
+    if _edb_available():
+        return
+    if os.environ.get("EEL_REQUIRE_EDB") == "1":
+        pytest.fail("EEL_REQUIRE_EDB=1 is set, but edb/escript is not available")
+    pytest.skip("edb/escript not available")
 
 
 class _EventKernel:
@@ -434,8 +450,8 @@ class _DebugCellSession:
         self.runner.close()
 
 
-@pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
 def test_debug_smoke_happy_path(tmp_path):
+    _require_edb_or_skip()
     session = _DebugCellSession(tmp_path, "x = 20\ny = 3\nprint(x + y)\nx * y\n", line=3)
     try:
         thread, result, stopped = session.run_to_the_breakpoint()
@@ -450,10 +466,10 @@ def test_debug_smoke_happy_path(tmp_path):
         session.close()
 
 
-@pytest.mark.skipif(not _edb_available(), reason="edb/escript not available")
 def test_debug_frames_stay_on_the_dump_cell_path_across_executions(tmp_path):
     """Every execution is a new module version (spec.md §21), but the frame the IDE
     resolves stays on the path `dumpCell` returned."""
+    _require_edb_or_skip()
     code = "x = 20\ny = 3\nprint(x + y)\nx * y\n"
     session = _DebugCellSession(tmp_path, code, line=3)
     try:
@@ -475,3 +491,200 @@ def test_debug_frames_stay_on_the_dump_cell_path_across_executions(tmp_path):
         assert len(set(versions)) == 2  # the same code twice: two versions, one path
     finally:
         session.close()
+
+
+class _UnitProc:
+    def __init__(self, stdout):
+        self.stdin = io.BytesIO()
+        self.stdout = stdout
+
+    def poll(self):
+        return None
+
+
+def _make_unit_bridge(tmp_path, stdout_stream=None):
+    import threading
+    from types import SimpleNamespace
+
+    b = EelDebugBridge.__new__(EelDebugBridge)
+    b._cond = threading.Condition(threading.RLock())
+    b._seq = 0
+    b._reader_gen = 1
+    b._pending = {}
+    b.active_seq = set()
+    b._transport_error = None
+    b._closed = False
+    b._next_bp_id = 0
+    b._code_to_cell = {}
+    b._cell_id_to_entry = {}
+    b._stable_sources = {}
+    b._pending_breakpoints = {}
+    b._bp_ids = {}
+    b._stopped_thread = None
+    b._attached = False
+    b._config_done = False
+    b._pending_config = False
+    b._debugger_paused = False
+    b._log = lambda text: None
+    b._handle_event = lambda msg: None
+    b.cells_dir = tmp_path / "cells-unit"
+    b.cells_dir.mkdir(parents=True, exist_ok=True)
+    counter = {"n": 0}
+
+    def reserve_cell():
+        counter["n"] += 1
+        return counter["n"]
+
+    b.runner = SimpleNamespace(repl=SimpleNamespace(reserve_cell=reserve_cell))
+    b.proc = None if stdout_stream is None else _UnitProc(stdout_stream)
+    return b
+
+
+def test_cell_for_lookup_by_cell_id_and_attached_miss_rules(tmp_path):
+    bridge = _make_unit_bridge(tmp_path)
+    code1 = "x = 1\nx\n"
+    first = bridge._dump_cell(_msg("dumpCell", {"code": code1}))
+    assert first["success"] is True
+    path1 = first["body"]["sourcePath"]
+
+    entry = bridge.cell_for(code1, "cid1")
+    assert entry is not None
+    n, rel, full = entry
+    assert isinstance(n, int) and rel == "eel_cell_1.eel"
+    assert rel == pathlib.Path(full).name and full == path1
+
+    edited = "x = 2\nx\n"
+    again = bridge.cell_for(edited, "cid1")
+    assert again == entry
+    assert edited not in bridge._code_to_cell
+    assert bridge._cell_id_to_entry["cid1"] == entry
+
+    bridge._attached = False
+    code_to_before = dict(bridge._code_to_cell)
+    ids_to_before = dict(bridge._cell_id_to_entry)
+    assert bridge.cell_for("miss_code_unattached = 1\n", "cid_miss_1") is None
+    assert bridge._code_to_cell == code_to_before
+    assert bridge._cell_id_to_entry == ids_to_before
+
+    bridge._attached = True
+    e3 = bridge.cell_for("miss_code_attached = 2\n", "cid_miss_2")
+    assert e3 is not None and isinstance(e3, tuple) and len(e3) == 3
+    n3, rel3, full3 = e3
+    assert isinstance(n3, int) and rel3.startswith("eel_cell_") and rel3.endswith(".eel")
+    assert full3 == str(bridge.cells_dir / rel3) and rel3 != rel
+    assert bridge.cell_for("miss_code_attached = 2\n", "cid_miss_2") == e3
+    assert bridge.cell_for("totally_other_code_text = 3\n", "cid_miss_2") == e3
+
+
+def test_set_breakpoints_empty_clears_bp_ids(tmp_path):
+    bridge = _make_unit_bridge(tmp_path)
+    path = "/tmp/eel_cell_1.eel"
+    r1 = bridge._set_breakpoints(_msg("setBreakpoints", {
+        "source": {"path": path}, "breakpoints": [{"line": 3}],
+    }))
+    assert r1["success"] is True
+    assert path in bridge._bp_ids and bridge._bp_ids[path]
+
+    r2 = bridge._set_breakpoints(_msg("setBreakpoints", {
+        "source": {"path": path}, "breakpoints": [],
+    }))
+    assert r2["success"] is True
+    assert path not in bridge._bp_ids
+
+
+def test_request_pending_and_active_seq_cleanup_and_eof_wakeup(tmp_path):
+    import threading
+    import time
+
+    # (а) успешный ответ через _dispatch из другого потока, пока _request ждёт в _cond.wait
+    b = _make_unit_bridge(tmp_path / "a", io.BytesIO())
+
+    def responder():
+        deadline = time.monotonic() + 2.0
+        seq = None
+        while time.monotonic() < deadline:
+            with b._cond:
+                if b.active_seq:
+                    seq = next(iter(b.active_seq))
+                    break
+            time.sleep(0.005)
+        assert seq is not None
+        b._dispatch({
+            "type": "response", "request_seq": seq, "seq": 999,
+            "success": True, "command": "threads", "body": {"threads": []},
+        })
+
+    t = threading.Thread(target=responder)
+    t.start()
+    t0 = time.monotonic()
+    resp = b._request("threads", {}, timeout=2.0)
+    elapsed = time.monotonic() - t0
+    t.join(2.0)
+    assert not t.is_alive()
+    assert resp["success"] is True and resp["body"] == {"threads": []}
+    assert elapsed < 1.0
+    assert b.active_seq == set() and b._pending == {}
+
+    # поздний/чужой ответ с request_seq не из active_seq не кладётся в _pending
+    b._dispatch({"type": "response", "request_seq": 999999, "success": True})
+    assert b._pending == {}
+
+    # (б) таймаут очищает active_seq и _pending
+    b2 = _make_unit_bridge(tmp_path / "b", io.BytesIO())
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        b2._request("threads", {}, timeout=0.05)
+    dt_timeout = time.monotonic() - t0
+    assert 0.04 <= dt_timeout < 1.0
+    assert b2.active_seq == set() and b2._pending == {}
+
+    # (в) EOF в stdout будит ожидающий _request(timeout=30) быстрее чем за 2.0 с
+    rfd, wfd = os.pipe()
+    rstream = os.fdopen(rfd, "rb")
+    w_closed = False
+    try:
+        b3 = _make_unit_bridge(tmp_path / "c", rstream)
+        gen = b3._reader_gen
+        reader = threading.Thread(target=b3._read_loop, args=(b3.proc, gen), daemon=True)
+        reader.start()
+        time.sleep(0.05)
+        assert reader.is_alive() and b3._transport_error is None
+        t0 = time.monotonic()
+        os.close(wfd)
+        w_closed = True
+        with pytest.raises(RuntimeError):
+            b3._request("threads", {}, timeout=30.0)
+        dt_eof = time.monotonic() - t0
+        assert dt_eof < 2.0, dt_eof
+        reader.join(2.0)
+        assert not reader.is_alive()
+        assert b3.active_seq == set() and b3._pending == {}
+    finally:
+        if not w_closed:
+            os.close(wfd)
+        rstream.close()
+
+
+def test_find_edb_env_must_exist_no_silent_path_fallback(monkeypatch, tmp_path):
+    import eel.debug as debug_mod
+    from eel.errors import EelError
+
+    fake_path_edb = tmp_path / "fake_edb_in_path"
+    fake_path_edb.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda name: str(fake_path_edb) if name == "edb" else None)
+    monkeypatch.setenv("EEL_EDB", str(tmp_path / "no_such_edb"))
+    with pytest.raises(EelError) as ei:
+        debug_mod.find_edb()
+    assert "EEL_EDB" in str(ei.value)
+
+    real_edb = tmp_path / "edb"
+    real_edb.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("EEL_EDB", str(real_edb))
+    assert debug_mod.find_edb() == str(real_edb)
+
+    monkeypatch.delenv("EEL_EDB", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(EelError) as ei2:
+        debug_mod.find_edb()
+    msg = str(ei2.value)
+    assert "WhatsApp/edb" in msg and "rebar3 escriptize" in msg and "main" in msg

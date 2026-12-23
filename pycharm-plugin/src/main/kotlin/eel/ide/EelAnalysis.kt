@@ -1,6 +1,7 @@
 package eel.ide
 
 import com.intellij.lang.ASTNode
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
@@ -110,7 +111,7 @@ internal fun eelFileDiagnostics(file: PsiFile): EelFileDiagnostics =
         val result = try {
             EelAnalyzer(file).run()
         } catch (e: Exception) {
-            // Partial/incomplete code must never break highlighting.
+            LOG.warn("eel: analyzer failed on ${file.name}, returning no eel diagnostics", e)
             EelFileDiagnostics(emptyMap())
         }
         CachedValueProvider.Result.create(result, PsiModificationTracker.MODIFICATION_COUNT)
@@ -126,6 +127,35 @@ private const val CALL_FORM =
 private const val KEY_MUST_BE_LITERAL =
     "a dictionary pattern key must be a literal or a capitalized atom"
 private const val GUARD_CANNOT_COMPUTE = "a guard cannot compute"
+private val LOG = Logger.getInstance("eel.ide.EelAnalysis")
+
+internal val EEL_METHODS: Set<Pair<String, Int>> = setOf(
+            "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
+            "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,
+            "join" to 1, "replace" to 2, "splitlines" to 0,
+            "strip" to 1, "lstrip" to 1, "rstrip" to 1, "split" to 2,
+            "rsplit" to 0, "rsplit" to 1, "rsplit" to 2,
+            "find" to 1, "rfind" to 1, "partition" to 1, "rpartition" to 1,
+            "to_atom" to 0,
+            "count" to 1, "filter" to 1,
+            "sort" to 0, "sort" to 1, "sort_desc" to 0, "sort_desc" to 1,
+            "reverse" to 0, "index" to 1, "flatten" to 0, "unique" to 0,
+            "keys" to 0, "values" to 0, "items" to 0, "get" to 1, "get" to 2,
+            "is_alive" to 0, "get_info" to 0, "get_status" to 0, "get_name" to 0,
+            "get_dict" to 0, "get_parent" to 0, "get_links" to 0,
+            "link" to 1, "unlink" to 1,
+            "monitor" to 1, "demonitor" to 1, "demonitor" to 2,
+            "get_monitors" to 0, "get_monitored_by" to 0,
+            "send" to 1, "send_after" to 2, "exit" to 1, "kill" to 0,
+            "trap_exit" to 1, "is_trapping_exit" to 0, "register" to 1,
+            "get_env" to 0, "get_env" to 1, "get_env" to 2,
+            "set_env" to 2, "unset_env" to 1,
+            "is_loaded" to 0, "is_running" to 0,
+            "start" to 0, "ensure_started" to 0, "stop" to 0, "load" to 0, "unload" to 0,
+            "get_key" to 1, "get_keys" to 0, "get_version" to 0, "get_description" to 0,
+            "get_modules" to 0, "get_deps" to 0, "get_dir" to 0, "get_master" to 0,
+            "get_processes" to 0,
+        )
 private const val EXCEPT_HINT =
     "except expects an error kind atom (e.g. Badarith, Error) or a tuple of error kinds"
 
@@ -133,6 +163,7 @@ private class Scope(val parent: Scope?, val isCellBody: Boolean = false) {
     val bound = mutableSetOf<String>()
     val maybe = mutableSetOf<String>()
     val funArities = mutableMapOf<String, Int>()
+    val localBoundNames = mutableSetOf<String>()
     /** The own name of a decorated local `def`; a read of it in the body is recursion. */
     var decoratedOwnName: String? = null
     /** That `def` is a top-level function of a cell: its message says so, not "local". */
@@ -143,6 +174,7 @@ private class Scope(val parent: Scope?, val isCellBody: Boolean = false) {
         other.bound.addAll(bound)
         other.maybe.addAll(maybe)
         other.funArities.putAll(funArities)
+        other.localBoundNames.addAll(localBoundNames)
         other.decoratedOwnName = decoratedOwnName
         other.ownDefIsCellLevel = ownDefIsCellLevel
         return other
@@ -161,6 +193,16 @@ private class EelAnalyzer(private val file: PyFile) {
     private var localImports: Set<String> = emptySet()
     /** Suppresses reporting while exports of a cell are collected for the union scope. */
     private var reportingEnabled = true
+    private var branchDepth = 0
+
+    private fun inBranch(body: () -> Unit) {
+        branchDepth += 1
+        try {
+            body()
+        } finally {
+            branchDepth -= 1
+        }
+    }
 
     fun run(): EelFileDiagnostics {
         if (file.isEelModule()) analyzeModule() else analyzeNotebook()
@@ -351,10 +393,8 @@ private class EelAnalyzer(private val file: PyFile) {
         imports.clear()
         imports.putAll(allImports)
 
-        // The runtime, not cell position, decides what is live.  The IDE cannot see the
-        // kernel session, so it approximates the executed workspace with the union of all
-        // cells' definitely-bound exports.  A cell's own declarations are removed from that
-        // union: they are fresh bindings and never read the old value.
+        // The IDE approximates possibly live names by the union of D(C) across document cells;
+        // kernel ownership and last/freeze checks are not IDE diagnostics (P2=A).
         val exports = cells.mapIndexed { index, cell -> cellExports(cell, cellImports[index]) }
         val allBound = mutableSetOf<String>()
         val arities = mutableMapOf<String, Int>()
@@ -373,14 +413,13 @@ private class EelAnalyzer(private val file: PyFile) {
             val own = exports[index]
             val ownImports = cellImports[index]
             val ownNames = own.bound + ownImports.keys
-            // a `def` directly in this scope is a cell-level function, not a local one
+            // local scope of this cell: union of D(C) below is only an approximation of possibly live names
             val scope = Scope(null, isCellBody = true)
             for (name in allBound) if (name !in ownNames) scope.bound += name
             for ((name, arity) in arities) if (name !in ownNames) scope.funArities[name] = arity
 
             // The current cell's own declarations are fresh; its own imports are language
-            // aliases.  An import alias from another cell is only a possible live name, so it
-            // must not make a local binding in this cell a language error.
+            // aliases. Cross-cell ownership conflicts are left to the kernel (P2=A).
             imports.clear()
             for ((name, entry) in allImports) {
                 if (name !in own.bound) imports[name] = entry
@@ -391,7 +430,6 @@ private class EelAnalyzer(private val file: PyFile) {
             val body = cell.filterNot { it is PyFromImportStatement || it is PyImportStatement }
             val cellDefs = mutableListOf<PyFunction>()
             collectCellDefs(body, cellDefs)
-            val topLevelDefs = body.filterIsInstance<PyFunction>()
             val seen = mutableSetOf<String>()
             for (function in cellDefs) {
                 val name = function.name ?: continue
@@ -401,12 +439,6 @@ private class EelAnalyzer(private val file: PyFile) {
                         "name '$name' is already defined in this cell",
                     )
                     continue
-                }
-                if (name in scope.bound && function !in topLevelDefs) {
-                    report(
-                        function.nameIdentifier ?: function,
-                        "name '$name' is already defined — only a top-level def can replace it",
-                    )
                 }
                 seen += name
             }
@@ -472,6 +504,14 @@ private class EelAnalyzer(private val file: PyFile) {
                 is PyMatchStatement -> statement.caseClauses.forEach { clause ->
                     clause.statementList?.statements?.toList()?.let { collectCellDefs(it, out) }
                 }
+                is PyTryExceptStatement -> {
+                    collectCellDefs(statement.tryPart?.statementList?.statements?.toList().orEmpty(), out)
+                    statement.exceptParts.forEach { part ->
+                        collectCellDefs(part.statementList?.statements?.toList().orEmpty(), out)
+                    }
+                    collectCellDefs(statement.elsePart?.statementList?.statements?.toList().orEmpty(), out)
+                    collectCellDefs(statement.finallyPart?.statementList?.statements?.toList().orEmpty(), out)
+                }
             }
         }
     }
@@ -493,20 +533,28 @@ private class EelAnalyzer(private val file: PyFile) {
     ) {
         val parameters = validateParameters(function.parameterList, function, ownName)
         val scope = Scope(parent)
-        for (name in parameters) if (name != "_") scope.bound.add(name)
+        for (name in parameters) if (name != "_") { scope.bound.add(name); scope.localBoundNames.add(name) }
         if (ownName != null) {
             scope.bound.add(ownName)
+            scope.localBoundNames.add(ownName)
             scope.funArities[ownName] = functionArity(function)
             if (decorated) {
                 scope.decoratedOwnName = ownName
                 scope.ownDefIsCellLevel = parent?.isCellBody == true
             }
         }
-        analyzeBlock(function.statementList?.statements?.toList().orEmpty(), scope, tail = true)
+        val savedDepth = branchDepth
+        branchDepth = 0
+        try {
+            analyzeBlock(function.statementList?.statements?.toList().orEmpty(), scope, tail = true)
+        } finally {
+            branchDepth = savedDepth
+        }
     }
 
     private fun validateParameters(list: PyParameterList, function: PsiElement, ownName: String?): List<String> {
         val names = mutableListOf<String>()
+        val seenParams = mutableSetOf<String>()
         for (parameter in list.parameters) {
             val named = parameter.asNamed
             if (named == null) {
@@ -525,6 +573,7 @@ private class EelAnalyzer(private val file: PyFile) {
             val name = named.name
             if (name == null) continue
             if (name != "_") {
+                if (name in seenParams) report(named, "duplicate parameter '$name'") else seenParams += name
                 when {
                     name[0].isUpperCase() ->
                         report(named, "capitalized names are atoms — a parameter name is lowercase")
@@ -683,6 +732,20 @@ private class EelAnalyzer(private val file: PyFile) {
             for (decorator in decorators) analyzeDecorator(decorator, scope)
         }
         if (name != null && validName) {
+            if (branchDepth > 0) {
+                var s: Scope? = scope
+                var already = false
+                while (s != null) {
+                    if (name in s.localBoundNames) {
+                        already = true
+                        break
+                    }
+                    s = s.parent
+                }
+                if (already) {
+                    report(target, "name '$name' is already defined — a def in a branch cannot replace an existing binding")
+                }
+            }
             val fresh = bindPatternName(name, scope, target)
             if (fresh) scope.funArities[name] = functionArity(function)
         }
@@ -733,12 +796,12 @@ private class EelAnalyzer(private val file: PyFile) {
         for ((condition, body) in parts) {
             analyzeExpr(condition, scope)
             val branch = scope.copy()
-            analyzeBlock(body, branch, isTail)
+            inBranch { analyzeBlock(body, branch, isTail) }
             paths += branch
         }
         val elseScope = scope.copy()
         statement.elsePart?.let { part ->
-            analyzeBlock(part.statementList?.statements?.toList().orEmpty(), elseScope, isTail)
+            inBranch { analyzeBlock(part.statementList?.statements?.toList().orEmpty(), elseScope, isTail) }
         }
         paths += elseScope
         mergePaths(scope, paths)
@@ -786,17 +849,7 @@ private class EelAnalyzer(private val file: PyFile) {
             }
         }
 
-        if (!isReceive) {
-            if (clauses.size == 1 && ordinary.size == 1) {
-                val clause = ordinary[0]
-                if (clause.guardCondition == null && !patternIsComplex(clause.pattern)) {
-                    report(
-                        clause.pattern ?: clause,
-                        "a single-branch match with a plain pattern is not allowed — use `=`",
-                    )
-                }
-            }
-        } else if (ordinary.isEmpty() && timeoutCase == null) {
+        if (isReceive && ordinary.isEmpty() && timeoutCase == null) {
             report(statement, "receive without case clauses")
         }
 
@@ -806,14 +859,14 @@ private class EelAnalyzer(private val file: PyFile) {
             val seen = mutableSetOf<String>()
             analyzePattern(clause.pattern, clauseScope, "case", seen)
             clause.guardCondition?.let { analyzeGuard(it, clauseScope) }
-            analyzeBlock(clause.statementList?.statements?.toList().orEmpty(), clauseScope, isTail)
+            inBranch { analyzeBlock(clause.statementList?.statements?.toList().orEmpty(), clauseScope, isTail) }
             paths += clauseScope
         }
         if (timeoutCase != null) {
             val pattern = timeoutCase.pattern as? PyClassPattern
             analyzeTimeoutPatternArgument(pattern?.argumentList?.patterns?.firstOrNull(), scope)
             val after = scope.copy()
-            analyzeBlock(timeoutCase.statementList?.statements?.toList().orEmpty(), after, isTail)
+            inBranch { analyzeBlock(timeoutCase.statementList?.statements?.toList().orEmpty(), after, isTail) }
             paths += after
         }
         if (paths.isNotEmpty()) mergePaths(scope, paths)
@@ -832,11 +885,13 @@ private class EelAnalyzer(private val file: PyFile) {
         }
 
         val bodyScope = scope.copy()
-        analyzeBlock(
-            statement.tryPart?.statementList?.statements?.toList().orEmpty(),
-            bodyScope,
-            isTail && statement.elsePart == null,
-        )
+        inBranch {
+            analyzeBlock(
+                statement.tryPart?.statementList?.statements?.toList().orEmpty(),
+                bodyScope,
+                isTail && statement.elsePart == null,
+            )
+        }
 
         val paths = mutableListOf<Scope>()
         for (handler in handlers) {
@@ -854,16 +909,18 @@ private class EelAnalyzer(private val file: PyFile) {
                     }
                 }
             }
-            analyzeBlock(
-                handler.statementList?.statements?.toList().orEmpty(),
-                handlerScope,
-                isTail,
-            )
+            inBranch {
+                analyzeBlock(
+                    handler.statementList?.statements?.toList().orEmpty(),
+                    handlerScope,
+                    isTail,
+                )
+            }
             paths += handlerScope
         }
 
-        statement.elsePart?.let {
-            analyzeBlock(it.statementList?.statements?.toList().orEmpty(), bodyScope, isTail)
+        statement.elsePart?.let { part ->
+            inBranch { analyzeBlock(part.statementList?.statements?.toList().orEmpty(), bodyScope, isTail) }
         }
         val preFinally = scope.copy()
         mergePaths(preFinally, listOf(bodyScope) + paths)
@@ -875,11 +932,13 @@ private class EelAnalyzer(private val file: PyFile) {
             val finallyEntry = scope.copy()
             finallyEntry.maybe.addAll((preFinally.bound + preFinally.maybe) - finallyEntry.bound)
             val finalScope = finallyEntry.copy()
-            analyzeBlock(
-                finallyPart.statementList?.statements?.toList().orEmpty(),
-                finalScope,
-                false,
-            )
+            inBranch {
+                analyzeBlock(
+                    finallyPart.statementList?.statements?.toList().orEmpty(),
+                    finalScope,
+                    false,
+                )
+            }
             val bound = preFinally.bound + finalScope.bound
             scope.bound.clear()
             scope.bound.addAll(bound)
@@ -1182,8 +1241,8 @@ private class EelAnalyzer(private val file: PyFile) {
                                 if (name in seen) report(p, "duplicate name '$name' in a pattern")
                                 else seen += name
                             }
-                            bindPatternName(name, scope, target ?: p)
-                            setOf(name)
+                            val fresh = bindPatternName(name, scope, target ?: p)
+                            if (fresh) setOf(name) else emptySet()
                         }
                     }
                 }
@@ -1221,8 +1280,8 @@ private class EelAnalyzer(private val file: PyFile) {
             if (name in seen) report(pattern, "duplicate name '$name' in a pattern")
             else seen += name
         }
-        bindPatternName(name, scope, target ?: pattern)
-        return setOf(name)
+        val fresh = bindPatternName(name, scope, target ?: pattern)
+        return if (fresh) setOf(name) else emptySet()
     }
 
     private fun analyzeStarPattern(
@@ -1252,8 +1311,8 @@ private class EelAnalyzer(private val file: PyFile) {
             if (name in seen) report(star, "duplicate name '$name' in a pattern")
             else seen += name
         }
-        bindPatternName(name, scope, target ?: star)
-        return setOf(name)
+        val fresh = bindPatternName(name, scope, target ?: star)
+        return if (fresh) setOf(name) else emptySet()
     }
 
     private fun analyzeSequencePattern(
@@ -1422,18 +1481,7 @@ private class EelAnalyzer(private val file: PyFile) {
         return alternativeNames.firstOrNull().orEmpty()
     }
 
-    private fun patternIsComplex(pattern: PyPattern?): Boolean {
-        val p = pattern ?: return false
-        if (p is PyOrPattern) return true
-        if (p is PyClassPattern && p.classNameReference?.name != null &&
-            p.classNameReference?.name in EelNames.TYPE_CHECKERS
-        ) return true
-        return PsiTreeUtil.collectElementsOfType(p, PyPattern::class.java).any {
-            it is PyOrPattern ||
-                (it is PyClassPattern && it.classNameReference?.name != null &&
-                    it.classNameReference?.name in EelNames.TYPE_CHECKERS)
-        }
-    }
+
 
     private fun analyzeTimeoutPatternArgument(pattern: PyPattern?, scope: Scope) {
         val p = pattern ?: return
@@ -1913,7 +1961,7 @@ private class EelAnalyzer(private val file: PyFile) {
 
     // ---- guards ----------------------------------------------------------------------------
 
-    private fun analyzeGuard(expression: PyExpression?, scope: Scope) {
+    private fun analyzeGuard(expression: PyExpression?, scope: Scope, valuePos: Boolean = false) {
         val expr = unwrap(expression) ?: return
         when (expr) {
             is PyStringLiteralExpression -> {
@@ -1933,28 +1981,29 @@ private class EelAnalyzer(private val file: PyFile) {
             is PyTargetExpression -> analyzeGuardName(expr.name, expr, scope)
             is PyTupleExpression -> for (element in expr.elements) {
                 if (element is PyStarExpression) report(element, GUARD_CANNOT_COMPUTE)
-                else analyzeGuard(element, scope)
+                else analyzeGuard(element, scope, valuePos = true)
             }
             is PyListLiteralExpression -> for (element in expr.elements) {
                 if (element is PyStarExpression) report(element, GUARD_CANNOT_COMPUTE)
-                else analyzeGuard(element, scope)
+                else analyzeGuard(element, scope, valuePos = true)
             }
             is PyDictLiteralExpression -> for (child in expr.children) {
                 when (child) {
                     is PyKeyValueExpression -> {
-                        analyzeGuard(child.key, scope)
-                        analyzeGuard(child.value, scope)
+                        analyzeGuard(child.key, scope, valuePos = true)
+                        analyzeGuard(child.value, scope, valuePos = true)
                     }
                     is PyDoubleStarExpression -> report(child, GUARD_CANNOT_COMPUTE)
                 }
             }
             is PyPrefixExpression -> {
                 val text = expr.psiOperator?.text
-                if (text == "-" || text == "not") analyzeGuard(expr.operand, scope)
+                if (text == "-") analyzeGuard(expr.operand, scope, valuePos = true)
+                else if (text == "not") analyzeGuard(expr.operand, scope, valuePos = false)
                 else report(expr, GUARD_CANNOT_COMPUTE)
             }
-            is PyBinaryExpression -> analyzeGuardBinary(expr, scope)
-            is PyParenthesizedExpression -> analyzeGuard(expr.containedExpression, scope)
+            is PyBinaryExpression -> analyzeGuardBinary(expr, scope, valuePos)
+            is PyParenthesizedExpression -> analyzeGuard(expr.containedExpression, scope, valuePos)
             else -> report(expr, GUARD_CANNOT_COMPUTE)
         }
     }
@@ -1979,7 +2028,7 @@ private class EelAnalyzer(private val file: PyFile) {
         if (lookupVar(scope, name, target) == null) report(target, "name '$name' is not defined")
     }
 
-    private fun analyzeGuardBinary(expr: PyBinaryExpression, scope: Scope) {
+    private fun analyzeGuardBinary(expr: PyBinaryExpression, scope: Scope, valuePos: Boolean) {
         val text = expr.operatorTokensText
         val op = text.replace(" ", "")
         if (op in COMPARISON_OPERATORS) {
@@ -1989,18 +2038,22 @@ private class EelAnalyzer(private val file: PyFile) {
                 report(expr, GUARD_CANNOT_COMPUTE)
                 return
             }
-            analyzeGuard(expr.leftExpression, scope)
-            analyzeGuard(expr.rightExpression, scope)
+            analyzeGuard(expr.leftExpression, scope, valuePos = true)
+            analyzeGuard(expr.rightExpression, scope, valuePos = true)
             return
         }
         when (op) {
             "and", "or" -> {
-                analyzeGuard(expr.leftExpression, scope)
-                analyzeGuard(expr.rightExpression, scope)
+                if (valuePos) {
+                    report(expr, GUARD_CANNOT_COMPUTE)
+                } else {
+                    analyzeGuard(expr.leftExpression, scope, false)
+                    analyzeGuard(expr.rightExpression, scope, false)
+                }
             }
             "+", "-", "*", "/" -> {
-                analyzeGuard(expr.leftExpression, scope)
-                analyzeGuard(expr.rightExpression, scope)
+                analyzeGuard(expr.leftExpression, scope, valuePos = true)
+                analyzeGuard(expr.rightExpression, scope, valuePos = true)
             }
             "%" -> report(expr, "`%` is not allowed in a guard — move the computation into the branch body")
             "//" -> report(expr, "`//` is not allowed in a guard — move the computation into the branch body")
@@ -2028,6 +2081,7 @@ private class EelAnalyzer(private val file: PyFile) {
             report(target, "unsafe variable '$name'")
             scope.maybe.remove(name)
             scope.bound.add(name)
+            scope.localBoundNames.add(name)
             return false
         }
         var outer = scope.parent
@@ -2036,11 +2090,13 @@ private class EelAnalyzer(private val file: PyFile) {
             if (name in outer.maybe) {
                 report(target, "unsafe variable '$name'")
                 scope.bound.add(name)
+                scope.localBoundNames.add(name)
                 return true
             }
             outer = outer.parent
         }
         scope.bound.add(name)
+            scope.localBoundNames.add(name)
         return true
     }
 
@@ -2118,14 +2174,17 @@ private class EelAnalyzer(private val file: PyFile) {
         scope.bound.addAll(common)
         scope.maybe.clear()
         scope.maybe.addAll(names - common)
-        for (name in scope.funArities.keys.toList()) {
-            if (name !in common) {
-                scope.funArities.remove(name)
-                continue
-            }
+        val newArities = mutableMapOf<String, Int>()
+        for (name in common) {
             val arities = paths.map { it.funArities[name] }.toSet()
-            if (arities.size != 1 || null in arities) scope.funArities.remove(name)
+            if (arities.size == 1) {
+                val arity = arities.first()
+                if (arity != null) newArities[name] = arity
+            }
         }
+        scope.funArities.clear()
+        scope.funArities.putAll(newArities)
+        for (path in paths) scope.localBoundNames.addAll(path.localBoundNames)
     }
 
     // ---- small helpers ---------------------------------------------------------------------
@@ -2149,7 +2208,6 @@ private class EelAnalyzer(private val file: PyFile) {
         val message = when (name) {
             "print" -> if (arity != 1) "print takes exactly one argument, got $arity" else null
             "repr" -> if (arity != 1) "repr takes one argument, got $arity" else null
-            "zip" -> if (arity != 2) "zip takes exactly two lists, got $arity" else null
             "enumerate" -> if (arity !in 1..2) "enumerate takes one or two arguments, got $arity" else null
             "len" -> if (arity != 1) "len takes one argument, got $arity" else null
             "send" -> if (arity != 2) "send takes a pid and a message, got $arity arguments" else null
@@ -2170,7 +2228,7 @@ private class EelAnalyzer(private val file: PyFile) {
         if (message != null) report(target, message)
     }
 
-    private fun isKnownMethod(name: String, arity: Int): Boolean = (name to arity) in METHODS
+    private fun isKnownMethod(name: String, arity: Int): Boolean = (name to arity) in EEL_METHODS
 
     private fun isComplex(expr: PyNumericLiteralExpression): Boolean =
         expr.text.trim().endsWith("j", ignoreCase = true)
@@ -2211,32 +2269,6 @@ private class EelAnalyzer(private val file: PyFile) {
     private companion object {
         val COMPARISON_OPERATORS = setOf("==", "!=", "<", "<=", ">", ">=", "in", "notin", "is", "isnot")
         val BINARY_OPERATORS = setOf("+", "-", "*", "/", "//", "%", "**", "|")
-        val METHODS = setOf(
-            "startswith" to 1, "endswith" to 1, "lower" to 0, "upper" to 0,
-            "strip" to 0, "lstrip" to 0, "rstrip" to 0, "split" to 0, "split" to 1,
-            "join" to 1, "replace" to 2, "splitlines" to 0,
-            "strip" to 1, "lstrip" to 1, "rstrip" to 1, "split" to 2,
-            "rsplit" to 0, "rsplit" to 1, "rsplit" to 2,
-            "find" to 1, "rfind" to 1, "partition" to 1, "rpartition" to 1,
-            "to_atom" to 0,
-            "count" to 1, "filter" to 1,
-            "sort" to 0, "sort" to 1, "sort_desc" to 0, "sort_desc" to 1,
-            "reverse" to 0, "index" to 1, "flatten" to 0, "unique" to 0,
-            "keys" to 0, "values" to 0, "items" to 0, "get" to 1, "get" to 2,
-            "is_alive" to 0, "get_info" to 0, "get_status" to 0, "get_name" to 0,
-            "get_dict" to 0, "get_parent" to 0, "get_links" to 0,
-            "link" to 1, "unlink" to 1,
-            "monitor" to 1, "demonitor" to 1, "demonitor" to 2,
-            "get_monitors" to 0, "get_monitored_by" to 0,
-            "send" to 1, "send_after" to 2, "exit" to 1, "kill" to 0,
-            "trap_exit" to 1, "is_trapping_exit" to 0, "register" to 1,
-            "get_env" to 0, "get_env" to 1, "get_env" to 2,
-            "set_env" to 2, "unset_env" to 1,
-            "is_loaded" to 0, "is_running" to 0,
-            "start" to 0, "ensure_started" to 0, "stop" to 0, "load" to 0, "unload" to 0,
-            "get_key" to 1, "get_keys" to 0, "get_version" to 0, "get_description" to 0,
-            "get_modules" to 0, "get_deps" to 0, "get_dir" to 0, "get_master" to 0,
-            "get_processes" to 0,
-        )
+
     }
 }

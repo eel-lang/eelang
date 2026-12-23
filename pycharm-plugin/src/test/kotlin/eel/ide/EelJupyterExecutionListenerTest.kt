@@ -68,6 +68,45 @@ class EelJupyterExecutionListenerTest : BasePlatformTestCase() {
         saveAll()
     }
 
+    fun test_a_cell_execution_saves_only_the_target_notebook() {
+        try {
+            val after1 = notebookJson("eel", "x = 41")
+            val after2 = notebookJson("eel", "y = 99")
+            val file1 = myFixture.tempDirFixture.createFile("target.ipynb", notebookJson("eel", "x = 1"))
+            val file2 = myFixture.tempDirFixture.createFile("other.ipynb", notebookJson("eel", "y = 1"))
+            val document1 = editDocument(file1, after1)
+            val document2 = editDocument(file2, after2)
+
+            runBlocking {
+                EelJupyterExecutionListener().taskSubmitted(cellTask(file1))
+            }
+
+            assertFalse(FileDocumentManager.getInstance().isDocumentUnsaved(document1))
+            assertEquals(after1, String(file1.contentsToByteArray()))
+            assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document2))
+        } finally {
+            saveAll()
+        }
+    }
+
+    fun test_cancellation_is_not_swallowed() {
+        var caught = false
+        try {
+            withNotebookSaveFallback(onError = { throw AssertionError("must not catch cancellation") }) {
+                throw java.util.concurrent.CancellationException("cancelled")
+            }
+        } catch (e: java.util.concurrent.CancellationException) {
+            caught = true
+        }
+        assertTrue(caught)
+
+        var onErrorCalls = 0
+        withNotebookSaveFallback(onError = { onErrorCalls += 1 }) {
+            throw RuntimeException("boom")
+        }
+        assertEquals(1, onErrorCalls)
+    }
+
     // ---- helpers -------------------------------------------------------------------------------
 
     private fun editDocument(file: VirtualFile, text: String) =

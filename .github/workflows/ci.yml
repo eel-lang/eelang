@@ -1,0 +1,428 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  detect-python-versions:
+    name: Detect available Python versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pytest-matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - name: Build matrix of Python and OTP versions from actions/python-versions manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import itertools
+          import json
+          import os
+          import urllib.request
+
+          url = "https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json"
+          with urllib.request.urlopen(url, timeout=30) as resp:
+              manifest = json.load(resp)
+
+          candidates = ["3.11", "3.12", "3.13", "3.14", "3.15"]
+          available = []
+          for minor in candidates:
+              found = any(
+                  entry.get("version", "").startswith(minor + ".")
+                  and any(
+                      f.get("platform") == "linux" and f.get("arch") == "x64"
+                      for f in entry.get("files", [])
+                  )
+                  for entry in manifest
+              )
+              print(f"Python {minor} in actions/python-versions: {found}")
+              if found:
+                  available.append(minor)
+
+          # Core versions 3.11-3.14 are expected to exist; fail loudly if setup-python
+          # manifest broke for them instead of silently dropping them.
+          missing_core = [v for v in ("3.11", "3.12", "3.13", "3.14") if v not in available]
+          if missing_core:
+              raise SystemExit(f"core Python versions missing from manifest: {missing_core}")
+
+          include = [
+              {"python-version": py, "otp-version": otp}
+              for py, otp in itertools.product(available, ["28", "29"])
+          ]
+          matrix = json.dumps({"include": include}, separators=(",", ":"))
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix}\n")
+          PY
+
+  pytest-linux:
+    name: pytest (Linux, Py ${{ matrix.python-version }}, OTP ${{ matrix.otp-version }})
+    needs: detect-python-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.detect-python-versions.outputs.pytest-matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp-version }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install eel with notebook and test extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,notebook]"
+
+      - name: Run full pytest (blocking on Linux, no test-name filters)
+        run: python -m pytest -q
+
+      - name: Check working tree and root cleanliness (spec.md §9.5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e erl_crash.dump || { echo "erl_crash.dump left in project root" >&2; exit 1; }
+          if compgen -G "eel-run-*" > /dev/null; then
+            echo "leftover eel-run-* in project root" >&2
+            ls -d eel-run-* >&2
+            exit 1
+          fi
+          if compgen -G "pytest-of-*" > /dev/null; then
+            echo "leftover pytest-of-* in project root" >&2
+            ls -d pytest-of-* >&2
+            exit 1
+          fi
+          if [ -n "$(git status --short)" ]; then
+            echo "git status is not clean after pytest:" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+  wheel-linux:
+    name: Wheel and clean install (Linux, OTP 29)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build wheel and inspect its contents and metadata
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+          python - <<'PY'
+          import email
+          import pathlib
+          import zipfile
+
+          wheels = list(pathlib.Path("dist").glob("eelang-*.whl"))
+          assert len(wheels) == 1, wheels
+          whl = wheels[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+              required = {
+                  "eel/runtime/eel_rt.erl",
+                  "eel/runtime/eel_rt.app.src",
+                  "eel/repl.escript",
+                  "eel/eel_compile.escript",
+                  "eel/rpc.py",
+              }
+              missing = sorted(required - names)
+              assert not missing, f"missing in wheel {whl}: {missing}"
+              meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+              msg = email.message_from_bytes(zf.read(meta_name))
+              reqs = msg.get_all("Requires-Dist", [])
+              bad_base = [
+                  r for r in reqs
+                  if r.lower().startswith("ipykernel") and 'extra == "notebook"' not in r
+              ]
+              assert not bad_base, f"unconditional ipykernel dependency in METADATA: {bad_base}"
+              assert any(
+                  r.lower().startswith("ipykernel") and 'extra == "notebook"' in r for r in reqs
+              ), f"notebook extra for ipykernel missing in METADATA: {reqs}"
+              print("wheel contents and METADATA verified OK")
+          PY
+
+      - name: Clean venv with [notebook] — build/run, install-kernel and real kernel execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHL=$(ls dist/eelang-*.whl | head -n 1)
+          VNB="$RUNNER_TEMP/venv-notebook"
+          python -m venv "$VNB"
+          "$VNB/bin/pip" install "$WHL[notebook]"
+
+          PROJ="$RUNNER_TEMP/hello-project"
+          cp -r examples/hello "$PROJ"
+          rm -rf "$PROJ/build"
+
+          # Run strictly outside the repository checkout, without PYTHONPATH from checkout.
+          WORK="$RUNNER_TEMP/outside-work"
+          mkdir -p "$WORK"
+          cd "$WORK"
+          unset PYTHONPATH
+
+          "$VNB/bin/eel" build "$PROJ"
+          "$VNB/bin/eel" run "$PROJ" hello main | tee "$WORK/run.out"
+          grep -q "hello, world" "$WORK/run.out"
+
+          export JUPYTER_DATA_DIR="$WORK/jupyter-data"
+          mkdir -p "$JUPYTER_DATA_DIR"
+          "$VNB/bin/eel" install-kernel
+
+          "$VNB/bin/python" - <<'PY'
+          import json
+          import os
+          import pathlib
+          import queue
+          import time
+
+          from jupyter_client.manager import KernelManager
+
+          jd = pathlib.Path(os.environ["JUPYTER_DATA_DIR"])
+          kjson = json.loads((jd / "kernels" / "eel" / "kernel.json").read_text(encoding="utf-8"))
+          assert kjson.get("interrupt_mode") == "signal", kjson
+          assert "PYTHONPATH" not in (kjson.get("env") or {}), kjson
+          assert "kernel_cmd" not in kjson
+
+          km = KernelManager(kernel_name="eel")
+          km.start_kernel(env=os.environ.copy())
+          kc = km.client()
+          kc.start_channels()
+          try:
+              kc.wait_for_ready(timeout=120)
+              content = {
+                  "code": "21 * 2", "silent": False, "store_history": True,
+                  "user_expressions": {}, "allow_stdin": False, "stop_on_error": True,
+              }
+              msg = kc.session.msg("execute_request", content)
+              msg["metadata"] = {"cellId": "wheel_smoke"}
+              kc.shell_channel.send(msg)
+              msg_id = msg["header"]["msg_id"]
+              got_result = None
+              status_ok = False
+              deadline = time.monotonic() + 60
+              while time.monotonic() < deadline and (got_result is None or not status_ok):
+                  remaining = max(0.1, deadline - time.monotonic())
+                  try:
+                      msg = kc.get_iopub_msg(timeout=remaining)
+                  except queue.Empty:
+                      break
+                  if msg["parent_header"].get("msg_id") != msg_id:
+                      continue
+                  if msg["msg_type"] == "execute_result":
+                      got_result = msg["content"]["data"].get("text/plain")
+                  elif msg["msg_type"] == "status" and msg["content"].get("execution_state") == "idle":
+                      status_ok = True
+              assert got_result == "42" and status_ok, (got_result, status_ok)
+              print("installed kernel executed 21 * 2 -> 42 via jupyter_client OK")
+          finally:
+              kc.stop_channels()
+              km.shutdown_kernel(now=True)
+          PY
+
+      - name: Clean venv without notebook extra — core commands work, kernel extras guarded
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHL=$(ls dist/eelang-*.whl | head -n 1)
+          VBASE="$RUNNER_TEMP/venv-base"
+          python -m venv "$VBASE"
+          "$VBASE/bin/pip" install --no-deps "$WHL"
+
+          PROJ2="$RUNNER_TEMP/hello-project-base"
+          cp -r examples/hello "$PROJ2"
+          rm -rf "$PROJ2/build"
+
+          WORK2="$RUNNER_TEMP/outside-base"
+          mkdir -p "$WORK2"
+          cd "$WORK2"
+          unset PYTHONPATH
+
+          "$VBASE/bin/eel" build "$PROJ2"
+          "$VBASE/bin/eel" run "$PROJ2" hello main | tee "$WORK2/run.out"
+          grep -q "hello, world" "$WORK2/run.out"
+          "$VBASE/bin/python" -c "import importlib.util, eel.session, eel.repl; assert importlib.util.find_spec('ipykernel') is None"
+
+          set +e
+          "$VBASE/bin/eel" install-kernel > "$WORK2/ik.out" 2> "$WORK2/ik.err"
+          RC1=$?
+          "$VBASE/bin/python" -m eel.kernel > "$WORK2/km.out" 2> "$WORK2/km.err"
+          RC2=$?
+          set -e
+
+          python3 - "$RC1" "$RC2" "$WORK2" <<'PY'
+          import pathlib
+          import sys
+
+          rc1, rc2, work = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+          assert rc1 != 0 and rc2 != 0, (rc1, rc2)
+          for name in ("ik", "km"):
+              out = (work / f"{name}.out").read_text(encoding="utf-8")
+              err = (work / f"{name}.err").read_text(encoding="utf-8")
+              combined = (out + "\n" + err).strip()
+              lines = [ln for ln in combined.splitlines() if ln.strip()]
+              assert len(lines) == 1, f"{name}: expected exactly one line, got {lines!r}"
+              assert 'pip install "eelang[notebook]"' in lines[0], (name, lines[0])
+              assert "Traceback" not in combined, (name, combined)
+          print("no-extra install-kernel and kernel entry errors are single clean lines OK")
+          PY
+
+  debug-edb-linux:
+    name: Debug Cell with edb (Linux, OTP 29, EEL_REQUIRE_EDB=1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      EDB_REF: main
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install eel with dev and notebook extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,notebook]"
+
+      - name: Clone WhatsApp/edb (EDB_REF, default branch main)
+        run: |
+          set -euo pipefail
+          git clone https://github.com/WhatsApp/edb.git "$RUNNER_TEMP/edb-src"
+          git -C "$RUNNER_TEMP/edb-src" checkout "$EDB_REF"
+          git -C "$RUNNER_TEMP/edb-src" rev-parse HEAD
+
+      - name: Build edb escript with rebar3 on OTP 29
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o "$RUNNER_TEMP/rebar3" https://github.com/erlang/rebar3/releases/latest/download/rebar3 \
+            || curl -fL --retry 3 -o "$RUNNER_TEMP/rebar3" https://s3.amazonaws.com/rebar3/rebar3
+          (cd "$RUNNER_TEMP/edb-src" && escript "$RUNNER_TEMP/rebar3" escriptize)
+          test -f "$RUNNER_TEMP/edb-src/_build/default/bin/edb"
+
+      - name: Run debug tests with EEL_REQUIRE_EDB=1 (skips forbidden for e2e)
+        env:
+          EEL_EDB: ${{ runner.temp }}/edb-src/_build/default/bin/edb
+          EEL_REQUIRE_EDB: "1"
+        run: python -m pytest tests/test_debug.py -v
+
+  plugin-linux:
+    name: PyCharm plugin tests and build (Linux, JDK 25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Download and verify PyCharm 2026.3.2 (CI step, not Gradle)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DL="$RUNNER_TEMP/pycharm-dl"
+          EX="$RUNNER_TEMP/pycharm-ide"
+          mkdir -p "$DL" "$EX"
+          BASE_URL="https://download.jetbrains.com/python"
+          ARCHIVE="pycharm-2026.3.2.tar.gz"
+          curl -fL --retry 3 -o "$DL/$ARCHIVE" "$BASE_URL/$ARCHIVE"
+          curl -fL --retry 3 -o "$DL/$ARCHIVE.sha256" "$BASE_URL/$ARCHIVE.sha256"
+          HASH=$(awk '{print $1}' "$DL/$ARCHIVE.sha256" | tr -d '\r\n')
+          test -n "$HASH"
+          (cd "$DL" && printf '%s  %s\n' "$HASH" "$ARCHIVE" | sha256sum -c -)
+          tar -xzf "$DL/$ARCHIVE" -C "$EX" --strip-components=1
+          if [ ! -f "$EX/product-info.json" ]; then
+            PINFO=$(find "$EX" -maxdepth 3 -name product-info.json | head -n 1)
+            test -n "$PINFO"
+            EX=$(dirname "$PINFO")
+          fi
+          test -f "$EX/product-info.json"
+          test -d "$EX/plugins"
+          echo "PYCHARM_HOME=$EX" >> "$GITHUB_ENV"
+
+      - name: Run Gradle tests, buildPlugin and verifyPluginStructure (config cache default)
+        working-directory: pycharm-plugin
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew test buildPlugin verifyPluginStructure "-PpycharmHome=$PYCHARM_HOME" --console=plain
+
+      - name: Verify built plugin.xml in zip (version 0.5.0, change-notes, description)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import zipfile
+
+          zips = sorted(pathlib.Path("pycharm-plugin/build/distributions").glob("*.zip"))
+          assert zips, "plugin zip not found in build/distributions"
+          zpath = zips[-1]
+          texts = []
+          with zipfile.ZipFile(zpath) as zf:
+              for n in zf.namelist():
+                  if n.endswith("/META-INF/plugin.xml"):
+                      texts.append(zf.read(n).decode("utf-8"))
+                  elif n.endswith(".jar"):
+                      import io
+                      with zipfile.ZipFile(io.BytesIO(zf.read(n))) as jf:
+                          if "META-INF/plugin.xml" in jf.namelist():
+                              texts.append(jf.read("META-INF/plugin.xml").decode("utf-8"))
+          assert texts, f"META-INF/plugin.xml not found in {zpath}"
+          for text in texts:
+              assert "<version>0.5.0</version>" in text, text[:400]
+              assert "<change-notes>" in text and "a single plain branch needs" not in text
+              cn = text.split("<change-notes>", 1)[1].split("</change-notes>", 1)[0]
+              assert cn.replace("<![CDATA[", "").replace("]]>", "").strip(), "empty change-notes"
+              assert "Gleam-like" not in text
+              assert "<description>" in text
+          print("plugin.xml inside zip verified OK:", zpath)
+          PY
+
+  pytest-windows-info:
+    name: pytest (Windows informational, non-blocking)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install eel with dev and notebook extras
+        shell: bash
+        run: python -m pip install -e ".[dev,notebook]"
+
+      - name: Run pytest (informational only)
+        shell: bash
+        run: python -m pytest -q

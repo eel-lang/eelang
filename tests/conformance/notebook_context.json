@@ -1,0 +1,29 @@
+[
+  {
+    "name": "notebook_cell_reads_other_cell_value",
+    "context": "cell",
+    "notebook_cells": [
+      "x = 10"
+    ],
+    "source": "y = x + 1\ny\n",
+    "expected": "ok"
+  },
+  {
+    "name": "notebook_cell_own_declaration_hides_other_cell_value",
+    "context": "cell",
+    "notebook_cells": [
+      "x = 10"
+    ],
+    "source": "x = x + 1\nx\n",
+    "expected": "name 'x'"
+  },
+  {
+    "name": "cross_cell_redeclaration_ok_in_language_checks",
+    "context": "cell",
+    "notebook_cells": [
+      "x = 10"
+    ],
+    "source": "x = 99\n",
+    "expected": "ok"
+  }
+]

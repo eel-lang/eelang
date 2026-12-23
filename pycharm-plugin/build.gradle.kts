@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import java.io.File
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -13,8 +14,8 @@ val pycharmHome: String = providers.gradleProperty("pycharmHome")
     .orElse(providers.environmentVariable("PYCHARM_HOME"))
     .orNull
     ?: error(
-        "PyCharm is not found: set `pycharmHome` in ~/.gradle/gradle.properties " +
-            "or the PYCHARM_HOME environment variable"
+        "PyCharm is not found: pass -PpycharmHome=<path>, set `pycharmHome` in ~/.gradle/gradle.properties " +
+            "or set the PYCHARM_HOME environment variable"
     )
 
 dependencies {
@@ -40,4 +41,11 @@ intellijPlatform {
             local(pycharmHome)
         }
     }
+}
+
+val eelTestsDir: File = File(rootDir, "../tests").canonicalFile
+
+tasks.test {
+    systemProperty("eel.conformance.dir", File(eelTestsDir, "conformance").absolutePath)
+    systemProperty("eel.tests.dir", eelTestsDir.absolutePath)
 }

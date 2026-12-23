@@ -38,7 +38,7 @@ def test_runtime_unit_tables(tmp_path):
     out = subprocess.run(
         [ERL, "-noshell", "-pa", str(tmp_path), "-eval",
          "case eunit:test(eel_rt_tests, []) of ok -> halt(0); _ -> halt(1) end."],
-        capture_output=True, text=True,
+        capture_output=True, text=True, cwd=str(tmp_path),
     )
     assert out.returncode == 0, out.stdout + out.stderr
 
@@ -71,6 +71,7 @@ def test_atom_spellings_decode_back_to_the_atom(tmp_path):
                 continue
             names.add(capitalized)
             names.add("_".join(w.upper() for w in combination))
+    names.update({"A__B", "A_B", "HTTP__Server", "AB__CD", "MY_CONST"})
     atoms = sorted({snake_case(name) for name in names})
     assert len(atoms) > 1000
 
@@ -101,7 +102,10 @@ def test_atom_spellings_decode_back_to_the_atom(tmp_path):
     wrong = [
         (atom, spelling)
         for atom, spelling in zip(atoms, spellings)
-        if not spelling[:1].isupper() or snake_case(spelling) != atom
+        if not (
+            (spelling[:1].isupper() and snake_case(spelling) == atom)
+            or spelling == atom or (spelling.startswith("'") and spelling.endswith("'"))
+        )
     ]
     assert wrong == []
     # the documented shapes: CamelCase, a kept underscore, a non-ASCII atom
@@ -109,3 +113,13 @@ def test_atom_spellings_decode_back_to_the_atom(tmp_path):
     assert spellings[atoms.index("my_error")] == "MyError"
     assert spellings[atoms.index("a_b")] == "A_B"
     assert spellings[atoms.index("привет_мир")] == "Привет_Мир"
+
+
+def test_a_double_underscore_repr_roundtrip(tmp_path):
+    assert __import__("eel.frontend", fromlist=["snake_case"]).snake_case("A__B") == "a__b"
+    subprocess.run([ERLC, "-o", str(tmp_path), str(RUNTIME)], check=True, capture_output=True)
+    out = subprocess.run(
+        [ERL, "-noshell", "-pa", str(tmp_path), "-eval", "io:format(~ts, [eel_rt:repr('a__b')]), halt(0).".replace("~ts", '"~ts~n"')],
+        cwd=str(tmp_path), capture_output=True, text=True,
+    )
+    assert out.stdout.strip() == "A__B"

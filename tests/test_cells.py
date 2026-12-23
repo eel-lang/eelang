@@ -1371,7 +1371,9 @@ def test_repeated_execution_gets_a_fresh_code_version(tmp_path, start_runner):
 
 def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner):
     class FakeBridge:
-        def __init__(self):
+        def __init__(self, cells_dir):
+            self.cells_dir = cells_dir
+            self.cells_dir.mkdir(parents=True, exist_ok=True)
             self.paths = []
             self.retargets = []
 
@@ -1388,7 +1390,7 @@ def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner
         ("c", "saved(1)"),
     )
     runner = start_runner(nb)
-    bridge = FakeBridge()
+    bridge = FakeBridge(tmp_path / 'fake_dbg_cells')
     source_path = str(tmp_path / "eel_cell_1.eel")
 
     def debug_run(cell_id):
@@ -1407,9 +1409,51 @@ def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner
     assert status == "error"
     assert "no longer the last executed cell" in message
     assert run_cell(runner, nb, "c") == ("ok", "", "10")
-    versions = ["eel_cell_1.eel", "eel_cell_2.eel", "eel_cell_3.eel"]
-    assert [pathlib.Path(path).name for path in bridge.paths] == versions
+    versions = [pathlib.Path(p).name for p in bridge.paths]
+    assert len(versions) == 3 and len(set(versions)) == 3 and all(v.endswith(".eel") for v in versions)
     # the IDE's breakpoints live on the stable path; each version gets its own
     assert [(old, pathlib.Path(new).name) for old, new in bridge.retargets] == [
         (source_path, name) for name in versions
     ]
+
+
+def test_def_in_branch_live_runtime_name_keeps_old_binding(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("owner", "def f(a):\n    a\n"),
+        ("other", "x = 1"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "owner")
+    # Live f from another cell cannot be redefined by a branch def; model and f stay unchanged.
+    status, _printed, value = runner.run(
+        "if True:\n    def f(a):\n        a + 1\nf(1)", cell_id="other"
+    )
+    assert status == "error"
+    assert "already defined" in value
+    # Old f still works: new cell with no declarations reading f does not hit freeze rules.
+    st, _p, val = runner.run("f(41)", cell_id="reader")
+    assert st == "ok" and val == "41"
+
+
+def test_single_branch_match_in_cell_exports_and_case_clause_rollback(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "x = 99"),
+        ("b", "match 7:\n    case y:\n        z = y + 1\ny + z"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a")
+    value = run_ok(runner, nb, "b")
+    assert value == "15"
+    assert "y" in runner.session.values  # captured in single clause -> in D(C)
+
+    # A new single-branch match whose pattern does NOT match fails with case_clause
+    # and changes neither old bindings, nor live runtime names, nor last cell.
+    code_c = "match 1:\n    case 2:\n        never_bound_q = 1\nnever_bound_q"
+    st, _pr, err = runner.run(code_c, cell_id="c")
+    assert st == "error"
+    assert "case_clause" in err
+    assert runner.session.last == "b"
+    assert "never_bound_q" not in runner.session.values
+    assert repl_has_binding(runner.repl, "never_bound_q") is False

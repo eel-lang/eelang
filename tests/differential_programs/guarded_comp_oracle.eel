@@ -1,0 +1,14 @@
+def main():
+    xs = [1, 2, 3, 4, 5]
+    print([x1 * 2 for x1 in xs if x1 > 2 and x1 < 5])
+    ys = ["a", "b", "c"]
+    print([s2 for s2 in ys if s2 in "ab"])
+    d = {k3: k3 * k3 for k3 in [1, 2, 3] if k3 != 2}
+    print(len(d))
+    print(3 in d)
+    print(2 in d)
+    print([a4 + b4 for a4 in [1, 2] for b4 in [10, 20] if a4 != b4])
+    print(zip([1, 2, 3], ["a", "b"]))
+    print(zip())
+    print(zip([7, 8]))
+    print(enumerate(["a", "b"], 5))

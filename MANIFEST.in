@@ -1,0 +1,3 @@
+include eel_rt/src/eel_rt.erl
+include eel_rt/src/eel_rt.app.src
+include eel/*.escript

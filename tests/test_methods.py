@@ -100,3 +100,13 @@ def unchanged():
     (xs, ys)
 """
     assert run_module(src, ["m:unchanged()"]) == ["{[3,1,2],[4,2,3]}"]
+
+
+@needs_erl
+def test_zip_accepts_zero_one_and_many_iterables():
+    src = (
+        "def f0():\n    zip()\n"
+        "def f1():\n    zip([1, 2])\n"
+        "def f3():\n    zip([1, 2], [10, 20], [100])\n"
+    )
+    assert run_module(src, ["m:f0()", "m:f1()", "m:f3()"]) == ["[]", "[{1},{2}]", "[{1,10,100}]"]

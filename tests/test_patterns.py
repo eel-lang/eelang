@@ -9,29 +9,48 @@ from eel.errors import EelError
 from platform_support import eval_module, needs_erl, run_module
 
 
-def test_single_plain_case_is_rejected_but_complex_cases_are_allowed():
-    simple = "def f(v):\n    match v:\n        case 1:\n            1\n"
-    with pytest.raises(EelError, match="single-branch"):
-        compile_source(simple, "src/m.eel", "m")
-    simple_name = "def f(v):\n    match v:\n        case x:\n            x\n"
-    with pytest.raises(EelError, match="single-branch"):
-        compile_source(simple_name, "src/m.eel", "m")
-    compile_source(
+@needs_erl
+def test_single_branch_match_is_allowed_and_behaves_like_case():
+    simple = "def f(v):\n    match v:\n        case 1:\n            99\n"
+    for src in [
+        simple,
+        "def f(v):\n    match v:\n        case x:\n            x\n",
         "def f(v):\n    match v:\n        case x if x > 0:\n            x\n",
-        "src/m.eel", "m",
-    )
-    compile_source(
         "def f(v):\n    match v:\n        case int():\n            1\n",
-        "src/m.eel", "m",
-    )
-    compile_source(
         "def f(v):\n    match v:\n        case 1 | 2:\n            1\n",
-        "src/m.eel", "m",
-    )
-    compile_source(
+        "def f(v):\n    match v:\n        case (a, b):\n            a + b\n",
+        "def f(v):\n    match v:\n        case Ok:\n            7\n",
         "def f(v):\n    match v:\n        case 1:\n            1\n        case _:\n            2\n",
-        "src/m.eel", "m",
-    )
+    ]:
+        compile_source(src, "src/m.eel", "m")
+    assert run_module(
+        simple,
+        ["m:f(1)", "(try m:f(5) catch C:R -> {C, R} end)"],
+    ) == ["99", "{error,case_clause}"]
+    assert run_module(
+        "def f(v):\n    x = 0\n    match v:\n        case 1 if x > 0:\n            99\n",
+        ["(try m:f(1) catch C:R -> {C, R} end)"],
+    ) == ["{error,case_clause}"]
+    assert run_module(
+        "def f(v):\n    match v:\n        case y:\n            y + 1\n    y\n",
+        ["m:f(10)"],
+    ) == ["10"]
+
+
+@needs_erl
+def test_single_branch_match_declarations_and_or_prebound():
+    from eel import notebook
+    code = "match 7:\n    case y:\n        z = y + 1\ny + z"
+    sc = notebook.scan_declarations(code)
+    assert "y" in sc.names
+    assert run_module(
+        "def f(v):\n    x = 5\n    match v:\n        case x | 10:\n            z = 1\n        case _:\n            z = 2\n    (z, x)\n",
+        ["m:f(5)", "m:f(10)", "m:f(7)"],
+    ) == ["{1,5}", "{1,5}", "{2,5}"]
+    assert run_module(
+        "def f(v):\n    match v:\n        case (1, x) | (2, x):\n            x * 10\n        case _:\n            0\n",
+        ["m:f({2, 3})", "m:f({4, 3})"],
+    ) == ["30", "0"]
 
 
 @needs_erl
@@ -284,3 +303,91 @@ def test_type_pattern_not_in_assignment():
     # must still reject it
     with pytest.raises(EelError):
         compile_source('def f(d):\n    {"a": int()} = d\n    d\n', "src/m.eel", "m")
+
+
+def test_def_in_branch_over_already_bound_names_rules():
+    import pytest
+    from eel import compiler, notebook
+    from eel.errors import EelError
+
+    # Parameter already bound in enclosing scope; branch def cannot replace it.
+    with pytest.raises(EelError, match="name 'x' is already defined"):
+        compiler.parse_source(
+            "def f(x, c):\n    if c:\n        def x():\n            1\n    x\n",
+            "src/c26a.eel", "C26a",
+        )
+    # Local name bound earlier in the same function/module scope.
+    with pytest.raises(EelError, match="name 'x' is already defined"):
+        compiler.parse_source(
+            "def f(c):\n    x = 1\n    if c:\n        def x():\n            1\n    x\n",
+            "src/c26b.eel", "C26b",
+        )
+    # Captured from enclosing function scope (outer local name).
+    with pytest.raises(EelError, match="name 'x' is already defined"):
+        compiler.parse_source(
+            "def outer(c):\n"
+            "    x = 1\n"
+            "    def inner():\n"
+            "        if c:\n"
+            "            def x():\n"
+            "                2\n"
+            "        x\n"
+            "    inner()\n",
+            "src/c26c.eel", "C26c",
+        )
+    # Fresh def in a branch on all paths is allowed.
+    compiler.parse_source(
+        "def f(c):\n    if c:\n        def g(a):\n            1\n    else:\n        def g(a):\n            2\n    g()\n",
+        "src/c26d.eel", "C26d",
+    )
+    # Language pass of cell also rejects branch def over earlier local name.
+    code = "x = 1\nif x:\n    def x():\n        1\nx\n"
+    sc = notebook.scan_declarations(code)
+    with pytest.raises(EelError, match="name 'x' is already defined"):
+        notebook.compile_cell_language(code, sc.names, {}, {})
+
+
+@needs_erl
+def test_big_int_literal_1100_digits_and_lone_surrogate_rules(tmp_path):
+    import subprocess
+    import pytest
+    from eel import compiler, notebook
+    from eel.compiler import build
+    from eel.errors import EelError
+    from platform_support import ERL
+
+    # 1100+ decimal digit integer literal compiles and evaluates on BEAM.
+    big_pos = int("9" * 1100)
+    big_neg = -int("8" * 1200)
+    nl = chr(10)
+    src = (
+        "def main():" + nl
+        + f"    print({big_pos})" + nl
+        + f"    print({big_neg})" + nl
+        + f"    print(({big_pos}) + ({big_neg}))" + nl
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "m.eel").write_text(src, encoding="utf-8")
+    build(tmp_path)
+    ebin = tmp_path / "build" / "dev" / "erlang" / tmp_path.name / "ebin"
+    proc = subprocess.run(
+        [ERL, "-noshell", "-pa", str(ebin), "-eval", "m:main(), halt()."],
+        cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    expected = f"{big_pos}\n{big_neg}\n{big_pos + big_neg}\n"
+    assert proc.stdout.replace("\r\n", "\n") == expected
+
+    # Lone surrogate escape in source string literal rejected at compile time
+    # (EelError with line, never a runtime badarg).
+    esc = chr(92) + "ud800"
+    bad_mod = "def f():" + nl + '    s = "' + esc + '"' + nl + "    s" + nl
+    assert esc in bad_mod
+    with pytest.raises(EelError) as ei:
+        compiler.compile_source(bad_mod, "src/sur.eel", "Sur")
+    assert ei.value.line is not None
+
+    cell_src = 's = "' + esc + '"' + nl + "s" + nl
+    sc = notebook.scan_declarations(cell_src)
+    with pytest.raises(EelError):
+        notebook.compile_cell_language(cell_src, sc.names, {}, {})
