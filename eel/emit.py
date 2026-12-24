@@ -1114,6 +1114,8 @@ class Emitter:
             return remote_call(line, "eel_rt", "length", args)
         if name == "map":
             return remote_call(line, "eel_rt", "map", args)
+        if name == "filter":
+            return remote_call(line, "eel_rt", "filter", args)
         if name == "reduce":
             return remote_call(line, "eel_rt", "reduce", args)
         if name == "send":

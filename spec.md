@@ -290,22 +290,26 @@ scope-анализ → Erlang abstract forms → `compile:forms`. Пакет н�
     линейную генерацию форм guard без дублирования продолжений (§7).
 - Процессы и приложения: `match receive():`, `Timeout(ms)`, `send`, `self`, `spawn`,
   `spawn_link`, `spawn_monitor`, `whereis`, `exit`, `sleep`, `app`, `apps`.
-- `len`, `print`, `repr`, `bool`, `range`, `zip`, `enumerate`, `map`, `reduce`, `send`, `self`,
+- `len`, `print`, `repr`, `bool`, `range`, `zip`, `enumerate`, `map`, `filter`, `reduce`, `send`, `self`,
   `spawn`, `spawn_link`, `spawn_monitor`, `whereis`, `exit`, `sleep`, `app`, `apps` —
   обычные имена:
   переменная или параметр с тем же именем побеждает builtin (как в Python), локальный
   `def` с тем же именем побеждает builtin; импорт с тем же именем побеждает builtin
   (см. §5).
-- **Единый протокол итерируемого** для comprehensions, `map`, `reduce`, `zip`,
+- **Единый протокол итерируемого** для comprehensions, `map`, `filter`, `reduce`, `zip`,
   `enumerate`: итерируемым является список (по элементам), кортеж (по элементам),
   строка (по символам — кодпоинтам Unicode, каждый символ — строка из одного
   кодпоинта) и словарь/map (по ключам). Другие значения не итерируемы.
 - `map(f, xs)` возвращает список результатов `f(x)` (как `list(map(f, xs))` в Python);
   `xs` — любой итерируемый из единого протокола.
+  `filter(f, xs)` возвращает список элементов `xs`, для которых `f(x)` истинно по
+  правилам Python truthiness (как `list(filter(f, xs))` в Python); как и в Python,
+  `filter(None, xs)` оставляет истинные элементы `xs`. Порядок аргументов — как в
+  Python: функция первой, итерируемый второй; `filter` принимает ровно два аргумента.
   `reduce(f, xs)` сворачивает элементы слева направо, вызывая `f(acc, x)`; пустой `xs`
   без начального значения — runtime `error: {bad_argument, reduce, Coll}`.
   `reduce(f, xs, initial)` начинает с `initial` и на пустом `xs` возвращает его.
-  `reduce` принимает те же итерируемые, что и `map`. Оба builtin'а не являются
+  `reduce` принимает те же итерируемые, что и `map`. Все эти builtin'ы не являются
   значениями и переопределяются обычным разрешением имён (переменная, параметр,
   `def`, импорт).
 - `zip(...)` принимает любое число итерируемых `N >= 0` аргументов и возвращает
@@ -430,7 +434,7 @@ scope-анализ → Erlang abstract forms → `compile:forms`. Пакет н�
   — ровно в том же виде, что даёт `repr(x)`. Результат ячейки ноутбука, `eel shell`
   и `eel run` печатаются через `repr`, поэтому одно значение никогда не показывается
   двумя способами (`Ok`, а не `ok`; `(Ok, 'a')`, а не `(ok, a)`).
-- `range`, `zip`, `enumerate`, `map`, `reduce` — возвращают eager-списки (не
+- `range`, `zip`, `enumerate`, `map`, `filter`, `reduce` — возвращают eager-списки (не
   ленивые итераторы Python); `range`/`zip`/`enumerate` работают по правилам §3
   (для `range` `start/stop/step` — целые, шаг `0` — runtime-ошибка). Имена
   переопределяемы (§3). Элементы `zip` — кортежи Erlang соответствующей длины
@@ -466,7 +470,7 @@ BEAM и является обязательным контрактом:
 - Один Erlang-модуль, не VM; отдельное OTP-приложение-зависимость. В wheel пакета
   Python исходник `eel_rt.erl` и `eel_rt.app.src` входят в пакет (§7 «Упаковка»).
 - Экспортирует: `truthy/1`, `add/2`, `merge/2`, `lt/2`, `le/2`, `gt/2`, `ge/2`, `mod/2`,
-  `floordiv/2`, `pow/2`, `not_/1`, `iter/1`, `map/2`, `reduce/2`, `reduce/3`,
+  `floordiv/2`, `pow/2`, `not_/1`, `iter/1`, `map/2`, `filter/2`, `reduce/2`, `reduce/3`,
   `range/3`, `zip/1`, `enumerate/2`, `join/2`, `at/2`, `slice/4`, `length/1`,
   `count/2`, `contains/2`, `method/3`,
   `spawn_eel/1`, `spawn_link_eel/1`, `spawn_monitor_eel/1`, `whereis_name/1`,
@@ -476,7 +480,7 @@ BEAM и является обязательным контрактом:
     сам список, tuple → `tuple_to_list`, binary → список однокодпоинтных бинарей
     (`unicode:characters_to_list`), map → `maps:keys`. `iter/1` используется
     comprehensions и при не-итерируемом значении выбрасывает
-    `error: {bad_generator, Value}`. `map`, `reduce`, `zip`/`enumerate` используют
+    `error: {bad_generator, Value}`. `map`, `filter`, `reduce`, `zip`/`enumerate` используют
     тот же список элементов через общий хелпер, но при не-итерируемом значении
     выбрасывают `{bad_argument, Method, ...}` (`reduce` пустого итерируемого без
     начального значения — `{bad_argument, reduce, Coll}`).
@@ -601,7 +605,7 @@ BEAM и является обязательным контрактом:
 - Общие имена диспетчеризуются по типу receiver: `count` (list/tuple), `index`
   (list/tuple), `reverse` (list/tuple),
   `sort` (list/tuple, `key` только у list), `get` (dict).
-- list: `count(x)` (элементы `=:=`), `filter(f)` (Python truthiness `f(x)`),
+- list: `count(x)` (элементы `=:=`),
   `sort()` / `sort(key)` — новый устойчивый список по `<` языка (ключ вычисляется
   один раз), `sort_desc()` / `sort_desc(key)` — то же по убыванию (устойчиво),
   `reverse()`, `index(x)` (первый индекс с `=:=`; нет — runtime `{not_found, x}`),
@@ -679,8 +683,10 @@ BEAM и является обязательным контрактом:
     процессов приложения (master + обход supervisor-дерева; `[]`, если не запущено
     или у приложения нет `mod`/master, как у библиотечного `eel_rt`).
 - Map merge — `Maps.merge(m1, m2)`; метода `merge` нет.
-- Метода `map` нет ни у списков, ни у кортежей, ни у словарей: `map(f, xs)` — builtin
-  (§3), `Lists.map(f, xs)` — вызов функции модуля.
+- Методов `map` и `filter` нет ни у списков, ни у кортежей, ни у словарей: `map(f, xs)`
+  и `filter(f, xs)` — builtin'ы (§3), `Lists.map(f, xs)` — вызов функции модуля.
+  В частности, `[].filter(f)` и `().filter(f)` отклоняются при компиляции как
+  неподдерживаемый метод.
 
 ## 7. Компилятор
 
@@ -1676,9 +1682,9 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `"\r\n"`, `"a\r\nb"`, `"e\u0301"`; `splitlines()` по всем 11 границам Python
     (сравнением списков строк с ожиданием Python `str.splitlines()` на корпусе
     строк с пустыми границами, `\r\n` и повторами разделителей);
-  - единый итерируемый везде: comprehension, `map`, `reduce`, `zip`, `enumerate`
+  - единый итерируемый везде: comprehension, `map`, `filter`, `reduce`, `zip`, `enumerate`
     принимают list, tuple, str, dict; не-итерируемое в comprehension даёт
-    `{bad_generator, V}`, в `map` — `{bad_argument, ...}`; `zip()` → `[]`,
+    `{bad_generator, V}`, в `map`/`filter` — `{bad_argument, ...}`; `zip()` → `[]`,
     `zip([1, 2])` → `[(1,), (2,)]` (в Erlang `[{1}, {2}]`), `zip` разной длины;
   - строгий `=:=` для `in`/`count`/`index`/`unique` остаётся закреплён позитивными
     тестами выбранного поведения (`1.0 in [1]` False, `[1].index(1.0)` →
@@ -1813,7 +1819,7 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `Lists.map(...)` имя `Lists` в глобальном пространстве `run_cpython` — объект
     `types.SimpleNamespace` со шим-функциями;
   - шимы встроенных имён в `ns` `run_cpython` (в `ns` лежат под обычными именами
-    `print`, `repr`, `len`, `range`, `zip`, `enumerate`, `map`, `reduce`, поэтому
+    `print`, `repr`, `len`, `range`, `zip`, `enumerate`, `map`, `filter`, `reduce`, поэтому
     локальное присваивание пользователя такому имени естественно перекрывает
     шим, как в eel): `print(x)` пишет `eel_str(x) + "\n"` через `sys.stdout.write`
     (динамически — работает под `contextlib.redirect_stdout`), где `eel_str(x)`
@@ -1826,7 +1832,9 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `len` — Python `len`; `range(*a)` → `list(range(*a))`; `zip(*colls)` →
     `[tuple(t) for t in zip(*[_iter(c) for c in colls])]` (`zip()` → `[]`);
     `enumerate(c, start=0)` → `list(enumerate(_iter(c), start))`; `map(f, c)` →
-    `[f(x) for x in _iter(c)]`; `reduce(f, c, *init)` →
+    `[f(x) for x in _iter(c)]`; `filter(f, c)` → `[x for x in _iter(c) if p(x)]`,
+    где `p(x) = _g_truth(x)` при `f = None` (атом `nil`), иначе `p(x) = _g_truth(f(x))`;
+    `reduce(f, c, *init)` →
     `functools.reduce(f, list(_iter(c)), *init)`. Все шимы собираются заново в
     `run_cpython` на каждый вызов (`ns` свежий dict);
   - guard'ы в `match/case` (`case.guard`): AST-трансформер переводит guard в две
@@ -1866,7 +1874,7 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
   guard'ами (включая guard с атомом/числом, терм-порядком и or-паттерном),
   одноклаузного `match`, `from Lists import map [as alias]`, `zip`/`enumerate`
   (если включены в шимы — для встроенных функций oracle держит функции-шимы с
-  семантикой eel: `zip`/`enumerate`/`map`/`reduce`/`repr`/`range`/`len` как
+  семантикой eel: `zip`/`enumerate`/`map`/`filter`/`reduce`/`repr`/`range`/`len` как
   Python-эквиваленты eel). Количество файлов корпуса и их содержание проверяются
   тестом, а не декларируются: существует тест, проверяющий, что в корпусе есть
   comprehension и `case` с guard.
@@ -2663,8 +2671,8 @@ defaults/keyword-вызовы, f-string format-spec, цепочки сравне
     и `1.0` различны; `.get(k)` без default возвращает `nil` (печатается
     `None`). У dict есть оператор `|` — `|`-merge не мутирует операнды (как в
     Python).
-13. **`range`/`zip`/`enumerate`/`map`/`reduce` — eager-списки.** Все они
-    возвращают сразу список, а не ленивый итератор (`map` не нужно оборачивать
+13. **`range`/`zip`/`enumerate`/`map`/`filter`/`reduce` — eager-списки.** Все они
+    возвращают сразу список, а не ленивый итератор (`map`/`filter` не нужно оборачивать
     в `list`, но `list(...)` в языке нет — builtin `list` не существует).
     `zip()` → `[]`, элементы `zip` — кортежи Erlang длины `N` (на `repr` —
     `(a, b)` / `(x,)`). `reduce` без initial на пустом входе падает с

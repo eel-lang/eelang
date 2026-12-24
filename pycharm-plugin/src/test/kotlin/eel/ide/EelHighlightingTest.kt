@@ -192,7 +192,7 @@ class EelHighlightingTest : BasePlatformTestCase() {
     fun test_valid_extended_stdlib_methods() = checkValid(
         """
         def f(xs, d, s, p, a):
-            (xs.filter(lambda x: x), xs.sort(), xs.sort(lambda x: x),
+            (filter(lambda x: x, xs), xs.sort(), xs.sort(lambda x: x),
              xs.sort_desc(), xs.sort_desc(lambda x: x), xs.reverse(), xs.index(1),
              xs.flatten(), xs.unique(), map(lambda x: x, xs),
              xs.count(1), d.get("k"), d.get("k", 0),
@@ -560,6 +560,10 @@ class EelHighlightingTest : BasePlatformTestCase() {
             "def f():\n    [1].map()",
         )
         assertMessage(
+            "method filter/1 is not supported (standard library only)",
+            "def f(xs):\n    xs.filter(lambda x: x)",
+        )
+        assertMessage(
             "method get/0 is not supported (standard library only)",
             "def f(d):\n    d.get()",
         )
@@ -623,19 +627,26 @@ class EelHighlightingTest : BasePlatformTestCase() {
         )
     }
 
-    fun test_map_and_reduce_builtins() {
+    fun test_map_filter_and_reduce_builtins() {
         checkValid(
             """
             def f(xs):
                 (map(lambda x: x + 1, xs),
+                 filter(lambda x: x > 0, xs), filter(None, xs),
                  reduce(lambda acc, x: acc + x, xs, 0))
             """,
         )
         assertMessage("map takes exactly two arguments, got 1", "def f(xs):\n    map(xs)")
+        assertMessage("filter takes exactly two arguments, got 1", "def f(xs):\n    filter(xs)")
+        assertMessage("filter takes exactly two arguments, got 3", "def f(xs):\n    filter(None, xs, xs)")
         assertMessage("reduce takes two or three arguments, got 1", "def f(xs):\n    reduce(xs)")
         assertMessage(
             "builtin 'map' is not a value — wrap it in a lambda",
             "def f():\n    g = map\n    g",
+        )
+        assertMessage(
+            "builtin 'filter' is not a value — wrap it in a lambda",
+            "def f():\n    g = filter\n    g",
         )
         assertMessage(
             "builtin 'reduce' is not a decorator",

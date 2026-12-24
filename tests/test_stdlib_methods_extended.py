@@ -68,8 +68,9 @@ LISTS_AND_TUPLES = """
 def filtering_and_reversing():
     xs = [3, 1, 2, 1]
     ([x for x in xs if x % 2 == 0] == [2]
-     and xs.filter(lambda x: x > 1) == [3, 2]
-     and [0, 1, 2, "", None].filter(lambda x: x) == [1, 2]
+     and filter(lambda x: x > 1, xs) == [3, 2]
+     and filter(lambda x: x, [0, 1, 2, "", None]) == [1, 2]
+     and filter(lambda x: x > 1, (1, 2, 3)) == [2, 3]
      and xs.reverse() == [1, 2, 1, 3]
      and xs == [3, 1, 2, 1])
 
@@ -127,7 +128,6 @@ def test_index_not_found_and_wrong_receivers_are_runtime_errors():
     cases = [
         ("def f():\n    [1, 2].index(9)\n", "not_found"),
         ("def f():\n    (1, 2).index(9)\n", "not_found"),
-        ("def f():\n    (1).filter(lambda x: x)\n", "bad_receiver"),
         ("def f():\n    (1).sort()\n", "bad_receiver"),
         ("def f():\n    (1, 2).sort(lambda x: x)\n", "bad_receiver"),
         ("def f():\n    [\"a\", \"b\"].join(\"-\")\n", "bad_receiver"),
@@ -161,7 +161,7 @@ def test_split_and_strip_need_their_argument_types():
 def test_new_methods_normalise_bad_argument_types():
     cases = [
         ("def f():\n    map(1, [1])\n", "bad_argument"),
-        ("def f():\n    [1].filter(1)\n", "bad_argument"),
+        ("def f():\n    filter(1, [1])\n", "bad_argument"),
         ("def f():\n    [1].sort(1)\n", "bad_argument"),
         ("def f():\n    self().link(1)\n", "bad_argument"),
         ("def f():\n    self().unlink(1)\n", "bad_argument"),
@@ -223,6 +223,9 @@ def test_error_kind_registry_matches_plugin():
 def test_removed_from_the_whitelist_but_still_rejected():
     for source in [
         "def f():\n    [1].append(2)\n",
+        "def f():\n    [1].filter(lambda x: x)\n",
+        "def f():\n    (1, 2).filter(lambda x: x)\n",
+        "def f():\n    (1).filter(lambda x: x)\n",
         "def f():\n    (1, 2).get()\n",
         "def f():\n    {\"a\": 1}.merge({})\n",
     ]:

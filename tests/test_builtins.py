@@ -1,4 +1,4 @@
-"""The Python-style builtins `map` and `reduce`.
+"""The Python-style builtins `map`, `filter` and `reduce`.
 
 They are ordinary names: a variable, parameter, local `def`, module function or
 import with the same name wins over the builtin.
@@ -32,6 +32,30 @@ def empties():
 
 
 @needs_erl
+def test_filter_is_a_python_style_eager_builtin():
+    src = """
+def values():
+    (filter(lambda x: x > 1, [1, 2, 3]),
+     filter(lambda x: x > 1, (1, 2, 3)),
+     filter(lambda c: c != "a", "aba"),
+     filter(lambda k: k == "a", {"a": 1, "b": 2}))
+
+def none_predicate():
+    (filter(None, [0, 1, False, True, None, "", "x", [], [0]]),
+     filter(None, (0, 2, 3)),
+     filter(None, []))
+
+def empties():
+    (filter(lambda x: x, []), filter(lambda x: x, ()))
+"""
+    assert run_module(src, ["m:values()", "m:none_predicate()", "m:empties()"]) == [
+        '{[2,3],[2,3],[<<"b">>],[<<"a">>]}',
+        '{[1,true,<<"x">>,[0]],[2,3],[]}',
+        "{[],[]}",
+    ]
+
+
+@needs_erl
 def test_reduce_folds_left_with_an_optional_initial_value():
     src = """
 def folds():
@@ -45,10 +69,13 @@ def folds():
 
 
 @needs_erl
-def test_map_and_reduce_bad_arguments():
+def test_map_filter_and_reduce_bad_arguments():
     for source in [
         "def f():\n    map(1, [1])\n",
         "def f():\n    map(lambda x: x, 1)\n",
+        "def f():\n    filter(1, [1])\n",
+        "def f():\n    filter(lambda x: x, 1)\n",
+        "def f():\n    filter(None, 1)\n",
         "def f():\n    reduce(1, [1])\n",
         "def f():\n    reduce(lambda a, b: a, [])\n",
     ]:
@@ -57,10 +84,14 @@ def test_map_and_reduce_bad_arguments():
         assert "bad_argument" in err, (source, err)
 
 
-def test_map_and_reduce_arity_is_checked_at_compile_time():
+def test_map_filter_and_reduce_arity_is_checked_at_compile_time():
     for source, message in [
         ("def f():\n    map(lambda x: x)\n", "map takes exactly two"),
         ("def f():\n    map(lambda x: x, [1], [2])\n", "map takes exactly two"),
+        ("def f():\n    filter(lambda x: x)\n", "filter takes exactly two"),
+        ("def f():\n    filter(lambda x: x, [1], [2])\n", "filter takes exactly two"),
+        ("def f():\n    g = filter\n    g\n", "builtin 'filter' is not a value"),
+        ("def f():\n    g = filter/2\n    g\n", "builtin 'filter' is not a value"),
         ("def f():\n    reduce(lambda a, b: a)\n", "reduce takes two or three"),
         (
             "def f():\n    reduce(lambda a, b: a, [1], 0, 1)\n",
@@ -86,6 +117,23 @@ def go():
     (map(2), reduce(3, 4))
 """
     assert run_module(src, ["m:go()"]) == ["{200,7}"]
+
+
+@needs_erl
+def test_filter_is_shadowed_by_module_defs_parameters_and_locals():
+    src = """
+def filter(x):
+    x * 100
+
+def via_param(filter):
+    filter(3)
+
+def go():
+    local = lambda x: x - 1
+    call_with = lambda filter: filter(10)
+    (filter(2), via_param(lambda x: x + 1), call_with(local))
+"""
+    assert run_module(src, ["m:go()"]) == ["{200,4,9}"]
 
 
 @needs_erl

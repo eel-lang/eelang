@@ -195,6 +195,11 @@ def eel_map(f, c):
     return [f(x) for x in _iter(c)]
 
 
+def eel_filter(f, c):
+    no_pred = f is None or (isinstance(f, Atom) and f.name == "nil")
+    return [x for x in _iter(c) if (_g_truth(x) if no_pred else _g_truth(f(x)))]
+
+
 def eel_reduce(f, c, *init):
     return functools.reduce(f, list(_iter(c)), *init)
 
@@ -565,6 +570,7 @@ def run_cpython(source: str, function: str = "main") -> str:
         "zip": eel_zip,
         "enumerate": eel_enumerate,
         "map": eel_map,
+        "filter": eel_filter,
         "reduce": eel_reduce,
         **_make_module_shims(),
     }

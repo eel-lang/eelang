@@ -20,7 +20,7 @@ internal object EelNames {
 
     /** The functions the compiler provides: `BUILTINS` in `eel/frontend.py`, callable by name only. */
     val BUILTIN_FUNCTIONS = setOf(
-        "print", "repr", "zip", "enumerate", "range", "len", "map", "reduce",
+        "print", "repr", "zip", "enumerate", "range", "len", "map", "filter", "reduce",
         "send", "self", "spawn", "spawn_link", "spawn_monitor", "whereis", "exit",
         "sleep", "app", "apps", "bool",
     )

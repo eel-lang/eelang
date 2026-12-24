@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- `filter(f, xs)` is now a builtin (like `map`, plus `filter(None, xs)`); the `xs.filter(f)` method is removed
 - notebook analysis reports only local errors; cross-cell ownership conflicts are left to the kernel
 - `try` cell defs are collected by `collectCellDefs`
 - `mergePaths` rebuilds function arities for new common names

@@ -243,6 +243,13 @@ map_reduce_test_() ->
                       eel_rt:map(fun(X) -> X end, 1)),
         ?_assertError({bad_argument, map, 1},
                       eel_rt:map(1, [1])),
+        ?_assertEqual([2, 4], eel_rt:filter(fun(X) -> X rem 2 =:= 0 end, [1, 2, 3, 4])),
+        ?_assertEqual([1, 2, 3], eel_rt:filter(nil, [0, 1, false, 2, nil, 3])),
+        ?_assertEqual([1, 2], eel_rt:filter(fun(X) -> X > 0 end, {0, 1, 2})),
+        ?_assertError({bad_argument, filter, 1}, eel_rt:filter(1, [1])),
+        ?_assertError({bad_argument, filter, 1}, eel_rt:filter(nil, 1)),
+        ?_assertError({bad_argument, filter, 1}, eel_rt:filter(fun(X) -> X end, 1)),
+        ?_assertError({bad_receiver, filter, [1]}, eel_rt:method(filter, [1], [fun(X) -> X end])),
         ?_assertError({bad_argument, reduce, []},
                       eel_rt:reduce(fun(A, B) -> A + B end, []))
     ].

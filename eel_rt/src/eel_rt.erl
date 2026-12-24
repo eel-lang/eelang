@@ -16,7 +16,7 @@
     truthy/1, add/2, merge/2, lt/2, le/2, gt/2, ge/2,
     mod/2, floordiv/2, pow/2,
     not_/1,
-    iter/1, map/2, reduce/2, reduce/3, range/3, zip/1, enumerate/2, join/2,
+    iter/1, map/2, filter/2, reduce/2, reduce/3, range/3, zip/1, enumerate/2, join/2,
     at/2, slice/4, length/1, contains/2, count/2,
     method/3,
     spawn_eel/1, spawn_link_eel/1, spawn_monitor_eel/1,
@@ -178,6 +178,17 @@ enum_([X | Xs], Index, Acc) -> enum_(Xs, Index + 1, [{Index, X} | Acc]).
 map(Fun, Coll) ->
     require_fun(map, Fun, 1),
     lists:map(Fun, map_items(map, Coll)).
+
+%% `filter(F, XS)` is Python's `list(filter(F, XS))` over the same iterables as
+%% `map`, with Python truthiness for both F's result and the `F = nil` form.
+filter(Fun, Coll) ->
+    Items = map_items(filter, Coll),
+    case Fun of
+        nil -> lists:filter(fun truthy/1, Items);
+        _ ->
+            require_fun(filter, Fun, 1),
+            lists:filter(fun(X) -> truthy(Fun(X)) end, Items)
+    end.
 
 reduce(Fun, Coll) ->
     require_fun(reduce, Fun, 2),
@@ -352,9 +363,6 @@ method(count, Recv, [Value]) when is_list(Recv); is_tuple(Recv) ->
 method(join, Recv, [Arg]) when is_binary(Recv) -> join(Recv, Arg);
 
 %% lists
-method(filter, Recv, [Fun]) when is_list(Recv) ->
-    require_fun(filter, Fun, 1),
-    lists:filter(fun(X) -> truthy(Fun(X)) end, Recv);
 method(sort, Recv, []) when is_list(Recv) ->
     sort_list(Recv, fun(X) -> X end, asc);
 method(sort, Recv, [Key]) when is_list(Recv) ->

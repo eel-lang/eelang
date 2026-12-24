@@ -45,7 +45,7 @@ _STR_METHODS = {
     ("to_atom", 0),
 }
 _LIST_METHODS = {
-    ("count", 1), ("filter", 1),
+    ("count", 1),
     ("sort", 0), ("sort", 1), ("sort_desc", 0), ("sort_desc", 1),
     ("reverse", 0), ("index", 1), ("flatten", 0), ("unique", 0),
 }
@@ -1585,6 +1585,11 @@ class Analyzer:
             if arity != 2:
                 raise EelError(
                     f"map takes exactly two arguments, got {arity}", line
+                )
+        elif name == "filter":
+            if arity != 2:
+                raise EelError(
+                    f"filter takes exactly two arguments, got {arity}", line
                 )
         elif name == "reduce":
             if arity not in (2, 3):

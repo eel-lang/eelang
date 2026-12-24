@@ -47,10 +47,10 @@ class EelCompletionTest : BasePlatformTestCase() {
     /** The whole Python namespace — builtins, exceptions, typing and stdlib — never leaks into eel. */
     fun test_no_python_builtin_or_exception_leaks() {
         val pythonOnly = listOf(
-            // builtins (except those eel provides itself: print, repr, zip, enumerate, range, len, map, reduce)
+            // builtins (except those eel provides itself: print, repr, zip, enumerate, range, len, map, filter, reduce)
             "abs", "all", "any", "ascii", "bin", "breakpoint", "bytearray", "bytes",
             "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
-            "divmod", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+            "divmod", "eval", "exec", "float", "format", "frozenset", "getattr",
             "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
             "issubclass", "iter", "list", "locals", "max", "memoryview", "min", "next",
             "object", "oct", "open", "ord", "pow", "property", "reversed", "round",
@@ -76,7 +76,7 @@ class EelCompletionTest : BasePlatformTestCase() {
     fun test_all_eel_builtins_complete() {
         val names = complete("def f(xs):\n    <caret>", "builtins.eel")
         for (builtin in listOf(
-            "print", "repr", "zip", "enumerate", "range", "len", "map", "reduce",
+            "print", "repr", "zip", "enumerate", "range", "len", "map", "filter", "reduce",
             "send", "self", "spawn", "spawn_link", "spawn_monitor", "whereis", "exit",
             "sleep", "app", "apps", "bool",
         )) {

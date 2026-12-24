@@ -5,6 +5,7 @@
     "bool",
     "enumerate",
     "exit",
+    "filter",
     "len",
     "map",
     "print",
@@ -99,10 +100,6 @@
     ],
     [
       "exit",
-      1
-    ],
-    [
-      "filter",
       1
     ],
     [
