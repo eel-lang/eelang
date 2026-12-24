@@ -269,6 +269,20 @@ except BadIndex <span class="k">as</span> e:
             <pre>&#x27;Hello, Jupyter&#x27;</pre>
           </div>
         </div>
+        <div class="jp-cell">
+          <div class="jp-input">
+            <span class="jp-in" aria-hidden="true">In [6]</span>
+            <pre><span class="k">match</span> (Ok, <span class="s">&quot;pong&quot;</span>):
+    <span class="k">case</span> (Ok, msg):
+        f<span class="s">&quot;{Ok}: {msg}&quot;</span>
+    <span class="k">case</span> Error:
+        <span class="s">&quot;unexpected&quot;</span></pre>
+          </div>
+          <div class="jp-output">
+            <span class="jp-out" aria-hidden="true">Out[6]</span>
+            <pre>&#x27;Ok: pong&#x27;</pre>
+          </div>
+        </div>
         </div>
         <p class="jp-caption">Cells that only define names stay quiet; <code>_2</code> recalls what the second run produced.</p>
       </div>

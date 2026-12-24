@@ -177,6 +177,14 @@ except BadIndex as e:
 ---
 _2
 => 'Hello, Jupyter'
+
+---
+match (Ok, "pong"):
+    case (Ok, msg):
+        f"{Ok}: {msg}"
+    case Error:
+        "unexpected"
+=> 'Ok: pong'
 ```
 
 _Cells that only define names stay quiet; `_2` recalls what the second run produced._
