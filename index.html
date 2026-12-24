@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#ffffff">
-<title>Eel — a non-strict subset of Python on the BEAM</title>
-<meta name="description" content="Eel is a non-strict subset of Python running with Erlang semantics on BEAM — single-binding names, pattern matching, processes, slices, f-strings, a Jupyter kernel and PyCharm tooling.">
+<title>Eel — simplified Python on the BEAM</title>
+<meta name="description" content="Eel is simplified Python running with Erlang semantics on BEAM — single-binding names, pattern matching, processes, slices, f-strings, a Jupyter kernel and PyCharm tooling.">
 <link rel="icon" href="assets/eel.png" type="image/png">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -34,10 +34,10 @@
   <!-- HERO -->
   <section class="hero">
     <div class="hero-left">
-      <h1>A <span class="muted">non-strict</span> subset of Python on the <span class="muted">BEAM</span>.</h1>
+      <h1>Simplified Python on the <span class="muted">BEAM</span></h1>
       <p class="hero-sub">Use Python&#x27;s grammar for functions, patterns, comprehensions, slices and f-strings, then let Erlang semantics run the program. Names bind once, <code>=</code> matches patterns, capitalized words are atoms, and processes communicate by message.</p>
 
-<a class="after-link" href="#stdlib">Browse the method catalog →</a>
+<a class="after-link" href="https://github.com/eel-lang/eelang">Browse the repository</a>
 
     </div>
 
@@ -103,53 +103,41 @@
   <!-- TRAITS -->
   <section id="traits">
     <div class="big-head">
-      <h2>Python-shaped syntax, <span class="muted">Erlang rules</span></h2>
-      <p>Eel borrows Python&#x27;s notation and lets BEAM decide how code behaves. Six choices shape everything you write in it.</p>
+      <h2>Python syntax, <span class="muted">Erlang rules</span></h2>
+      <p>Eel borrows Python&#x27;s notation and lets BEAM decide how code behaves.</p>
     </div>
 
     <div class="squares">
       <article class="square">
         <span class="idx">01</span>
-        <h3>A non-strict subset, openly scoped</h3>
-        <p class="sub">Python notation, Erlang bindings</p>
-        <p class="desc">Functions, lambdas, comprehensions, slices and f-strings look familiar, and <code>//</code>, <code>%</code> and <code>**</code> follow Python arithmetic rules. The non-strict side is explicit too: <code>=</code> matches a pattern, each name binds once per execution path, and a word like <code>Ok</code> is an atom rather than a variable. Annotations such as <code>x: int = 1</code> parse cleanly and are dropped by the compiler, so static typing never blocks a run.</p>
+        <h3>Great IDE support</h3>
+        <p class="sub">PyCharm, first-class</p>
+        <p class="desc">The PyCharm plugin brings Eel&#x27;s rules into <code>.eel</code> files and notebooks: diagnostics, completion, arity and method checks, value hints and cell debugging.</p>
       </article>
       <article class="square">
         <span class="idx">02</span>
-        <h3>Patterns, guards and honest failures</h3>
-        <p class="sub">match tightly, fail loudly</p>
-        <p class="desc"><code>match/case</code> takes apart tuples, lists with a <code>*tail</code>, map patterns and type patterns like <code>int()</code> or <code>str()</code>, with <code>|</code> alternatives and Erlang-style guards. Even a single branch is valid — a miss raises <code>case_clause</code> instead of quietly continuing. <code>try/except</code> catches Erlang error reasons by names such as <code>BadIndex</code> and <code>Badarith</code>, with <code>else</code> and <code>finally</code> alongside.</p>
+        <h3>Great stdlib</h3>
+        <p class="sub">OOP style, batteries included</p>
+        <p class="desc">Strings, lists, tuples, maps, processes and OTP applications come with convenient methods that return fresh values instead of mutating the receiver.</p>
       </article>
       <article class="square">
         <span class="idx">03</span>
-        <h3>Processes and OTP built into the grammar</h3>
-        <p class="sub">mailboxes, links and timeouts</p>
-        <p class="desc"><code>spawn</code>, <code>spawn_link</code> and <code>spawn_monitor</code> start BEAM processes, and <code>send(p, msg)</code> or <code>p.send(msg)</code> posts a term to a mailbox. <code>match receive():</code> selects messages by shape and accepts a final <code>case Timeout(ms):</code> branch. Pid methods inspect links, monitors and process state, <code>app(Name)</code> handles an OTP application&#x27;s configuration and lifecycle, and <code>apps()</code> lists running applications.</p>
+        <h3>Optional static typing</h3>
+        <p class="sub">never mandatory</p>
+        <p class="desc">Annotations like <code>x: int = 1</code> make code clearer and help tooling, but the compiler drops them — static typing never blocks a run.</p>
       </article>
       <article class="square">
         <span class="idx">04</span>
-        <h3>A closed catalog of methods</h3>
-        <p class="sub">known names, checked arities</p>
-        <p class="desc">There are no user-defined classes or custom methods. Strings, lists, tuples and maps share a fixed method vocabulary that returns fresh values without changing the receiver; process and application handles add actions like <code>send_after</code> and <code>ensure_started</code>. Unknown method names and wrong arities fail at compile time, while calling a known method on the wrong kind of value raises <code>bad_receiver</code> at runtime.</p>
-      </article>
-      <article class="square">
-        <span class="idx">05</span>
-        <h3>Flat modules and explicit arity</h3>
-        <p class="sub">CapWords modules and funs with /N</p>
-        <p class="desc">Files live flat in <code>src/</code> with names like <code>http_server.eel</code> and are addressed in code as <code>HttpServer</code>. Plain <code>import X</code> and dotted module paths are not part of the language; call <code>Lists.map(f, xs)</code> directly or write <code>from Lists import map</code>. Top-level functions overload by arity and export automatically, decorators work on module-level and local functions, and a function value always carries its arity: <code>f/2</code> or <code>Lists.map/2</code>.</p>
-      </article>
-      <article class="square">
-        <span class="idx">06</span>
-        <h3>PyCharm and notebook tooling</h3>
-        <p class="sub">the editor knows Eel&#x27;s rules</p>
-        <p class="desc">The PyCharm plugin builds on the Python plugin and applies Eel&#x27;s model to <code>.eel</code> files and Eel-kernel notebooks: language-specific diagnostics, Eel-only name completion, arity and method checks, and hover or <code>Ctrl+Q</code> value hints backed by a cell&#x27;s last successful run. Cell debugging connects PyCharm&#x27;s Jupyter debugger to <code>edb</code> on Erlang/OTP 29 or newer.</p>
+        <h3>Python-friendly</h3>
+        <p class="sub">Python + Erlang distribution</p>
+        <p class="desc">The target platform is a distribution combining Python and Erlang, bringing the CPython and BEAM ecosystems closer — like <a href="https://hornbeam.dev">Hornbeam</a>.</p>
       </article>
     </div>
   </section>
   <!-- STANDARD LIBRARY -->
   <section class="stdlib" id="stdlib">
     <div class="std-head">
-      <h2>Methods from a <span class="muted">closed catalog</span></h2>
+      <h2>Stdlib, <span class="muted">OOP style</span></h2>
       <p class="std-note">Data methods below never change their receiver, and every method name and arity is checked against a fixed whitelist. To transform a collection, use the <code>map(f, xs)</code> or <code>reduce(f, xs, initial)</code> functions — they take lists, tuples, strings (iterated by Unicode codepoint) and map keys — or write a comprehension. Pid and application handles are the intentional exception to purity: they inspect or act on live runtime entities.</p>
     </div>
 

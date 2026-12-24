@@ -1,6 +1,6 @@
 ---
-title: Eel — a non-strict subset of Python on the BEAM
-description: Eel is a non-strict subset of Python running with Erlang semantics on BEAM — single-binding names, pattern matching, processes, slices, f-strings, a Jupyter kernel and PyCharm tooling.
+title: Eel — simplified Python on the BEAM
+description: Eel is simplified Python running with Erlang semantics on BEAM — single-binding names, pattern matching, processes, slices, f-strings, a Jupyter kernel and PyCharm tooling.
 brand: Eel
 status: Early alpha
 github: https://github.com/eel-lang/eelang
@@ -19,11 +19,11 @@ footer: Eel · Python-shaped syntax, Erlang behaviour.
   - In the Jupyter section, a ```notebook block splits cells on `---` and marks output with `=>`.
 -->
 
-# A _non-strict_ subset of Python on the _BEAM_.
+# Simplified Python on the _BEAM_
 
 Use Python's grammar for functions, patterns, comprehensions, slices and f-strings, then let Erlang semantics run the program. Names bind once, `=` matches patterns, capitalized words are atoms, and processes communicate by message.
 
-[Browse the method catalog →](#stdlib)
+[Browse the repository](https://github.com/eel-lang/eelang)
 
 ### fib.eel
 _Two arities under one name · guarded recursion that returns 55 for input 10_
@@ -81,41 +81,31 @@ def demo():
     (describe([1, 2, 3, 4]), describe({"tag": Ok}))
 ```
 
-## Python-shaped syntax, _Erlang rules_
+## Python syntax, _Erlang rules_
 
-Eel borrows Python's notation and lets BEAM decide how code behaves. Six choices shape everything you write in it.
+Eel borrows Python's notation and lets BEAM decide how code behaves.
 
-### 01 · A non-strict subset, openly scoped
-_Python notation, Erlang bindings_
+### 01 · Great IDE support
+_PyCharm, first-class_
 
-Functions, lambdas, comprehensions, slices and f-strings look familiar, and `//`, `%` and `**` follow Python arithmetic rules. The non-strict side is explicit too: `=` matches a pattern, each name binds once per execution path, and a word like `Ok` is an atom rather than a variable. Annotations such as `x: int = 1` parse cleanly and are dropped by the compiler, so static typing never blocks a run.
+The PyCharm plugin brings Eel's rules into `.eel` files and notebooks: diagnostics, completion, arity and method checks, value hints and cell debugging.
 
-### 02 · Patterns, guards and honest failures
-_match tightly, fail loudly_
+### 02 · Great stdlib
+_OOP style, batteries included_
 
-`match/case` takes apart tuples, lists with a `*tail`, map patterns and type patterns like `int()` or `str()`, with `|` alternatives and Erlang-style guards. Even a single branch is valid — a miss raises `case_clause` instead of quietly continuing. `try/except` catches Erlang error reasons by names such as `BadIndex` and `Badarith`, with `else` and `finally` alongside.
+Strings, lists, tuples, maps, processes and OTP applications come with convenient methods that return fresh values instead of mutating the receiver.
 
-### 03 · Processes and OTP built into the grammar
-_mailboxes, links and timeouts_
+### 03 · Optional static typing
+_never mandatory_
 
-`spawn`, `spawn_link` and `spawn_monitor` start BEAM processes, and `send(p, msg)` or `p.send(msg)` posts a term to a mailbox. `match receive():` selects messages by shape and accepts a final `case Timeout(ms):` branch. Pid methods inspect links, monitors and process state, `app(Name)` handles an OTP application's configuration and lifecycle, and `apps()` lists running applications.
+Annotations like `x: int = 1` make code clearer and help tooling, but the compiler drops them — static typing never blocks a run.
 
-### 04 · A closed catalog of methods
-_known names, checked arities_
+### 04 · Python-friendly
+_Python + Erlang distribution_
 
-There are no user-defined classes or custom methods. Strings, lists, tuples and maps share a fixed method vocabulary that returns fresh values without changing the receiver; process and application handles add actions like `send_after` and `ensure_started`. Unknown method names and wrong arities fail at compile time, while calling a known method on the wrong kind of value raises `bad_receiver` at runtime.
+The target platform is a distribution combining Python and Erlang, bringing the CPython and BEAM ecosystems closer — like [Hornbeam](https://hornbeam.dev).
 
-### 05 · Flat modules and explicit arity
-_CapWords modules and funs with /N_
-
-Files live flat in `src/` with names like `http_server.eel` and are addressed in code as `HttpServer`. Plain `import X` and dotted module paths are not part of the language; call `Lists.map(f, xs)` directly or write `from Lists import map`. Top-level functions overload by arity and export automatically, decorators work on module-level and local functions, and a function value always carries its arity: `f/2` or `Lists.map/2`.
-
-### 06 · PyCharm and notebook tooling
-_the editor knows Eel's rules_
-
-The PyCharm plugin builds on the Python plugin and applies Eel's model to `.eel` files and Eel-kernel notebooks: language-specific diagnostics, Eel-only name completion, arity and method checks, and hover or `Ctrl+Q` value hints backed by a cell's last successful run. Cell debugging connects PyCharm's Jupyter debugger to `edb` on Erlang/OTP 29 or newer.
-
-## Methods from a _closed catalog_
+## Stdlib, _OOP style_
 
 Data methods below never change their receiver, and every method name and arity is checked against a fixed whitelist. To transform a collection, use the `map(f, xs)` or `reduce(f, xs, initial)` functions — they take lists, tuples, strings (iterated by Unicode codepoint) and map keys — or write a comprehension. Pid and application handles are the intentional exception to purity: they inspect or act on live runtime entities.
 
