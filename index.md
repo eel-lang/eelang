@@ -151,7 +151,7 @@ Data methods below never change their receiver, and every method name and arity 
 - `app(Kernel).get_deps()` — lists the dependencies declared in the application's `applications` entry
 - `app(Kernel).ensure_started()` — starts the application together with its dependencies when needed
 
-## Jupyter notebooks, _compiled to BEAM_
+## Jupyter notebooks _first-class_
 
 The kernel compiles cells with the same compiler used for `.eel` projects and evaluates them in one persistent Erlang session. Values come back formatted in Python style — quoted strings, capitalized atom names, parentheses for tuples — even though execution runs entirely on BEAM.
 
