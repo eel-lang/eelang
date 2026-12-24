@@ -30,7 +30,7 @@ SOURCE = ROOT / "index.md"
 TARGET = ROOT / "index.html"
 
 SECTION_IDS = {"traits": "traits", "stdlib": "stdlib", "jupyter": "jupyter"}
-FOOTER_LABELS = {"traits": "Traits", "stdlib": "Stdlib", "jupyter": "Jupyter"}
+FOOTER_LABELS = {"traits": "Why Eel", "stdlib": "Methods", "jupyter": "Notebooks"}
 
 PY_KEYWORDS = (
     "def|match|case|class|for|in|from|import|as|lambda|return|not|and|or|if|else|"
@@ -260,7 +260,7 @@ def render_hero(hero, meta) -> str:
 
     <div class="hero-right">
       <div class="viewer" data-tabs>
-        <div class="viewer-tabs" role="tablist" aria-label="Eel examples">
+        <div class="viewer-tabs" role="tablist" aria-label="Sample Eel programs">
           {"\n          ".join(tabs)}
         </div>
         <div class="viewer-body">
@@ -427,10 +427,10 @@ def render_notebook(code: str) -> str:
           </div>{output_html}
         </div>"""
         )
-    return f"""        <div class="jp-window" role="group" aria-label="Example Eel notebook">
+    return f"""        <div class="jp-window" role="group" aria-label="Notebook session preview">
           <div class="jp-bar">
             <span class="jp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="jp-file">session.ipynb</span>
+            <span class="jp-file">playground.ipynb</span>
             <span class="jp-kernel">Eel kernel</span>
           </div>
 {chr(10).join(rendered)}
@@ -597,9 +597,9 @@ GITHUB_PATH = (
 
 
 def main() -> None:
-    meta, blocks = read_source(SOURCE.read_text())
+    meta, blocks = read_source(SOURCE.read_text(encoding="utf-8"))
     hero, sections = group_sections(blocks)
-    TARGET.write_text(render(meta, hero, sections))
+    TARGET.write_text(render(meta, hero, sections), encoding="utf-8", newline="\n")
     print(f"wrote {TARGET.relative_to(ROOT)} ({TARGET.stat().st_size} bytes)")
 
 

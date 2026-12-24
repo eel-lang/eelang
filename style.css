@@ -276,6 +276,7 @@ footer nav a:hover{color:var(--pink-strong)}
   .std-head{padding:32px 24px 22px;align-items:flex-start}
   .std-grid{grid-template-columns:1fr}
   .std-block{border-right:0}
+  .std-block:nth-last-child(-n+3){border-bottom:1px solid var(--line)}
   .std-block:last-child{border-bottom:0}
   .jp{grid-template-columns:1fr}
   .jp-demo{padding:24px;border-right:0;border-bottom:1px solid var(--line);align-items:center}
