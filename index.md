@@ -105,7 +105,7 @@ _Python + Erlang distribution_
 
 The target platform is a distribution combining Python and Erlang, bringing the CPython and BEAM ecosystems closer — like [Hornbeam](https://hornbeam.dev).
 
-## Python-like stdlib _(OOP-style)_
+## _Python-like_ stdlib
 
 Data methods below never change their receiver, and every method name and arity is checked against a fixed whitelist. To transform a collection, use the `map(f, xs)` or `reduce(f, xs, initial)` functions — they take lists, tuples, strings (iterated by Unicode codepoint) and map keys — or write a comprehension. Pid and application handles are the intentional exception to purity: they inspect or act on live runtime entities.
 
