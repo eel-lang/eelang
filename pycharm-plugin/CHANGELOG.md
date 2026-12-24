@@ -15,6 +15,7 @@
 - stdlib method whitelist with arity checks; unknown methods are errors
 - completion offers only eel's own names; the `repr/1` builtin is completed and its arity is checked like the compiler's; the Python inspections are told what eel means
 - Jupyter notebooks run by the eel kernel are eel too; a notebook of another kernel stays Python
+- hover and Quick Documentation (`Ctrl+Q`) in eel notebooks show the value of a top-level input, `D(C)` declaration or import alias at the cell's last successful run (input values come from that run's input snapshot), plus `_`, `__` and `_<n>` previous results
 
 ### Fixed
 

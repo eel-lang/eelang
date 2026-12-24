@@ -2,7 +2,7 @@
 
 Статус: draft, 2026-12-24 (ревизия модели владения имён ноутбука: ячейка-владелец может переприсваивать и изменять свою запись в любой момент независимо от `last`; уникальность владельца имени сохраняется).
 
-Документ состоит из двух частей: §1–§12 — язык, компилятор и CLI; §13–§26 —
+Документ состоит из двух частей: §1–§12 — язык, компилятор и CLI; §13–§27 —
 ячейки ноутбука и сессия ядра. Оба раздела вместе являются нормативной спецификацией;
 описание отличий от Python дано исчерпывающе в §11.1.
 
@@ -27,7 +27,7 @@ BEAM. Eel **не является подмножеством Python** и не о
   (§8 — план);
 - `eel run`, `eel shell`, `eel run-notebook` — команды запуска (§7);
 - ячейки ноутбука, Jupyter-ядро, Debug Cell и PyCharm-плагин — часть продукта,
-  модель ячеек определена в части II (§13–§26).
+  модель ячеек определена в части II (§13–§27).
 
 Компилятор работает без отдельного IR: `ast.parse` Python AST → проверки и
 scope-анализ → Erlang abstract forms → `compile:forms`. Пакет на PyPI называется
@@ -155,7 +155,7 @@ scope-анализ → Erlang abstract forms → `compile:forms`. Пакет н�
 ### 1.3. Ячейки ноутбука
 
 Нормативная семантика ячеек, владения именами, ядра и синхронизации с `.ipynb` —
-в части II (§13–§26).
+в части II (§13–§27).
 
 ## 2. Кортежи, списки, паттерны
 
@@ -1125,28 +1125,60 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `RpcError` (для `ErlangRepl` — фатальная ошибка сессии по §15.3, для
     stateless `CompilerProcess` — перезапуск хелпера при следующем вызове).
 - Сигнатуры методов `ErlangRepl` в Python фиксируются однозначно:
-  - `eval_cell(forms, removals=(), commit=True) -> tuple[str, str, str]` —
-    основной метод выполнения ячейки: возвращает тройку `(status, printed,
+  - `eval_cell(forms, removals=(), commit=True, *, cell_id=None) -> tuple[str, str, str]` —
+    основной метод выполнения ячейки: возвращает прежнюю тройку `(status, printed,
     value_text)`. `status` — `"ok"` или `"error"`; `printed` — `str` захваченного
     вывода ячейки (UTF-8 текст `Printed` из ответа, с нормализацией `\r\n` → `\n`
     уже в `Runner` или здесь); `value_text` для `"ok"` — `str` `repr` значения
     ячейки (`Payload.decode("utf-8")`), для `"error"` — текст причины без
     префикса `eel runtime error:` (например `"{error,badmatch} (line 3)"` или
     `"interrupted"`). Внутри вызывает запрос `{ReqId, cell, CellsDir, Forms,
-    Removals, Commit}` (`CellsDir` — Python `str` пути рабочего каталога ячеек
-    `ErlangRepl` `self._cells_dir`, в ETF кодируется как charlist; `Removals` —
-    список `Atom(variable_name(name))` для имён из `removals`, `Commit` — атом
-    `true`/`false`, т.е. `Atom("true")`/`Atom("false")`);
-  - `compile_cell(forms, cells_dir, removals=(), commit=True) -> tuple[int, str, str]`
-    — для Debug Cell: отправляет `{ReqId, compile_cell, CellsDir, Forms,
-    Removals, Commit}`, при `ok` декодирует `Payload` кортеж
-    `(SlotIndex, SourcePathBinary, ModAtom)` и возвращает тройку
+    Removals, Commit}` (прежний 6-элементный кадр, если `cell_id` не задан или
+    `""`) или расширенный 7-элементный `{ReqId, cell, CellsDir, Forms, Removals,
+    Commit, CellIdBin}` (при непустой строке `cell_id` — опциональный keyword-only
+    параметр; `CellIdBin` — Python `bytes` UTF-8 кодировки `cell_id`, в ETF
+    кодируется бинарником, на стороне Erlang `is_binary(CellIdBin)`). `CellsDir` —
+    Python `str` пути рабочего каталога ячеек `ErlangRepl` `self._cells_dir`
+    (charlist в ETF); `Removals` — список `Atom(variable_name(name))` для имён из
+    `removals`; `Commit` — атом `true`/`false`, т.е. `Atom("true")`/`Atom("false")`.
+    Все прежние вызовы с 1–3 позиционными аргументами работают без изменений;
+  - `compile_cell(forms, cells_dir, removals=(), commit=True, *, cell_id=None)
+    -> tuple[int, str, str]` — для Debug Cell: отправляет
+    `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}` (6 элементов при
+    отсутствии/пустом `cell_id`) или `{ReqId, compile_cell, CellsDir, Forms,
+    Removals, Commit, CellIdBin}` (7 элементов при непустом `cell_id`, `CellIdBin`
+    — Python `bytes` UTF-8, keyword-only аргумент), при `ok` декодирует `Payload`
+    кортеж `(SlotIndex, SourcePathBinary, ModAtom)` и возвращает прежнюю тройку
     `(int(SlotIndex), SourcePathBinary.decode("utf-8"), str(ModAtom))`. При
     `error` поднимает `EelError` с декодированным текстом ошибки (`Runner` ловит
-    её и возвращает `("error", "", текст)` без фиксации модели);
+    её и возвращает `("error", "", текст)` без фиксации модели и снимка);
   - `run_cell(slot_index) -> tuple[str, str, str]` — отправляет
     `{ReqId, run_cell, SlotIndex}` и возвращает ту же тройку `(status, printed,
-    value_text)`, что `eval_cell`;
+    value_text)`, что `eval_cell` (`cell_id` цели уже хранится в записи слота
+    `Slots[SlotIndex]` — §27.2, поэтому кадр `run_cell` не меняется);
+  - `inspect_values(cell_id, snap_names=(), live_names=()) -> tuple[dict[str, str], dict[str, str]]` —
+    **только чтение для подсказок §27** (не исполнение ячейки: worker не
+    запускается, `Bindings` и `snapshots` не меняются). `cell_id` — `str | None`
+    (`None` или `""`, если снимок не запрашивается); `snap_names` — список строк
+    имён Erlang-атомов для чтения **только** из map снимка
+    `snapshots[CellIdBin]`; `live_names` — список строк имён Erlang-атомов для
+    чтения **только** из живых `Bindings`. Метод вызывает `self._rpc` с хвостом
+    кадра `(Atom("inspect_cell"), CellIdBin, [Atom(a) for a in snap_names],
+    [Atom(a) for a in live_names])` (`_rpc` сам ставит `ReqId` первым элементом
+    на проводе, поэтому полный кадр — `{ReqId, inspect_cell, CellIdBin, SnapNames,
+    LiveNames}`; `CellIdBin` — Python `bytes` UTF-8 кодировки `cell_id` или
+    `bytes()` при `None`/`""` — всегда ETF binary; на проводе `SnapNames` и
+    `LiveNames` — списки атомов) и **`timeout=None`** (без дедлайна):
+    `FrameClient.request` (`eel/rpc.py:229-233`) при истечении любого конечного
+    `timeout` вызывает `_mark_closed(..., kill=True)` и **убивает процесс REPL
+    вместе с рантаймом**, а таймаут подсказки, убивающий ядро, запрещён. При
+    `Status == Atom("ok")` `Payload` — кортеж `{SnapPairs, LivePairs}` двух
+    списков кортежей `{NameAtom, ReprBinary}`; метод возвращает пару словарей
+    `({str(k): bytes(v).decode("utf-8") for k, v in snap_pairs},
+    {str(k): bytes(v).decode("utf-8") for k, v in live_pairs})`. При ином
+    `Status` бросается `RuntimeError(self._decode_text(payload))`; при обрыве
+    канала/закрытом процессе `_rpc` сам бросает `RuntimeError` (`repl.py:140-147`).
+    Безопасность ожидания без дедлайна и перехват исключений — по §27.3.6.
   - `eval_forms(forms) -> tuple[str, str]` — совместимая обёртка над
     `eval_cell(forms, (), True)` для вызовов вне модели ноутбука (`shell` и
     существующие тесты наподобие `repl_has_binding`, которые распаковывают
@@ -1159,8 +1191,9 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
   - `interrupt() -> None` — без параметра `drain`, неблокирующе передаёт запрос
     прерывания в механизм исходящих кадров (fire-and-forget, §7.1), не делает
     `readline()`.
-  `Runner` и его `_eval` используют исключительно `eval_cell`/`compile_cell`/
-  `run_cell` (возвращающие тройку или путь слота) и **никогда** не перехватывают
+  `Runner` для выполнения ячеек (его `_eval` и вызовы запуска) использует исключительно
+  `eval_cell`/`compile_cell`/`run_cell` (возвращающие тройку или путь слота; чтение
+  подсказок идёт отдельным `inspect_values`, не запускающим worker) и **никогда** не перехватывают
   глобальный `sys.stdout` через `contextlib.redirect_stdout`. Существующий
   `Runner._eval` сохраняет свою обёртку `except KeyboardInterrupt` только как
   защиту от синхронного `KeyboardInterrupt`, брошенного прямо внутри Python-
@@ -1336,36 +1369,61 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
 вернул Python `bytes`, а не список целых кодов. Индексы слотов `SlotIndex` — целые
 числа от `0` до `K - 1` включительно.
 
-- `{ReqId, cell, CellsDir, Forms, Removals, Commit}` (`CellsDir` — charlist
-  каталога ячеек для метки `{source, ...}`; `Commit` — атом `true` или `false`;
-  `Removals` — список атомов имён Erlang-переменных вида `'X'`):
+- `{ReqId, cell, CellsDir, Forms, Removals, Commit}` или расширенный
+  `{ReqId, cell, CellsDir, Forms, Removals, Commit, CellIdBin}` (`CellsDir` —
+  charlist каталога ячеек для метки `{source, ...}`; `Commit` — атом `true` или
+  `false`; `Removals` — список атомов имён Erlang-переменных вида `'X'`; в
+  6-элементной форме `CellIdBin` считается `<<>>`, в 7-элементной обязан быть
+  бинарником `is_binary(CellIdBin)` — иначе сразу `error` с текстом
+  `bad request` и `<<>>` без запуска worker'а и без изменения `Bindings` и
+  `Snapshots`):
   - в session (до перехода в `busy`) компилирует `Forms` (форма вызова функции,
     как в текущем `cell_form`:
     `[{call, _, {'fun', _, {clauses, [Clause]}}, Args}]` с `Clause` →
     `run/Arity` модуля слота) в свободный слот пула (§21) и загружает в VM
     (`code:load_binary`); при ошибке компиляции/загрузки или исчерпании пула
     сразу отвечает `error` с текстом причины и `<<>>` в `Printed` (worker и
-    `Collector` в этом случае не создаются, `Bindings` не меняются);
+    `Collector` в этом случае не создаются, `Bindings` и `Snapshots` не меняются);
   - иначе запускает worker с новым `Collector` и переходит в `busy`; worker
     вычисляет значения аргументов `Args` на слепке `Bindings`, переданном ему
     при старте (`arg_value` через `erl_eval:expr` с текущими `Bindings`), и
     исполняет `Mod:run(ArgValues...)` с `group_leader = Collector`;
-  - при успешном результате `{eel_cell, Value, Pairs}`: если `Commit == true`,
-    session атомарно обновляет свои `Bindings` одним шагом **до** отправки ответа:
-    удаляет все привязки с именами из `Removals` (`erl_eval:del_binding`) и
-    добавляет/заменяет привязки из `Pairs` (`erl_eval:add_binding`); если
-    `Commit == false` — `Bindings` не меняется вообще (используется для служебных
-    silent-вызовов и `user_expressions`);
+  - `cell_worker` разбирает результат `Mod:run(...)` и приводит успешный кортеж к
+    единому внутреннему виду: `{eel_cell, Value, Pairs}` (3-элементный) →
+    `{ok_value, Value, Pairs, []}`, а `{eel_cell, Value, Pairs, InputPairs}`
+    (4-элементный, §27.2) → `{ok_value, Value, Pairs, InputPairs}` (с проверкой
+    `is_list(Pairs)` и `is_list(InputPairs)`); сообщение worker → session
+    `{cell_done, Pid, ReqId, Result}` остаётся 4-элементным;
+  - при успешном результате `{ok_value, Value, Pairs, InputPairs}` (в общей точке
+    `finish_cell_result` — она общая и для пути `cell`, и для пути `run_cell`
+    Debug Cell): если `Commit == true`, session в одном локальном шаге **до**
+    отправки ответа вычисляет новые значения состояния: обновляет свои `Bindings`
+    (удаляет все привязки с именами из `Removals` через `erl_eval:del_binding` и
+    добавляет/заменяет привязки из `Pairs` через `erl_eval:add_binding`) и, если
+    `CellIdBin` — бинарник и `CellIdBin =/= <<>>`, полностью заменяет запись снимка
+    этой ячейки в своём поле `Snapshots` (`NewSnapshots = maps:put(CellIdBin,
+    maps:from_list(InputPairs), OldSnapshots)`, при пустом `InputPairs` —
+    пустая map `#{}`); затем вызывает `send_reply` с ответом и переходит в
+    `idle_loop` с новыми `bindings` и `snapshots` — один процесс session не
+    обрабатывает никакой следующий запрос, пока не войдёт в `idle_loop` с уже
+    обновлёнными `Bindings` и `Snapshots` (атомарность по отношению к следующим
+    запросам обеспечена порядком перехода в `idle_loop`); если `Commit == false` —
+    ни `Bindings`, ни `Snapshots` не меняются вообще (используется для служебных
+    silent-вызовов без `cellId` и `user_expressions`);
   - отвечает `{reply, ReqId, ok, ReprBinary(Value), Printed}` (или `error` с
     текстом причины и `Printed`, выведенным до точки ошибки/прерывания; `Bindings`
     при ошибке не меняются);
   - если все `K` слотов удерживаются живыми ссылками — `error` с текстом причины
     пула (нормативная фраза `code version pool exhausted`, см. §21), `Bindings`
     не меняются.
-- `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}` — для Debug Cell:
-  компилирует и загружает модуль в свободный слот пула в session (не выполняя),
-  записывает в таблицу слотов `Slots` запись с ключом `SlotIndex` и значением
-  `{Mod, Args, Removals, Commit}` (размер `Slots` по ключам ≤ `K`), отвечает при
+- `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}` или расширенный
+  `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit, CellIdBin}` — для
+  Debug Cell (в 6-элементной форме `CellIdBin = <<>>`; в 7-элементной `CellIdBin`
+  обязан быть бинарником, иначе `error` `bad request`): компилирует и загружает
+  модуль в свободный слот пула в session (не выполняя), записывает в таблицу
+  слотов `Slots` запись с ключом `SlotIndex` и значением `{Mod, Args, Removals,
+  Commit, CellIdBin}` (размер `Slots` по ключам ≤ `K` — число ключей не меняется),
+  отвечает при
   успехе `{reply, ReqId, ok, {SlotIndex, SourcePathBinary, ModAtom}, <<>>}`, где
   `SourcePath` — `filename:join(CellsDir, "eel_cell_slot_" ++
   integer_to_list(SlotIndex) ++ ".eel")`, `SourcePathBinary` =
@@ -1374,15 +1432,54 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
   компиляции или исчерпании пула отвечает `Status == error` с `Payload` =
   UTF-8 binary текста ошибки и `Extra` = `<<>>`.
 - `{ReqId, run_cell, SlotIndex}` — выполняет ранее загруженный в слот `SlotIndex`
-  модуль (запись `Slots[SlotIndex]` — `{Mod, Args, Removals, Commit}`) в новом
-  worker с новым `Collector`; `Removals` и `Commit` берутся из записи
-  `Slots[SlotIndex]` и применяются по тому же правилу только при успехе и
-  `Commit == true`; ответ — общая форма `{reply, ReqId, Status, Payload, Printed}`.
+  модуль (запись `Slots[SlotIndex]` — `{Mod, Args, Removals, Commit, CellIdBin}`)
+  в новом worker с новым `Collector`; `Removals`, `Commit` и `CellIdBin` берутся из
+  записи `Slots[SlotIndex]` (`CellIdBin` передаётся в состояние текущего запуска в
+  `St`, чтобы при успехе и `Commit == true` общий путь `finish_cell_result` обновил
+  и снимок `Snapshots[CellIdBin]` по тому же правилу §27.2, что и для `cell`) и
+  применяются по тому же правилу только при успехе и `Commit == true`; ответ —
+  общая форма `{reply, ReqId, Status, Payload, Printed}`.
   Запись в `Slots` после запуска не удаляется (число ключей ограничено `K`). При
   отсутствии `SlotIndex` в `Slots` (или `SlotIndex` вне `0..K-1`) — ответ `error`
   с понятной текстовой причиной без падения session и без изменения `Bindings`.
 - `{ReqId, pp, Form}` — возвращает `{reply, ReqId, ok, ErlangSourceBinary, <<>>}`
   (`ErlangSourceBinary` — `unicode:characters_to_binary` от текста `erl_pp:expr(Form)` (для expression-форм; при `error` — `erl_pp:form(Form)`)).
+- `{ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames}` — **только чтение для
+  подсказок §27** (единственная нормативная форма кадра этого запроса): не
+  запускает worker, не вычисляет пользовательский код, не меняет ни `Bindings`,
+  ни `snapshots`. Guard заголовка клаузы `handle_call_idle`:
+  `is_binary(CellIdBin)`, `is_list(SnapNames)`, `is_list(LiveNames)`; в начале
+  тела клаузы дополнительно проверяется `lists:all(fun is_atom/1, SnapNames)
+  andalso lists:all(fun is_atom/1, LiveNames)` — при любом несоответствии
+  ответ `{reply, ReqId, error, <<"bad request">>, <<>>}` без побочных эффектов.
+  Обрабатывается только в `idle_loop` (`handle_call_idle`); в `busy_loop` ветка
+  `receive` для `{call_req, ...}` не добавляется (при вызове из `do_inspect`
+  session всегда в `idle` по §27.3.6). `Reader` и `decode_incoming` менять не
+  требуется: общий приём `decode_incoming` уже пропускает кортеж размера `5`
+  с целым `ReqId` в позиции `1` как `{call, T}` → `{call_req, Term}`.
+  Поведение session:
+  - каждый атом `N` из `SnapNames` читается **только** из map снимка
+    `Snapshots[CellIdBin]` (`maps:get(CellIdBin, Snapshots, #{})` — если `CellIdBin`
+    отсутствует в `Snapshots` или `CellIdBin == <<>>`, снимок равен пустой map
+    `#{}`): берётся результат `maps:find(N, SnapMap)`, при `error` имя в
+    `SnapPairs` не добавляется (в живые `Bindings` не проваливается);
+  - каждый атом `N` из `LiveNames` читается **только** из живых `Bindings` через
+    `erl_eval:binding(N, St#st.bindings)` (в OTP `erl_eval.erl` `binding/2`
+    возвращает ровно `{value, Val}` или атом `unbound` — без вызова
+    `erl_eval:expr` и без изменения структуры `Bindings`); при `unbound` имя в
+    `LivePairs` не добавляется;
+  - каждое найденное значение `V` форматируется в UTF-8 бинарник `ReprBin` хелпером
+    `format_inspect_value(V)` (нормативное правило в §27.2: функции — `fun/<arity>`,
+    остальные — `eel_rt:repr` с лимитом `512` кодпоинтов и `…`); в `SnapPairs` и
+    `LivePairs` добавляются кортежи `{N, ReprBin}` в порядке исходных списков
+    `SnapNames`/`LiveNames` (при повторах атомов в запросе порядок сохраняется,
+    словарь в Python просто отображает одинаковые ключи в одно значение);
+  - отвечает `{reply, ReqId, ok, {SnapPairs, LivePairs}, <<>>}` — стандартный
+    5-элементный кадр ответа §7.1 (`Status == ok`, `Payload` — 2-элементный
+    кортеж двух списков пар `{Atom, Binary}`, пятое поле `Extra` = `<<>>`), поэтому
+    общий инвариант кадров §7.1 и разбор ответов по `ReqId` в `FrameClient` не
+    меняются. `list_to_atom` на этом пути не вызывается никогда — используются
+    только переданные клиентом атомы и бинарник `CellIdBin`.
 
 Ошибка выполнения ячейки (`catch Class:Reason:Stack` в worker'е): worker ловит и
 сохраняет класс, причину и стек. Формирование текста `Payload` при `error` (кроме
@@ -2141,7 +2238,7 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
 
 ## 10. Компоненты ноутбука, отладки и IDE
 
-Ядро Jupyter, модель ячеек и сессии нормируются в части II (§13–§26) и в §7/§7.1.
+Ядро Jupyter, модель ячеек и сессии нормируются в части II (§13–§27) и в §7/§7.1.
 Debug Cell и плагин PyCharm — поддерживаемые компоненты проекта с нормативными
 контрактами ниже. `edb` — внешний инструмент отладки (§10.2).
 
@@ -3120,12 +3217,17 @@ defaults/keyword-вызовы, f-string format-spec, цепочки сравне
 - В состоянии `busy` session обрабатывает завершение только сообщение
   `{cell_done, Pid, DoneReqId, Result}` с guard `Pid =:= Worker andalso
   DoneReqId =:= CellReqId` (§7.1). При успешном результате и
-  `Commit == true` session применяет к своим `Bindings` **одну локальную
-  операцию**: удаляет привязки `Removals` и добавляет/заменяет привязки `Pairs`,
-  и только **после** этого отправляет Python ответный кадр `{reply, ReqId, ok,
-  ReprBinary, PrintedBinary}`. При `Commit == false` (служебный silent без
-  `cellId`, `user_expressions`) `Bindings` вообще не меняются, но успешный
-  ответ с `ReprBinary` и `PrintedBinary` отправляется.
+  `Commit == true` session в одном локальном шаге (одним процессом session до
+  возврата в `idle_loop`, где обрабатывается любой следующий запрос) обновляет
+  свои `Bindings` (удаляет привязки `Removals` и добавляет/заменяет привязки
+  `Pairs`) и при непустом `CellIdBin` запуска заменяет снимок `Snapshots[CellIdBin]`
+  новой map входов этого запуска (§27.2); и только **после вычисления новых
+  значений состояния** отправляет Python ответный кадр `{reply, ReqId, ok,
+  ReprBinary, PrintedBinary}` (сам кадр ответа не меняется), переходя в
+  `idle_loop` с обновлёнными `Bindings` и `Snapshots`. При `Commit == false`
+  (служебный silent без `cellId`, `user_expressions`) ни `Bindings`, ни
+  `Snapshots` не меняются, но успешный ответ с `ReprBinary` и `PrintedBinary`
+  отправляется.
 - Python, получив ответ `ok` по `ReqId` (при `Commit == true`), **в том же
   потоке и синхронно, до завершения `Runner.run` / `do_execute` и до отправки
   какого-либо следующего запуска ячейки**, выполняет `self.session.commit(
@@ -3138,11 +3240,11 @@ defaults/keyword-вызовы, f-string format-spec, цепочки сравне
   никакого второго RPC к рантайму, который мог бы упасть и оставить модель и
   биндинги в разных состояниях. Отдельная команда `$drop` удаляется из словаря
   протокола `repl.escript` и `repl.py`.
-- При ошибке выполнения или прерывании `Bindings` в REPL не менялись (шаг
-  обновления `Bindings` выполняется только на ветке `ok` от текущего worker'а),
-  и Python не вызывает `session.commit` (модель `NotebookSession` тоже остаётся
-  прежней). Ответ Python в этом случае — `status == "error"`, и `last` остаётся
-  прежним.
+- При ошибке выполнения или прерывании `Bindings` и `Snapshots` в REPL не менялись
+  (шаг обновления выполняется только на ветке успешного результата от текущего
+  worker'а), и Python не вызывает `session.commit` (модель `NotebookSession` и
+  её метаданные снимков `input_snapshots` тоже остаются прежними). Ответ Python в
+  этом случае — `status == "error"`, и `last` остаётся прежним.
 - Процесс `escript` REPL существует в одном экземпляре на жизнь ядра. Если процесс
   REPL умер или канал кадров разорван: новый `Bindings` в его памяти умирает
   вместе с процессом. Ядро **не** перезапускает REPL прозрачно с сохранением
@@ -3729,12 +3831,16 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
   переприсвоения владельцем в любой ячейке (§13.1): устаревшие производные значения
   других ячеек разрешены и моделью не отслеживаются.
 - Освобождение имён при удалении ячейки из документа или правке её кода без выполнения.
-- Снимки окружения по ячейкам и история значений переменных. Хранится только
-  конечное текущее состояние живых привязок и достижимые значения; версии кода —
-  по §21. Переприсвоение заменяет единственную текущую живую привязку имени:
-  отдельных имён для прежних значений переменных (`X@1`/`X@2`) не создаётся, а
-  прежние значения существуют только в уже созданных замыканиях/процессах и в
-  результатах запусков `_<n>` (§13).
+- Снимки всего окружения по ячейкам и история значений переменных по запускам.
+  Для исполнения хранится только текущее состояние живых привязок и достижимые
+  значения; версии кода — по §21. Переприсвоение заменяет единственную текущую
+  живую привязку имени: отдельных имён для прежних значений переменных
+  (`X@1`/`X@2`) не создаётся, а прежние значения существуют только в уже созданных
+  замыканиях/процессах и в результатах запусков `_<n>` (§13). Отдельно и только
+  для подсказок при наведении (§27) допускается один перезаписываемый снимок
+  **только входных параметров последнего успешного запуска** каждой ячейки — он
+  не является снимком всего окружения, не хранит предыдущих версий и не
+  используется при исполнении ячеек.
 - Синхронизация несохранённых буферов редактора; с `cellId` выполняется код запроса,
   а множество ячеек определяет фронтенд.
 - Стабильные пользовательские номера ячеек и IPython-история `_N`/`_iN`/`_`.
@@ -3791,10 +3897,11 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
     под модель уникального владельца без freeze по `last`.
   Языковой проход (`compile`, `compile_cell_language`, `_compile_nodes`),
   `DeclarationScan`, `eel/analysis.py`, `eel/emit.py`, `eel/cell.py`,
-  `eel/kernel.py` (`Runner`), `eel/repl.py` и `eel/repl.escript` в этой фиче **не
-  меняются**: единый путь `prepare` → `compile` → `eval_cell`/`run_cell` →
-  `session.commit` уже обеспечивает нужную компиляцию и атомарную фиксацию для
-  любой цели, прошедшей новый шаг 4.
+  `eel/kernel.py` (`Runner`), `eel/repl.py` и `eel/repl.escript` в фиче
+  переприсвоения владельцем (P2) **не меняются** (их изменения для
+  hover-подсказок заданы отдельным ориентиром ниже): единый путь `prepare` →
+  `compile` → `eval_cell`/`run_cell` → `session.commit` уже обеспечивает нужную
+  компиляцию и атомарную фиксацию для любой цели, прошедшей новый шаг 4.
 - Для служебного выполнения `silent=True` без `cellId` и для вычисления выражений
   `user_expressions` не вызываются `prepare` и `commit` модели (иначе изменились
   бы `numbers`/`last`/владение — запрещено). Выделенный языковой путь компиляции
@@ -3916,6 +4023,209 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
 - Правила языка для модулей владение ячеек не меняют (но общие правила языка §1–§6
   — одноклаузный `match`, параметры, `def` в ветке, `or` по новым именам,
   итерация/`zip`, строки, литералы — действуют и в модулях, и в ячейках).
+- Ориентиры подсказок значений при наведении (нормативные контракты — §7.1, §15.3
+  и §27; §13–§26 по владению и исполнению не переписываются по смыслу):
+  - `eel/cell.py`: `cell_form(..., save_result=None, input_hint_names: list[str] | None = None)`
+    получает необязательный последний параметр `input_hint_names`. При
+    `input_hint_names is None` возвращает ровно прежний 3-элементный кортеж
+    `{eel_cell, Value, Pairs}` (все старые вызовы и `compile_expression` не
+    меняются). При переданном списке `input_hint_names` (отсортированный список
+    имён пользовательских входов) строит список форм `input_pairs` из кортежей
+    `tuple_(last_line, [atom(last_line, variable_name(name)), var(last_line, variable_name(name))])`
+    и последним элементом `wrapped` ставит
+    `tuple_(last_line, [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs), list_(last_line, input_pairs)])`
+    вместо прежнего 3-элементного — результат `{eel_cell, Value, Pairs, InputPairs}`.
+    Внешняя форма вызова `{call, _, {'fun', _, {clauses, [Clause]}}, Args}` не
+    меняется, поэтому `extract_cell_parts` в `repl.escript` работает без правок.
+  - `eel/notebook.py`:
+    - `CompiledCell.__slots__` дополняется `"input_names"`, а `__init__` — последним
+      необязательным параметром `input_names: frozenset[str] = frozenset()`
+      (`self.input_names = input_names`); прежние 5 позиционных аргументов
+      `CompiledCell(forms, only_definitions, declarations, imports, fun_arities)`
+      продолжают работать и дают `input_names == frozenset()`;
+    - в `compile_cell_language` и `_compile_nodes` добавляется keyword-only
+      параметр `capture_inputs: bool = False` (по умолчанию `False` —
+      `compile_cell` совместимости, `compile_service` и `compile_expression`
+      оставляют `False` и `input_hint_names=None`); `compile_cell_language`
+      пробрасывает `capture_inputs` в `_compile_nodes`. В `_compile_nodes` при
+      `capture_inputs=True` вычисляется `hint_input_names = sorted(name for name in
+      params if name in input_values)` (это пользовательские живые входы-значения
+      из `input_values`, упомянутые в коде и попавшие в `params`; `declarations`
+      уже исключены из `input_values`, а внутренние параметры результатов
+      `_eel_result_*` из `extra_inputs` не входят в `input_values`); при
+      `capture_inputs=False` `hint_input_names = None`. В `cell_form` передаётся
+      `input_hint_names=hint_input_names`, в `CompiledCell` — последним
+      необязательным параметром `input_names=frozenset(hint_input_names or ())`;
+    - добавляется класс `InputSnapshot` в `notebook.py` (`__slots__` или frozen
+      dataclass) с полями `source: str`, `execution_count: int`,
+      `input_names: frozenset[str]`, `declarations: frozenset[str]`,
+      `imports: dict[str, Import]` — значения словаря `imports` являются объектами
+      `Import` из `frontend.py` (`module`, `function`, `alias`), а не
+      `RuntimeBinding` и без значений переменных;
+    - в `NotebookSession.__init__` создаётся `self.input_snapshots: dict[str, InputSnapshot] = {}`;
+      `NotebookSession.compile(prepared)` передаёт в `compile_cell_language`
+      `capture_inputs=True` (сохраняя прежние `result_history=self.result_history`
+      и `save_result_count=prepared.execution_count`);
+    - в конце `NotebookSession.commit(prepared, compiled)` (вызывается из
+      `Runner.run` только после успешного `ok` фиксирующего выполнения, §15.3)
+      после обновления `self.values`/`self.imports` и `self.result_history`
+      выполняется `self.input_snapshots[origin] = InputSnapshot(source=prepared.source,
+      execution_count=prepared.execution_count, input_names=compiled.input_names,
+      declarations=frozenset(prepared.declarations),
+      imports={name: b.entry for name, b in self.imports.items()
+      if b.origin != origin and b.entry is not None})` (`origin` — локальная
+      переменная `origin = prepared.target` из начала `commit`; чужие записи в
+      `self.imports` при коммите цели не менялись, поэтому это ровно чужие живые
+      импорты, доступные компиляции запуска).
+  - `eel/repl.py`: в `eval_cell` и `compile_cell` добавляется keyword-only
+    `cell_id: str | None = None` — хвост кортежа для `_rpc` (без `ReqId`, который
+    добавляет `_rpc`/`FrameClient` сам) дополняется последним элементом
+    `cell_id.encode("utf-8")` при непустой строке `cell_id` и остаётся прежним
+    при `cell_id is None`/`""` (на проводе получается 7- или 6-элементный кадр
+    `cell` и 7- или 6-элементный `compile_cell` по §7.1; тройки возврата не
+    меняются). Добавляется `inspect_values` точно по контракту §7.1
+    (`self._rpc` с хвостом `(Atom("inspect_cell"), CellIdBin, SnapAtoms,
+    LiveAtoms)` и строго `timeout=None`, возврат пары словарей, `RuntimeError`
+    при `status != Atom("ok")`).
+  - `eel/repl.escript`:
+    - в `-record(st, {...})` добавляются поля `snapshots = #{}` и `cell_id = <<>>`
+      (для текущего запуска в `busy`); `list_to_atom` на новых ключах снимка не
+      вызывается никогда;
+    - `handle_call_idle` принимает 6- и 7-элементные кадры `cell` и `compile_cell`
+      (при 6-элементном `CellIdBin = <<>>`; при 7-элементном guard
+      `is_binary(CellIdBin)` — иначе `error` `bad request` без запуска);
+      `compile_cell` пишет в `Slots` `{Mod, Args, Removals, Commit, CellIdBin}`;
+      `run_cell` достаёт 5-элементную запись `{Mod, Args, Removals, Commit,
+      CellIdBin}` из `Slots` и передаёт `Mod, Args, Removals, Commit, CellIdBin`
+      в `start_cell_worker`; `start_cell_worker(St, CellReqId, Mod, Args,
+      Removals, Commit, CellIdBin)` кладёт в `St2` поле `cell_id = CellIdBin`;
+      оба вызова `start_cell_worker` (из `cell` и из `run_cell`) передают этот
+      дополнительный аргумент `CellIdBin` (`<<>>` для `cell` без `cell_id`); при
+      успешном `compile_cell` в `Slots` всегда пишется только 5-элементный
+      кортеж `{Mod, Args, Removals, Commit, CellIdBin}` (`<<>>` при отсутствии
+      `cell_id`); `clear_busy` сбрасывает `cell_id = <<>>` вместе с прежними
+      busy-полями (`snapshots` не трогает);
+    - `cell_worker` нормализует успешный результат `erlang:apply(Mod, run, ArgValues)`:
+      `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P, []}`;
+      `{eel_cell, V, P, InP}` при `is_list(P), is_list(InP)` → `{ok_value, V, P, InP}`;
+      иной успешный терм `Other` → `{ok_value, Other, [], []}` (соответствует
+      прежнему fallback `Other -> {ok_value, Other, []}`). Исключение по-прежнему
+      даёт `{error_value, Mod, Class, Reason, Stack}`. Сообщение worker → session
+      `{cell_done, Pid, ReqId, Result}` остаётся 4-элементным;
+    - клауза `finish_cell_result(St, {ok_value, Value, Pairs, InputPairs}, Printed)`
+      в одном `let` до `send_reply` вычисляет `NewBindings` (прежний `case
+      St#st.commit of true -> apply_bindings(Bindings, St#st.removals, Pairs);
+      false -> Bindings end`), `NewSnapshots` (`case {St#st.commit, St#st.cell_id}
+      of {true, CellIdBin} when is_binary(CellIdBin), CellIdBin =/= <<>> ->
+      maps:put(CellIdBin, maps:from_list(InputPairs), St#st.snapshots); _ ->
+      St#st.snapshots end`) и `ReprBin` (прежний `try eel_rt:repr(Value) catch
+      _:_ -> <<"undefined">> end`), затем вызывает `send_reply(St, {reply,
+      CellReqId, ok, ReprBin, Printed})` и `idle_loop((clear_busy(St))#st{bindings =
+      NewBindings, snapshots = NewSnapshots})`. Внешний кадр ответа прежний.
+      Ветки `{error_value, ...}` и нераспознанного результата вызывают
+      `idle_loop(clear_busy(St))` и `snapshots` не меняют;
+    - новая клауза `handle_call_idle(St, {ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames})
+      when is_binary(CellIdBin), is_list(SnapNames), is_list(LiveNames)` стоит
+      перед общей клаузой `handle_call_idle(St, Term)`. В начале тела проверяется
+      `lists:all(fun is_atom/1, SnapNames) andalso lists:all(fun is_atom/1, LiveNames)`:
+      при `false` отправляется `{reply, ReqId, error, <<"bad request">>, <<>>}` и
+      `idle_loop(St)`. При `true`: `SnapPairs` строится обходом `SnapNames` с
+      `maps:find(N, maps:get(CellIdBin, St#st.snapshots, #{}))` (только найденные,
+      значение форматируется `format_inspect_value(V)` в пару `{N, ReprBin}`),
+      `LivePairs` строится обходом `LiveNames` с `erl_eval:binding(N, St#st.bindings)`
+      (только `{value, V}`, значение в `{N, format_inspect_value(V)}`); ответ
+      `{reply, ReqId, ok, {SnapPairs, LivePairs}, <<>>}` отправляется через
+      `send_reply`, затем вызывается `idle_loop(St)` с **неизменным** `St`;
+    - хелпер `format_inspect_value(V)` реализует ровно правило §27.2: функции —
+      `fun/<arity>`; остальные — `eel_rt:repr` с fallback на `io_lib:format("~p", [V])`,
+      заменой кодпоинтов `10` и `13` на пару кодпоинтов `92` и `110` (обратный слэш и
+      буква `n`) и обрезкой до `511` кодпоинтов плюс `16#2026` (многоточие) при длине
+      больше `512`, результат кодируется `unicode:characters_to_binary/1`.
+  - `eel/kernel.py`:
+    - `Runner` передаёт `cell_id=prepared.target` в обычный вызов
+      `self.repl.eval_cell(compiled.forms, prepared.removals, True,
+      cell_id=prepared.target)` и в Debug-вызов `self.repl.compile_cell(...,
+      cell_id=prepared.target)`; `run_service` (`commit=False`) и
+      `eval_user_expressions` (`commit=False`) `cell_id` не передают;
+    - чистая логика подсказки вынесена в отдельную синхронную функцию (метод
+      ядра `_compute_inspect_hint(code, cursor_pos, cell_id=None) -> dict` или
+      функция в отдельном модуле `eel/hover.py`, принимающая `runner`/`session`
+      — выделение в синхронную функцию позволяет тестировать логику из `pytest`
+      напрямую и вызывать из `do_inspect`, и из `inspect_request`); она
+      использует `NotebookSession.input_snapshots`, `same_code` и
+      `ErlangRepl.inspect_values` (с `timeout=None`), ничего не мутируя в модели;
+    - в классе ядра `_kernel_class()` реализованы `async def do_inspect(self,
+      code, cursor_pos, detail_level=0, omit_sections=())` (точная сигнатура
+      `ipykernel.kernelbase.Kernel.do_inspect` — без `PendingDeprecationWarning`)
+      и `async def inspect_request(self, stream, ident, parent)` (тонкое
+      переопределение по §27.3.6: читает `metadata.cellId` из `content` и
+      вызывает общий движок с этим `cell_id`, затем делает `json_clean` и
+      `self.session.send(stream, "inspect_reply", reply_content, parent, ident)`
+      ровно как базовый `Kernel.inspect_request`);
+  - Плагин PyCharm (новые файлы в `pycharm-plugin/src/main/kotlin/eel/ide/`):
+    - `EelJupyterSessionTracker` — небольшой `jupyterRuntimeListener` в
+      `eel-jupyter.xml` (рядом с существующим `EelJupyterExecutionListener`,
+      который не меняется), реализующий публичные `suspend` default-методы
+      `JupyterExecutionListener` `sessionCreated(session)` (`sessionDeleted(session)`
+      и `sessionWillTerminate(backedFile)`) и ведущий потокобезопасную карту
+      `ConcurrentHashMap<VirtualFile, JupyterNotebookSession>` с ключом
+      `session.virtualFile.file` (`sessionDeleted` удаляет по ключу session,
+      `sessionWillTerminate` — по `backedFile.file`; при замене одного `VirtualFile`
+      новой сессией в `sessionCreated` `map[file] = session`); слушатель ничего
+      не сохраняет и не создаёт сессий. Это избавляет от вызова Kotlin `internal`
+      методов (`getSession$...`) `JupyterRuntimeService` из нашего модуля плагина;
+    - `EelInspectDocumentationProvider` — класс, реализующий публичный интерфейс
+      `com.intellij.lang.documentation.DocumentationProvider` (проверен в
+      `intellij.platform.analysis.jar`: `EP_NAME` =
+      `"com.intellij.documentationProvider"`, `generateHoverDoc` по умолчанию
+      вызывает `generateDoc` — достаточно переопределить `generateDoc`), и
+      **не содержащий Jupyter-классов в сигнатурах/полях**: он проверяет
+      контекст eel и наличие Jupyter-класса (например проверка плагина/класса
+      через `Class.forName("com.intellij.jupyter.core.jupyter.connections.execution.core.JupyterNotebookSession", false, ...)`
+      или pluginId `intellij.jupyter` + `isEel()`), и только тогда лениво вызывает
+      отдельный bridge-объект, работающий с Jupyter-классами — при отсутствии
+      `intellij.jupyter` в PyCharm Community bridge-класс не загружается JVM и
+      `NoClassDefFoundError` невозможен. Регистрация — в `plugin.xml` внутри
+      `<extensions defaultExtensionNs="com.intellij">`:
+      `<documentationProvider language="Python" implementationClass="eel.ide.EelInspectDocumentationProvider"/>`;
+    - Логика `generateDoc(element, originalElement)` внутри bridge: возвращает
+      `null`, если позиция не в eel-ноутбуке с активной сессией в карте трекера;
+      иначе находит `code` текущей ячейки и диапазон `TextRange` её начала в
+      документе, вычисляет `offsetInCode` (UTF-16 offset в Java `code`) и
+      `cursor_pos` как `code.codePointCount(0, offsetInCode)` (число Unicode
+      code points — совпадает с Python индексацией `str`), определяет `cellId`
+      из `id` этой code-ячейки модели `.ipynb` (если доступен; иначе не передаёт
+      `cellId`), строит `inspect_request` (`content` `ObjectNode`: `code`,
+      `cursor_pos`, `detail_level: 0`, `omit_sections: []`, `metadata:
+      {"cellId": ...}` при известном `cellId`) через проверенные публичные
+      классы (`JupyterMessageHeaderBuilderBase`/`JupyterMessageBuildersKt.
+      createProtocolSchema()`/`JupyterMessageBuilderBase`, тип
+      `JupyterMessageType.INSPECT_REQUEST`, канал `JupyterMessageChannel.SHELL`)
+      и отправляет `session.sendMessage(message, arrayOf(callback))` в
+      корутине с собственным `JupyterExecutionCallback` (`onInspectReply(msg)`),
+      ожидая результат с таймаутом **`0.5` с (`500` мс)** на фоновом потоке
+      (`generateDoc` при вызове на EDT `ApplicationManager.getApplication().isDispatchThread`
+      немедленно возвращает `null`, не блокируя EDT). `onInspectReply` вызывается
+      сессией по сопоставлению `msg_id` (`JupyterSessionCallbacksStorage`), плюс
+      в callback сверяется `msg.header`/`parentHeader` с `msgId` своего запроса;
+      из ответа читается `msg.getMessageContent().get("data")` → `("text/plain")`
+      (или `found == false` → `null`); при получении `text/plain` текст
+      HTML-экранируется (`&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, `"` → `&quot;`)
+      и оборачивается в `<pre>...</pre>` для корректного моноширинного вывода;
+      при таймауте/`null`/`found=false`/любой ошибке возвращает `null` (обычная
+      документация PyCharm продолжает работать);
+  - Тесты этой фичи: Python `pytest` (сценарии §26 пп. 56–65, включая прогон
+    существующих `test_rpc.py` и `test_transport.py` без изменения проверок) и
+    JUnit в плагине (`EelInspectDocumentationProviderTest.kt` — фильтрация
+    не-eel/отсутствие сессии → `null`, HTML-экранирование строк с `<`/`&`/кавычками
+    в мок-ответе `inspect_reply`, `found=false` → `null`, таймаут на молчащем
+    callback вне EDT в пределах `< 0.5 с + запаса теста`, проверка регистрации
+    `<documentationProvider language="Python">` в `plugin.xml` и отсутствие
+    `NoClassDefFoundError` при загрузке класса провайдера без Jupyter-классов в
+    classpath теста на изоляцию classloader'а или по байткоду констант-пула
+    сигнатур). После реализации — `pytest`, `./gradlew test`,
+    `./gradlew buildPlugin`, `./gradlew verifyPluginStructure` и установка
+    плагина по `AGENTS.md`.
 
 ## 26. Приёмочные сценарии
 
@@ -4443,3 +4753,989 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
       ячейке с ошибкой владения (содержащей `already defined in cell` и новый
       совет `change it in that cell or use another name`) и exit code `1`, не
       перезаписывая файл `.ipynb`.
+
+56. **Снимок входов создаётся и перезаписывается только успешным коммитом.**
+    `A` (`id="a"`) с кодом `x = 1` выполнена (`In[1]`); `B` (`id="b"`) с кодом
+    `y = x + 1` выполнена (`In[2]`). После этого в `NotebookSession.input_snapshots`
+    есть записи и для `"a"`, и для `"b"`; снимок `"b"` имеет `input_names == {"x"}`,
+    `declarations == {"y"}`, `source` = код `B` и `execution_count` = 2, а в
+    map `snapshots["b"]` REPL хранится пара `{X, 1}` (терм `1` по атому `X` —
+    проверяется чтением `inspect_values("b", ["X"], [])`, возвращающим
+    `({"X": "1"}, {})`). Изменим `B` на `y = x + 2` и выполним успешно (`In[3]`):
+    снимок `B` полностью заменён (`execution_count == 3`, `source` — новый код,
+    `input_names` по-прежнему `{"x"}`), а снимок `A` не изменился. Теперь
+    успешно выполняем `B` с новым кодом `z = 42` (`In[4]`, по правилам владения
+    независимо от `last`): снимок `B` перезаписан целиком —
+    `input_names == frozenset()` (`z = 42` не читает входов из рантайма),
+    `declarations == frozenset({"z"})`, `execution_count == 4`, а map `snapshots["b"]` в REPL
+    пуста (`{}` — ни старого `x`, ни значения `z` из экспортов там нет:
+    `inspect_values("b", ["X", "Z"], [])` возвращает `({}, {})`).
+
+57. **Снимок не меняется при ошибках и не-коммитящих запусках.** После состояния,
+    где `A` (`id="a"`) выполнила `x = 1` (`In[1]`) и `B` (`id="b"`) успешно
+    выполнила `y = x + 1` при `x = 1` (`In[2]`, снимок `B` имеет `execution_count == 2`,
+    `input_names == {"x"}`, значение входа `X` в снимке равно `"1"`), последовательно
+    запускаем `B` с кодами (между отдельными попытками допускается успешный запуск
+    другой ячейки `K`, делающей `B` не-`last` — на сохранность снимка это не влияет):
+    - синтаксическая ошибка (`y = (`);
+    - ошибка компиляции языка (`y = nosuch`);
+    - ошибка чтения старого своего объявления (`y = y + 1`);
+    - ошибка владения чужим именем (`x = 5` — `x` принадлежит `A`);
+    - ошибка времени выполнения (`y = x + 1` и следующей строкой `1 / 0`);
+    - прерывание (`match receive():` с `case 1:` → `1` и `case _:` → `0`, запуск
+      в отдельном потоке и `runner.repl.interrupt()` по образцу
+      `tests/test_kernel.py:658-685` — ответ `error` с `"interrupted"`).
+    После каждого из этих неуспешных запусков: снимок `B` в
+    `input_snapshots["b"]` и map `snapshots["b"]` в REPL равны снимку после `In[2]`
+    (`execution_count` остаётся `2`, `input_names == {"x"}`; запрос
+    `inspect_values("b", ["X"], [])` возвращает `({"X": "1"}, {})`); живая привязка `X` в `Bindings`
+    (значение `1`) и `origin("x") == "a"` тоже не изменились упавшими запусками.
+    Затем служебное выполнение `silent=True` **без `cellId`** (`run_service`)
+    кода `y = 999` с `user_expressions={"u": "x"}` — при успешном результате
+    снимки `A` и `B` в `input_snapshots` и `snapshots` не меняются, живое `y` в
+    `Bindings` не появляется (`Commit=False`), а `input_names` снимка `B`
+    по-прежнему `{"x"}`. Прямой вызов `eval_cell` с `cell_id=None`/`""` на
+    успешной форме тоже не пишет ни в какой ключ `snapshots` (`CellIdBin == <<>>`).
+
+58. **Основная ценность hover: значение входа на момент выполнения ячейки одной
+    строкой.** `A` (`id="a"`): `x = 1` выполнена (`In[1]`); `B` (`id="b"`):
+    `y = x + 1` выполнена (`In[2]`, результат `2`). Затем `A` успешно
+    переприсвоена на `x = 10` (`In[3]` — независимо от того, была `A` `last` или
+    нет, владельцу разрешено). Живое `x` в рантайме теперь `10`, живое `y`
+    осталось `2`. При вызове `do_inspect` на токен `x` в неизменённом коде `B`
+    (`code = "y = x + 1"`, `cursor_pos` внутри символов токена `x`, `cell_id`
+    передан через `inspect_request` с `metadata={"cellId": "b"}`) итоговый
+    ответ `do_inspect` равен словарю
+    `{"status": "ok", "found": True, "data": {"text/plain": "x = 1  (In [2])"}, "metadata": {}}`
+    (записанному в одну строку) — ровно одна строка со
+    значением `1` (не `10`) и без второй строки живого значения. Если затем `A`
+    ещё раз переприсвоит `x = 20`, подсказка по `x` в неизменённой `B` всё равно
+    возвращает `x = 1  (In [2])` (снимок `B` обновляется только запусками самой
+    `B`). После явного перевыполнения неизменённой `B` с новым номером `In[4]`
+    снимок `B` обновляется и подсказка возвращает `x = 10  (In [4])`. Если позже
+    владелец `A` успешно выполнит код без `x` (например `w = 0`), и живое `x`
+    будет удалено из `Bindings`, подсказка по `x` в неизменённой `B` (при
+    неизменном `code` `B` и `cell_id="b"`) всё равно показывает значение из
+    снимка входов `B` (чтение идёт из `snapshots`, не из живого `Bindings`).
+
+59. **Собственные объявления `D(C)` в подсказке читаются из живого рантайма.**
+    Ячейка `A` (`id="a"`) успешно выполняет код `x = 5` и `def g(n):` с телом
+    `return x + n` (`source` = `"x = 5\ndef g(n):\n    return x + n"`, `In[1]`,
+    в `D(A)` входят `x` и `g`). Для этого же кода без изменений (`same_code`
+    истинно, `cell_id="a"`):
+    - наведение на `x` в первой строке (`x` входит в `declarations`, не в
+      `input_names`) → `x = 5  (In [1])` — значение прочитано через `live_names`
+      из живых `Bindings` (по атому `X`);
+    - наведение на `g` в строке `def g(n):` (имя функции, не параметр `n`) →
+      `g = fun/1  (In [1])` (формат `fun/<arity>` без `#Fun<...>`);
+    - ни `x`, ни `g` не входят в `input_names` снимка `A` (`input_names` пусто),
+      и в map `snapshots["a"]` их нет (`inspect_values("a", ["X", "G"], [])`
+      возвращает `({}, {})`), но `do_inspect` находит их через `live_dict` и
+      показывает;
+    - наведение на параметр `n` в `def g(n):` → `found=False` (§27.3.4).
+
+60. **Строгое правило неизменённого кода.** Выполнена `B` (`id="b"`) с кодом
+    `y = x + 1` (`In[2]`). Пока `code` в запросе с `cell_id="b"` совпадает с
+    `snap.source` по `same_code`, подсказка для `x` даёт `found=True`
+    (`x = 1  (In [2])`). Для каждого следующего `code` при том же
+    `cell_id="b"` подсказки имён снимка **не выдаются** — возвращается ровно
+    `{"status": "ok", "found": False, "data": {}, "metadata": {}}` без значений
+    и без текста статуса:
+    - добавлен пробел внутри выражения (`y = x  + 1` — `same_code` ложно);
+    - дописана новая строка с другим кодом (`"y = x + 1\ny2 = 3"` — в строке
+      `source` присутствует символ перевода строки между операторами);
+    - дописана новая строка с упоминанием `x` (`"y = x + 1\nprint(x)"`) и курсор
+      стоит на `x` в **новой** строке — имя `x` есть в старом снимке, но правило
+      строгое для всей ячейки целиком: `same_code` ложно → `found=False`;
+    - код содержит синтаксическую ошибку (`y = (x`);
+    - код с CRLF-переводами строк и одним завершающим переводом строки
+      (`"y = x + 1\r\n"`) — `same_code` нормализует CRLF→LF и срезает один
+      завершающий LF с каждой стороны, поэтому это **совпадение**
+      (`found=True`, `x = 1  (In [2])`) — единственное послабление `same_code`.
+
+61. **Разрешение имени, позиции, затенение и чужие имена.** На выполненном
+    неизменном коде снимка все перечисленные случаи дают `found=False` и
+    `data == {}`:
+    - `cursor_pos` стоит на пробеле, скобке, кавычке, после `=` между токенами,
+      на отступе или равен `len(code)` (за последним символом последнего
+      токена), а также `cursor_pos` отрицателен, больше `len(code)`, является
+      `bool` (`True`/`False`) или не является `int` — вне диапазона
+      `[start, end)` любого токена `NAME`;
+    - атом с заглавной буквы (`Ok` в `Ok`) и идентификатор после точки (`map` в
+      `xs.map()` — предыдущий значимый токен `.`);
+    - параметр вложенной функции/лямбды, локальное имя в теле функции/лямбды и
+      любые имена внутри comprehension: проверяется на трёх валидных кодах
+      ячеек, успешно скомпилированных и выполненных при живом внешнем входе
+      `x` (объявленном в другой ячейке):
+      (а) `y = x` и `def f(x):` с телом `return x` (в `D` входят `y`, `f`,
+      внешний вход `x` — в `input_names`): наведение на `x` параметра в строке
+      `def f(x):` и на `x` в `return x` → `found=False`, а на внешнем `x` в
+      `y = x` → `found=True` (значение входа снимка);
+      (б) `y = x` и `def f():` с телами `x = 5` и `return x` (`x` внутри тела
+      функции — локальное имя, на строках тела `FunctionDef`): наведение на
+      любой `x` внутри тела `f` → `found=False` (внешний вход `x` не
+      подставляется);
+      (в) `y = x` и `f = lambda x: x + 1` (одна строка лямбды): наведение на
+      любой `x` в выражении лямбды → `found=False`;
+      (г) comprehension `y = [z for z in xs]` с живым входом `xs`: любые имена
+      внутри строк `ListComp` (включая цель `z` и итерируемое `xs`) дают
+      `found=False` по правилу строкового диапазона comprehension §27.3.4;
+    - имя из `except ... as e` (код `y = x`, затем `try:` с телом `x`,
+      `except Error as e:` с телом `z = e`, где `D` = `{"y"}`, `e` не входит в
+      снимок): наведение на `e` в заголовке `except Error as e:` и на `e` в
+      `z = e` внутри блока `try` → `found=False`;
+    - имя, которое есть в коде `B`, но не входило в `params` и не входило в
+      `D(B)` последнего успешного запуска (например имя `z` в коде с `try`,
+      которое не вошло в `D(B)`), даже если одноимённое имя сейчас живо в
+      рантайме с `origin` другой ячейки → `found=False` (живое значение
+      рантайма не подставляется);
+    - снимка этой ячейки нет (`cell_id` не ключ `input_snapshots`), либо
+      `cell_id` явно указывает на другую существующую ячейку `A`, чей `source`
+      отличается от переданного `code`: снимок другой ячейки по совпадению
+      кода **не подставляется** → для имён снимка `found=False` (при явно
+      переданном `cell_id` ищется только `input_snapshots[cell_id]`);
+    - при непереданном `cell_id` (`cell_id=None`): если в `input_snapshots` есть
+      **ровно одна** запись с `same_code(snap.source, code)` — снимок находится
+      и подсказка работает; если таких записей `0` или `≥ 2` (две разные ячейки
+      успешно выполнили одинаковый `source` с разными входами) — `found=False`
+      (угадывание запрещено).
+
+62. **Алиасы импорта (чужие и собственные) одной строкой.** Ячейка `A`
+    (`id="a"`) успешно выполняет `from Lists import map as rev` (`In[1]`).
+    Ячейка `B` (`id="b"`) успешно выполняет `out = rev(lambda v: v + 1, [1, 2])`
+    (`In[2]`, `out` равен `[2, 3]`; `rev` в снимке `B` записан в `imports` с
+    `module == "lists"`, `function == "map"`, `alias == "rev"`, `rev` не входит
+    в `input_names` и `declarations` снимка `B`):
+    - наведение на `rev` в неизменённом коде `B` (`cell_id="b"`) даёт ровно одну
+      строку `from lists import map as rev  (In [2])` (`<module>` — это
+      `entry.module`, snake-атом `lists`);
+    - владелец `A` затем успешно переприсваивает свой алиас на
+      `from Lists import reverse as rev` (независимо от `last`): текущий живой
+      `Import` в `A` теперь указывает на `reverse`, но подсказка для `rev` в
+      неизменённом коде `B` по-прежнему возвращает
+      `from lists import map as rev  (In [2])` (цель импорта на момент запуска
+      `B`, без второй строки про текущий алиас владельца);
+    - наведение на `rev` в собственном неизменённом коде владельца `A` (уже
+      после успешного переприсвоения на `reverse`, `code` совпадает с `source`
+      актуального снимка `A`): `rev ∈ snapshot.declarations` и
+      `self.imports["rev"]` имеет `origin == "a"` — подсказка строится из живого
+      `self.imports["rev"].entry` и возвращает строку
+      `from lists import reverse as rev  (In [<n>])`, где `<n>` —
+      `snapshot.execution_count` снимка `A` (без чтения `Bindings` и без RPC
+      `inspect_values` для этого имени).
+
+63. **Формат значений, функций, лимит `512` и обрезка по кодпоинтам.** Значения
+    входов в снимке форматируются `format_inspect_value` на BEAM (§27.2):
+    - строки, булевы, `None` и атомы форматируются `eel_rt:repr` (например строка
+      `"hi"` → `'hi'`, булевы → `True`/`False`, `None` → `None`, атом eel `Ok`
+      (Erlang-атом `ok`) → `Ok`); итоговый `text/plain` не содержит встроенных
+      символов LF (`\n`): перевод строки внутри строкового значения выводится
+      `repr` как два видимых символа `\` и `n`, а любые сырые LF/CR в выводе
+      заменяются правилом §27.2;
+    - функции-значения во входах (значения `def` или `lambda` из другой ячейки,
+      переданные как живой вход) дают `fun/<arity>` (`f = fun/2  (In [<n>])`,
+      `g = fun/0  (In [<n>])` — в `<value>` ровно `fun/0`/`fun/2`, без `#Fun<...>`);
+    - длинный вход — строка или список, чей `repr` длиннее `512` кодпоинтов
+      (в т.ч. строка из кириллицы/emoji, чтобы проверить кодпоинты, а не байты) —
+      подстрока `<value>` между ` = ` и `  (In [` имеет длину ровно `512`
+      символов Python (`len(value_str) == 512`), оканчивается на один символ `…`
+      (`U+2026`) и весь `text/plain` кодируется/декодируется UTF-8 без ошибок;
+      значение с длиной `repr` ровно `512` символов не обрезается и многоточия
+      не получает.
+
+64. **Ссылки результатов `_`, `__`, `_<n>`.** Выполнены последовательно три
+    успешных запуска с непустыми результатами `10` (`In[1]`), `20` (`In[2]`), `30`
+    (`In[3]`), поэтому `result_history == [1, 2, 3]`. В новой ещё не выполненной
+    ячейке (её собственного снимка в `input_snapshots` нет — к ссылкам результатов
+    правило снимка и `same_code` не применяется):
+    - для кода `(_, __, _3)` с курсором внутри каждого токена (`cell_id` этой
+      новой ячейки или `None`): на `_` → `_ = 30  (результат In [3])`, на `__` →
+      `__ = 20  (результат In [2])`, на `_3` → `_3 = 30  (результат In [3])`;
+    - позиции, не являющиеся чтением ссылки результата, дают `found=False`:
+      `_` в `_ = 5` (следующий значимый токен `=` и цель присваивания), `_` в
+      `(a, _) = (1, 2)` (цель присваивания), `_` в параметре `def f(_):` с телом
+      `f(1)` (это `ast.arg`, не `ast.Name` с `Load`), `_` в `case _:` (предыдущий
+      значимый токен `case` и нет `ast.Name` с `Load`), а также имя после `.`;
+    - при пустой `result_history` (сразу после перезапуска ядра) на `_`, `__` и
+      `_3` → `found=False`; после одного успешного результата (`In[1]` = `10`)
+      `_` и `_1` показываются (строки `_ = 10  (результат In [1])` и
+      `_1 = 10  (результат In [1])`), а `__` и `_2` → `found=False`; после второго успешного
+      результата `__` тоже показывается.
+
+65. **Контракт `do_inspect`/`inspect_request`, отсутствие побочных эффектов и
+    безопасность ожидания.** Проверяется на ядре/раннере (`asyncio.run` или
+    существующий event loop):
+    - `EelKernel.do_inspect` — корутина (`inspect.iscoroutinefunction`), её
+      `inspect.signature` по именам и дефолтам параметров совпадает с
+      `ipykernel.kernelbase.Kernel.do_inspect` (параметры `code`, `cursor_pos`,
+      `detail_level=0`, `omit_sections=()`); `EelKernel.inspect_request` тоже
+      корутина с сигнатурой `(self, stream, ident, parent)`;
+    - при вызове `inspect_request` с мок-объектами `stream` и `session` (где
+      `self.session.send` записывает вызовы и возвращает сообщение/заглушку, а
+      `self.session` истинен — в `Kernel.inspect_request` есть проверка
+      `if not self.session: return`) и `warnings.catch_warnings(record=True)`
+      с `simplefilter("always")` предупреждение `PendingDeprecationWarning` из
+      `inspect_request`/`do_inspect` **не выдаётся**;
+    - `inspect_request` читает `content["metadata"]["cellId"]` (если `metadata`
+      — `dict` и `cellId` — непустой `str`, иначе `cell_id=None`) и делает ровно
+      один вызов отправки `self.session.send` с позиционными аргументами
+      `(stream, "inspect_reply", reply_content, parent, ident)` (в одну строку) и теми же `parent`/`ident`; `reply_content` передан после
+      `json_clean` и совпадает по структуре с возвратом общего хелпера для этого
+      `cell_id` (проверяется, что `cell_id` реально дошёл — например при двух
+      одинаковых `source` разных ячеек с разными снимками выбор идёт по
+      `cellId`); сообщений в IOPub (`send_response` для IOPub / `stream` /
+      `execute_result` / `error` публикаций) не отправляется;
+    - при `found=False` общий хелпер и `do_inspect` возвращают строго
+      `{"status": "ok", "found": False, "data": {}, "metadata": {}}`; при
+      `found=True` — `data` содержит ровно ключ `"text/plain"` (`str` без
+      символа `\n`), `metadata == {}`;
+    - за серию вызовов `do_inspect`/`inspect_request` (успешных и `found=False`,
+      по входам, `D(C)`, импортам и `_`/`__`/`_<n>`): `self.execution_count`
+      ядра и `Runner.execution_count` не меняются, `session.numbers`,
+      `session.values`, `session.imports`, `session.last`, `session.result_history`,
+      `session.input_snapshots` и снимки `snapshots` в REPL (проверяется через
+      последующий `inspect_values`) не меняются, множество ключей в живых
+      `Bindings` REPL до и после серии совпадает, новых worker-процессов ячеек
+      не порождается;
+    - если `Runner._fatal_error` не `None` — RPC `inspect_values` вообще не
+      вызывается и возвращается `found=False`; если `inspect_values` подменён
+      бросающим `RuntimeError`/`RpcError` — `do_inspect` и `inspect_request`
+      возвращают/отправляют ответ с `found=False`, не распространяют исключение
+      наружу и **не выставляют** `Runner._fatal_error` сами (если он был `None`
+      до вызова, после вызова он остаётся `None`);
+    - прямой тест протокола REPL: после старта `ErlangRepl` (в `idle`) кадр
+      `{ReqId1, inspect_cell, CellIdBin, SnapNames, LiveNames}` (с валидными
+      guard'ами и атомами) возвращает `{reply, ReqId1, ok, {SnapPairs, LivePairs}, <<>>}`;
+      некорректные кадры (`CellIdBin` не binary, `SnapNames` не список или
+      содержит неатом — каждый в отдельном запросе со своим `ReqId`) дают
+      `{reply, ReqId, error, <<"bad request">>, <<>>}` без падения `escript` и
+      без изменения `Bindings`/`snapshots`; следующий сразу за этим обычный
+      запуск ячейки получает ответ по своему новому `ReqId` без сдвига ответов.
+      На пути `inspect_cell` и записи `snapshots` в `repl.escript` отсутствуют
+      вызовы `list_to_atom` и `binary_to_atom` (проверяется статически по
+      исходнику/абстрактному дереву модуля `repl.escript`), а количество новых
+      атомов в VM не зависит от имён в `SnapNames`/`LiveNames`;
+    - тесты `tests/test_rpc.py` и `tests/test_transport.py` проходят без
+      ослабления утверждений и без изменения их таймаутов (`inspect_values`
+      вызывает `_rpc` строго с `timeout=None`, поэтому таймаут ожидания
+      `FrameClient` с `_mark_closed(kill=True)` на пути подсказки никогда не
+      срабатывает); прежние вызовы `eval_cell`/`compile_cell` и `cell_form` без
+      `input_hint_names` дают прежние формы `{eel_cell, Value, Pairs}`.
+
+66. **PyCharm плагин: `DocumentationProvider` и безопасность интеграции.** JUnit
+    тесты в плагине:
+    - `EelInspectDocumentationProvider` зарегистрирован в `plugin.xml` в
+      `defaultExtensionNs="com.intellij"` с атрибутами `language="Python"` и
+      `implementationClass` класса провайдера; `generateHoverDoc` либо не переопределяется
+      (делегирует в `generateDoc` базового интерфейса), либо делегирует в тот же
+      метод — вызов обоих на одном элементе даёт один результат;
+    - `generateDoc` возвращает `null` для не-eel контекста (`.eel` файл или
+      Python-ноутбук, не распознанный как eel-ноутбук), при отсутствии записи
+      ноутбука в карте `EelJupyterSessionTracker`, при ответе `found=false`,
+      отсутствии строки `data["text/plain"]` и при таймауте `0.5` с; при вызове
+      на EDT (реальный `SwingUtilities.invokeAndWait`) возвращает `null` без
+      ожидания сессии;
+    - на мок/стенде bridge-отправки (или подменённом отправителе `inspect_request`
+      на границе провайдера) проверяется: `code` в отправленном запросе — именно
+      код текущей ячейки, `cursor_pos` равен числу Unicode code points в `code`
+      перед позицией (тест со строкой-emoji перед позицией курсора, чтобы
+      `codePointCount` отличался от UTF-16 длины Java-строки), `metadata.cellId`
+      передаётся при известном непустом `id` code-ячейки; в колбэке
+      `onInspectReply` проверяется `parentHeader`/`msg_id` запроса (ответ с
+      чужим `parentHeader.msg_id` не считается ответом на наш запрос и latch
+      не отпускает);
+    - HTML-экранирование: строка `text/plain` вида `x = '<a&b>"'  (In [1])`
+      после `generateDoc` не содержит сырого `<a`/`&b` (возвращённый HTML
+      содержит `&lt;`, `&amp;`, `&gt;` и `&quot;` и не содержит исполняемого
+      тега `<a>`), результат обёрнут в `<pre>...</pre>` (допускается
+      `<pre><code>...</code></pre>`);
+    - карта сессий `EelJupyterSessionTracker` корректно обновляется в публичных
+      методах `sessionCreated`/`sessionDeleted`/`sessionWillTerminate` (при
+      прямом вызове из JUnit с мок-сессиями и разными `BackedNotebookVirtualFile`
+      `sessionDeleted` удаляет только сессию соответствующего `VirtualFile` при
+      совпадении экземпляра сессии либо по ключу файла, а `sessionCreated`
+      новой сессии для того же `VirtualFile` заменяет прежнюю запись);
+    - проверка отсутствия `NoClassDefFoundError` при отсутствии Jupyter:
+      проверка дескрипторов класса `EelInspectDocumentationProvider` (типы всех
+      методов — параметры и возвращаемые, типы полей, суперкласс и интерфейсы) на
+      отсутствие типов `com.intellij.jupyter.*` плюс тест `generateDoc` при
+      подменённой проверке доступности `intellij.jupyter` → возвращается `null`
+      без `NoClassDefFoundError`/`ExceptionInInitializerError` (bridge-класс
+      не инициализируется).
+
+## 27. Подсказки значений при наведении (снимки входов выполненных ячеек)
+
+Этот раздел нормирует read-only подсказки значений для наведения мыши и Quick
+Documentation (`inspect_request` / `do_inspect` в Jupyter и `DocumentationProvider`
+в плагине PyCharm). Модель владения и исполнения ячеек (§13–§20) **не меняется**:
+снимки не являются источником имён при исполнении, не хранят историю версий и
+используются исключительно для показа значений.
+
+Подсказки обслуживают только верхнеуровневые имена с однозначным значением за
+запуск — пользовательские входы снимка (`input_names`), собственные объявления
+последнего успешного запуска (`declarations`, то есть `D(C)`), алиасы импортов
+(собственные живые импорты цели и чужие импорты на момент запуска) и ссылки на
+результаты прошлых запусков (`_`, `__`, `_<n>`). Локальные имена и параметры
+внутри тел функций, лямбд и comprehension, имена из `except ... as e`, имена
+веток, не вошедшие в `D(C)`, и значения произвольных подвыражений не
+обслуживаются (инструментация AST выражений и трассировка выполнения не
+выполняются).
+
+### 27.1. Снимок последнего успешного запуска
+
+- Для каждой коммитящей цели хранится **не более одного** снимка — снимок её
+  **последнего успешного коммитящего запуска**. Сквозная история всех запусков,
+  предыдущие версии снимка и история переменных владельца **не хранятся**.
+- Снимок разделён на две части по месту хранения:
+  - **значения входов на BEAM** — map в поле `snapshots` (`#st{snapshots = ...}`)
+    процесса session в `repl.escript` под ключом `CellIdBin` (UTF-8 binary
+    `cell_id`). Map этого снимка хранит пары `{NameAtom => ValueTerm}` **только
+    для пользовательских входных имён** этого запуска: ключи map — ровно атомы
+    `variable_name(name)` для `name ∈ input_hint_names` (это подмножество
+    параметров синтетической функции, поэтому `maps:from_list(InputPairs)` даёт
+    ровно эти ключи). Внутренние параметры ссылок результатов `_eel_result_<count>`
+    в снимок не входят. Хранение находится **вне** `erl_eval` `Bindings`: снимок
+    не виден ячейкам как переменные и не меняет живые привязки. Экспорты `D(C)`
+    и копии значений экспортов в снимке **не хранятся**;
+  - **метаданные снимка в Python `NotebookSession`** (`self.input_snapshots`
+    под ключом `cell_id` цели — строкой `origin`): запись `InputSnapshot` с полями:
+    - `source: str` — полный исполненный код запуска (`prepared.source`);
+    - `execution_count: int` — `execution_count` этого запуска
+      (`prepared.execution_count`; для `silent=True` с `cellId` — текущий
+      `self.execution_count` ядра по §15.2);
+    - `input_names: frozenset[str]` — множество eel-имён пользовательских входов
+      снимка (`compiled.input_names` — имена из `params`, вошедшие в живые
+      `input_values` компиляции);
+    - `declarations: frozenset[str]` — множество объявлений `D(C)` этого запуска
+      (`frozenset(prepared.declarations)`);
+    - `imports: dict[str, Import]` — чужие живые импортные алиасы на момент
+      коммита (`{name: b.entry for name, b in self.imports.items() if b.origin != origin and b.entry is not None}`),
+      значения — объекты `Import` из `frontend.py` с полями `module` (snake-атом
+      модуля, например `"lists"`), `function`, `alias`; только метаданные
+      импорта, без значений переменных.
+- **Обновление только при успешном коммите.** Снимок (и в `snapshots` на BEAM, и
+  в `input_snapshots` в Python) обновляется **только при успешном результате и
+  `Commit == true`** коммитящего запуска цели с непустым `cell_id`. Все
+  фиксирующие пути `Runner.run` (обычный не-silent запуск, `silent=True` с
+  непустым `cellId` и Debug Cell через `compile_cell` + `run_cell`) идут через
+  один общий код: в `Runner.run` передаётся `cell_id=prepared.target` в
+  `eval_cell`/`compile_cell`, в `repl.escript` запуск идёт через
+  `start_cell_worker` → `finish_cell_result` с `Commit == true` и непустым
+  `CellIdBin` (из кадра `cell` или из записи слота `Slots[SlotIndex]`), а в
+  Python после получения `ok` вызывается `session.commit(prepared, compiled)`
+  (`kernel.py:111-139`). Ошибка владения, синтаксическая ошибка, ошибка
+  компиляции языка, ошибка времени выполнения и прерывание **не меняют** ни
+  прежний снимок, ни его метаданные (поле `numbers[target]` по §15.3 при этом
+  обновляется как обычно и на снимок не влияет — `execution_count` снимка берётся
+  из `prepared.execution_count` успешного запуска, а не читается потом из
+  `numbers`). При успешном фиксирующем запуске снимок **заменяется целиком**
+  новым снимком этого запуска (не дополняет и не объединяется с прежним): если в
+  новом коде старые входы не упоминаются, их прежние значения исчезают из map
+  снимка в `snapshots`, а прежние термы становятся недостижимыми для GC BEAM.
+- **Не-коммитящие и внешние пути не пишут снимок.** Служебное `silent=True` без
+  `cellId` (`run_service`, `Commit=False`), `user_expressions` (`Commit=False`),
+  служебные вызовы отладчика, `eel shell` (`session.py` и `eval_forms` без
+  `cell_id`), прямые вызовы `eval_cell`/`compile_cell` с `cell_id=None`/`""`
+  (где `CellIdBin == <<>>`) или `commit=False` снимок **не записывают** и
+  прежние снимки ячеек не удаляют. Если у коммитящего запуска пустой набор
+  пользовательских входов, запись снимка этой ячейки всё равно существует как
+  снимок последнего успешного запуска — с пустыми `input_names` и пустой map
+  `#{}` под ключом `CellIdBin` в `snapshots` (`maps:put` вызывается и для
+  пустого `InputPairs == []`, записывая `#{}`, а не пропуская ключ).
+- **Живой рантайм для объявлений `D(C)` и собственных импортов.** Для имён,
+  объявленных самой ячейкой при последнем успешном запуске (`name ∈ declarations`),
+  значение на момент этого успешного запуска читается из живого рантайма (живой
+  ключ в `Bindings` для значений-объявлений или текущий `Import` из
+  `self.imports[name].entry` для собственного импортного алиаса). Равенство с
+  моментом последнего успешного запуска цели гарантировано инвариантами
+  владения: чужие ячейки не могут переприсвоить или удалить имя с `origin == target`
+  (`prepare` проверяет `binding.origin != target`, `commit` удаляет только
+  записи с `binding.origin == origin`), `Pairs` и `Removals` применяются к
+  `Bindings` атомарно в одном шаге `finish_cell_result`, а при следующем
+  успешном коммите самой цели и живое значение в `Bindings`, и запись в
+  `self.imports`, и снимок цели перезаписываются синхронно на одном и том же
+  событии коммита (§15.3).
+- **Жизненный цикл и фатальная ошибка.** Снимки живут только в текущем процессе
+  ядра и текущем процессе `escript` REPL. Перезапуск ядра создаёт новые пустые
+  `snapshots` и новый `NotebookSession` — снимков после перезапуска нет до новых
+  успешных коммитов. Если процесс REPL погиб, канал кадров разорван или
+  `FrameClient` закрыт (`Runner._fatal_error is not None` либо ошибка
+  закрытого/оборванного канала при чтении): подсказки значений снимка, живого
+  рантайма и ссылок результатов **не выдаются** (`found=False`), пока ядро не
+  перезапущено. Снимки не должны выглядеть живыми после смерти рантайма.
+- **Атомарность и новые атомы.** Обновление `snapshots` в `repl.escript`
+  вычисляется в одном процессе session до `send_reply` ответа `ok` и применяется
+  к состоянию, с которым session входит в `idle_loop` (до обработки любого
+  следующего запроса из mailbox), поэтому после получения Python ответа `ok`
+  новый снимок уже установлен в session REPL, а `NotebookSession.commit` в
+  Python исполняется синхронно в том же потоке сразу после `ok` до завершения
+  `Runner.run` и до следующего запуска ячейки (§15.3). Внешний кадр ответа
+  выполнения ячейки `{reply, ReqId, ok, ReprBinary, PrintedBinary}` и
+  возвращаемые тройки методов `eval_cell`/`compile_cell`/`run_cell` не меняются.
+  `list_to_atom` и `binary_to_atom` на путях снимка и `inspect_cell` не
+  вызываются никогда: ключи `snapshots` — бинарник `CellIdBin` и уже
+  существующие атомы параметров из форм модуля, а в `inspect_cell` используются
+  только атомы, присланные клиентом в `SnapNames`/`LiveNames`. По памяти
+  `snapshots` удерживает одновременно не более одного map входов на каждую
+  коммитившую ячейку с непустым `CellIdBin` в этом рантайме (при перезаписи
+  прежние значения отпускаются сборщику мусора BEAM).
+
+### 27.2. Сбор `InputPairs`, запись снимка и форматирование значений на BEAM
+
+- **Сбор значений входов в `cell_form` (`eel/cell.py`).** Когда вызывающий код
+  передаёт в `cell_form` `input_hint_names` (не `None`), `cell_form` формирует
+  `input_pairs` — список форм `tuple_(last_line, [atom(last_line, variable_name(name)), var(last_line, variable_name(name))])`
+  для каждого `name` из `input_hint_names` — и последним элементом `wrapped`
+  возвращает 4-элементный кортеж
+  `tuple_(last_line, [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs), list_(last_line, input_pairs)])`
+  (то есть `{eel_cell, result, Pairs, InputPairs}`) вместо прежнего 3-элементного.
+  Переменные параметров `var(...)` в Erlang однократно связаны параметрами
+  вызова функции и неизменны на всём пути выполнения функции, а кортеж стоит
+  после `match_(last_line, var(last_line, result), body[-1])` — то есть
+  достигается только при нормальном завершении тела ячейки. Если код ячейки упал
+  раньше или был прерван, 4-кортеж не возвращается, worker ловит исключение и
+  передаёт `{error_value, ...}`, и `finish_cell_result` идёт по ветке ошибки —
+  снимок не трогается. При `input_hint_names=None` (умолчание для всех старых
+  вызовов, `compile_cell` совместимости, `compile_service` и `compile_expression`)
+  форма `cell_form` и кортеж `{eel_cell, Value, Pairs}` остаются прежними.
+- **Обработка в `cell_worker` и `finish_cell_result` (`repl.escript`).** В
+  `cell_worker` после `erlang:apply(Mod, run, ArgValues)` результаты нормализуются:
+  `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P, []}`;
+  `{eel_cell, V, P, InP}` при `is_list(P), is_list(InP)` → `{ok_value, V, P, InP}`;
+  прочий успешный терм `Other` → `{ok_value, Other, [], []}`; исключение
+  `Class:Reason:Stack` по-прежнему даёт `{error_value, Mod, Class, Reason, Stack}`.
+  Сообщение worker → session `{cell_done, Pid, ReqId, Result}` остаётся
+  4-элементным, кадры сокета с Python не меняются. В `finish_cell_result`
+  запись `{ok_value, Value, Pairs, InputPairs}` обрабатывается по §25 (ориентир)
+  и нормативно §15.3/§27.1: `NewBindings` и `NewSnapshots` вычисляются в одном
+  `let` до `send_reply` из `St#st.commit`, `St#st.cell_id`, `St#st.bindings`,
+  `St#st.snapshots`, `St#st.removals` и `Pairs`/`InputPairs`, после чего session
+  вызывает `send_reply` с прежним `{reply, CellReqId, ok, ReprBin, Printed}` и
+  переходит в `idle_loop((clear_busy(St))#st{bindings = NewBindings, snapshots = NewSnapshots})`.
+- **Запись слотов Debug Cell.** При `compile_cell` в `Slots` записывается
+  `{Mod, Args, Removals, Commit, CellIdBin}` (`CellIdBin` — из 7-элементного
+  кадра `compile_cell` или `<<>>` из 6-элементного). `run_cell` достаёт эту
+  5-элементную запись и передаёт `Commit` и `CellIdBin` в `start_cell_worker`,
+  поэтому `run_cell(slot_index)` идёт тем же `finish_cell_result` и обновляет
+  снимок при успехе и `Commit == true` точно так же, как обычный путь. В `St`
+  поле `cell_id` обновляется только в `start_cell_worker` (перед `busy_loop`)
+  и сбрасывается в `clear_busy`.
+- **Форматирование одного значения (`format_inspect_value(V)` на BEAM).**
+  Возвращается UTF-8 `binary`, представляющий ровно одну строку без символов LF
+  (`10`) и CR (`13`):
+  - если `is_function(V)` — результат равен
+    `unicode:characters_to_binary([<<"fun/">>, integer_to_binary(Arity)])`, где
+    `{arity, Arity} = erlang:fun_info(V, arity)` (строка вида `fun/2` — без
+    `#Fun<...>` и хешей модулей; её длина всегда много меньше `512`, обрезка к
+    ней не нужна);
+  - иначе вычисляется `Raw` равный `try eel_rt:repr(V) catch _:_ -> unicode:characters_to_binary(io_lib:format("~p", [V])) end`
+    (`eel_rt:repr` уже сам имеет внутренний `try/catch` и возвращает UTF-8
+    binary; внешний `try/catch` — дополнительная защита). Из `Raw` получается
+    список кодпоинтов: `case unicode:characters_to_list(Raw) of L when is_list(L) -> L; _ -> unicode:characters_to_list(unicode:characters_to_binary(io_lib:format("~p", [V]))) end`;
+    если и повторный вызов вернул не список, используется безопасный список
+    байтов `binary_to_list(Raw)`;
+  - из полученного списка кодпоинтов строится плоский список `Flat` через
+    `lists:flatmap(fun(10) -> [92, 110]; (13) -> [92, 110]; (C) -> [C] end, Chars)`
+    (каждый сырой LF или CR заменяется двумя кодпоинтами `\` `92` и `n` `110`);
+  - если `length(Flat) > 512`, результат равен
+    `unicode:characters_to_binary(lists:sublist(Flat, 511) ++ [16#2026])`,
+    иначе `unicode:characters_to_binary(Flat)` (`16#2026` — `…`; коды символов
+    заданы целыми числами без зависимости от кодировки исходника escript).
+    Длина итоговой строки значения не превышает **`512`** Unicode кодпоинтов,
+    обрезка идёт по кодпоинтам, а не по байтам, и итоговый `text/plain` не
+    содержит символов перевода строки.
+
+### 27.3. Разрешение имени, строгая проверка кода и контракт `inspect`/`do_inspect`
+
+Подсказка обслуживается двумя видами имён:
+
+- **ссылки на результаты прошлых запусков (`_`, `__`, `_<n>`)** — не берутся из
+  снимка текущей ячейки и не требуют ни снимка этой ячейки, ни совпадения
+  текущего кода с кодом прошлых запусков (эти результаты уже зафиксированы в
+  `result_history` и ключах результатов в `Bindings` и не меняются при правке
+  другой ячейки);
+- **имена из снимка текущей ячейки** (входы `input_names` снимка, объявления
+  `declarations` снимка и импортные алиасы) — обслуживаются из снимка последнего
+  успешного запуска этой ячейки и только при строгом правиле неизменённого кода.
+
+Общая синхронная логика подсказки (вызываемая и из `do_inspect`, и из
+`inspect_request`) не мутирует никаких структур и возвращает готовый
+`reply_content: dict` для Jupyter.
+
+#### 27.3.1. Общие условия, выбор снимка, строгое правило кода и ветки имён
+
+Общие условия для **любой** подсказки (обоих видов имён):
+
+1. Имя под курсором и позиция проходят проверки §27.3.4 (иначе `found=False`).
+2. Рантайм жив: `Runner._fatal_error is None` и канал REPL не закрыт
+   (`FrameClient._closed` не истинен; доступно через атрибут клиента `ErlangRepl`,
+   проверяемый без отправки кадров). Иначе `found=False` без обращения к `_rpc`.
+
+Для **имён снимка** (не для ссылок результатов §27.3.3) дополнительно:
+
+3. Определяется запись снимка цели `snap`:
+   - если вызывающий передал непустой `cell_id` (`cell_id` — `str`, `cell_id != ""`
+     — в Jupyter пути это непустая строка `metadata.cellId`, в Python-прямом
+     вызове явно переданный непустой `cell_id`): берётся только
+     `input_snapshots.get(cell_id)`; если такой записи нет — снимка цели нет
+     (`found=False` для имён снимка; подстановка снимка другой ячейки по
+     совпадению кода в этом случае запрещена);
+   - если `cell_id` не передан (`cell_id is None` или `""` — сторонний клиент
+     без `metadata.cellId` или прямой вызов `do_inspect(code, cursor_pos)`):
+     ищутся по значениям `input_snapshots` все записи с
+     `same_code(snap.source, code)`; если такая запись **ровно одна** — берётся
+     она; если `0` или `> 1` (несколько выполненных ячеек с тем же кодом) —
+     снимка цели нет (`found=False` для имён снимка, угадывать запрещено).
+   Если `cell_id` передан, взят `snap = input_snapshots[cell_id]` (шаг 4 ниже
+   при этом всё равно обязателен — наличие записи не заменяет проверку кода).
+4. Для выбранного `snap` проверяется `same_code(snap.source, code)`
+   (`notebook.py:53-62`: нормализация CRLF и CR к LF и удаление не более одного
+   завершающего символа LF с каждой стороны; все остальные символы, включая
+   пробелы внутри кода, значимы). При несовпадении (код в редакторе правили
+   после последнего успешного выполнения — в том числе правили и затем упали)
+   для **любого** имени из снимка возвращается `found=False` (`data: {}`), без
+   значений и без текста-предупреждения. Ссылки результатов §27.3.3 на этом же
+   `code` при этом продолжают обслуживаться независимо (если имя под курсором —
+   ссылка результата, она разбирается по §27.3.3, а не по веткам снимка).
+5. Проверка затенения/областей для имён снимка по §27.3.4: если имя относится к
+   параметру/локальному имени внутри функции, лямбды или comprehension, либо к
+   `except ... as name`, либо после `.` — `found=False` (ветки ниже не
+   выполняются). Ссылки результатов этим правилом затенения снимка не
+   ограничиваются (для них действуют только правила позиции чтения §27.3.3 и
+   §27.3.4).
+6. Когда шаги 1–5 пройдены, для имени `name` применяются ветки ровно в этом
+   порядке (первое совпавшее имя в списках определяет источник; пересечения
+   `input_names` и `declarations` пусты по построению `input_values` в
+   `_compile_nodes`):
+   - если `name ∈ snapshot.input_names` — пользовательский вход снимка: его
+     значение запрашивается одним RPC `inspect_values(cell_id_for_repl, snap_names=[variable_name(name)], live_names=[])`
+     (`cell_id_for_repl` — строка `cell_id` найденного снимка: ключ `origin` в
+     `input_snapshots`, под которым лежит этот `snap`, даже если запрос пришёл
+     без `cell_id` и снимок нашли по `same_code`); читается **только**
+     `snap_dict.get(variable_name(name))` из первого словаря ответа; если ключ
+     отсутствует — `found=False` (никогда не подменять живым значением из
+     `Bindings`);
+   - иначе если `name ∈ snapshot.declarations` и имя является живым собственным
+     импортным алиасом цели (`b = self.imports.get(name)` существует, имеет
+     `b.origin == cell_id_снимка` — где `cell_id_снимка` — ключ `origin`
+     записи снимка — и `b.entry is not None`): подсказка формируется из `b.entry`
+     (`Import`) по §27.3.5, **без чтения `Bindings` и без RPC `inspect_values`**;
+   - иначе если `name ∈ snapshot.declarations` — объявление-значение цели
+     последнего успешного запуска: его значение запрашивается одним RPC
+     `inspect_values(cell_id_снимка, snap_names=[], live_names=[variable_name(name)])`,
+     читается **только** `live_dict.get(variable_name(name))` из второго словаря
+     ответа (по инварианту §27.1 оно равно значению этого запуска); если ключ
+     отсутствует — `found=False`;
+   - иначе если `name ∈ snapshot.imports` (чужой импортный алиас на момент этого
+     запуска — не в `input_names` и не в `declarations`): подсказка формируется
+     из `snapshot.imports[name]` (`Import`) по §27.3.5 **без чтения `Bindings` и
+     без RPC `inspect_values`** и без показа текущего алиаса владельца;
+   - иначе (имени не было ни во входах, ни в объявлениях, ни среди чужих живых
+     импортов на момент коммита последнего успешного запуска) — `found=False`
+     (текущее живое значение рантайма вместо него не подставляется).
+
+Порядок разбора токена под курсором (единый вход в логику):
+
+- сначала по §27.3.4 находится токен `NAME` и проверяются общие запреты позиции;
+  если токен не найден или запрещён — сразу `found=False` (без RPC);
+- если имя токена — ссылка результата по `_is_result_ref_name(name)` (то есть
+  `_`, `__` или `_` + цифры по правилу `_RESULT_COUNT_NAME` в `notebook.py`),
+  оно **всегда** обрабатывается по §27.3.3 (как ссылка результата, а не как имя
+  снимка — пересечения невозможны, так как `_`, `__` и `_<n>` никогда не входят в
+  `input_names`/`declarations`/`imports` по `_binding_name` и проверкам импорта);
+- иначе (имя не является ссылкой результата) применяются правила имён снимка по
+  шагам 3–6 выше (и для этого пути `same_code` и снимок обязательны).
+
+#### 27.3.2. Запрос `inspect_cell` к REPL и метод `inspect_values`
+
+Нормативный кадр запроса на проводе единый: `{ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames}`
+(5 элементов, описание кадра, условий приёма и формы ответа `{reply, ReqId, ok, {SnapPairs, LivePairs}, <<>>}`
+— в §7.1). Семантика двух списков разделена жёстко:
+
+- атомы из `SnapNames` читаются **только** из map снимка
+  `maps:get(CellIdBin, St#st.snapshots, #{})` на BEAM (ни при каком условии не
+  из живых `Bindings`; при `CellIdBin == <<>>` или отсутствии ключа эта map
+  пуста `#{}`, поэтому `SnapPairs` пуст);
+- атомы из `LiveNames` читаются **только** из живых `Bindings` через
+  `erl_eval:binding(N, St#st.bindings)` на BEAM (возвращает ровно `{value, Val}`
+  или `unbound`, без выполнения кода и без изменения `Bindings`; ни при каком
+  условии значения `LiveNames` не берутся из `snapshots`).
+
+Метод `ErlangRepl.inspect_values(cell_id, snap_names=(), live_names=())` (§7.1)
+принимает строки имён Erlang-атомов (`"X"`, `"_eel_result_3"`), а не eel-имена:
+перевод eel-имени `name` в атом делает вызывающий через `variable_name(name)`
+(для ссылок результата — `str(_result_binding_atom(count))`, что равно строке
+атома `_eel_result_<count>`). Метод возвращает пару словарей `(snap_dict, live_dict)`
+с ключами `str` имён атомов (например `"X"`), значения которых — уже
+отформатированные на BEAM строки значений (`str` UTF-8, не более 512 символов,
+без `\n`). Каждый словарь содержит только найденные ключи. Если запрошенный
+ключ отсутствует в соответствующем словаре — логика подсказки трактует это как
+«значение этого источника не найдено» и возвращает `found=False`, не ища в
+другом словаре и не вычисляя живую подмену. В общей логике подсказки на одно имя
+выполняется не более одного вызова `inspect_values` (с одним атомом суммарно в
+`snap_names`/`live_names`, либо вообще без вызова для импортного алиаса, либо
+вообще без вызова при `found=False`). Вызов `inspect_values` и разбор ответа
+обёрнуты в `try ... except (RuntimeError, RpcError)` (и `Exception` для
+нестандартного битого payload — достаточно перехвата `(RuntimeError, RpcError)`
+как нормы, дополнительный перехват исключений разбора ответа не нарушает
+контракт): при любом таком исключении результат подсказки — `found=False`, а
+`Runner._fatal_error` этой логикой не устанавливается (фатальный статус
+выставляется только обычными путями `Runner` при выполнении ячеек, §15.3).
+
+#### 27.3.3. Ссылки результатов `_`, `__`, `_<n>`
+
+Если имя под курсором — `_`, `__` или `_<n>` (`_is_result_ref_name(name)` из
+`notebook.py`) и по §27.3.4 токен находится в позиции чтения значения:
+
+- определяется номер результата `count`:
+  - для `_` — `result_history[-1]`, только если `result_history` непуста (иначе
+    `found=False`);
+  - для `__` — `result_history[-2]`, только если `len(result_history) >= 2`
+    (иначе `found=False`);
+  - для `_<n>` — `n = int(name[1:])`, только если `n in result_history`
+    (проверяется по списку `result_history` целых номеров выполнений, как в
+    `_CellResultRewriter` в `notebook.py:758-763`; иначе `found=False`);
+- ключ атома в живых `Bindings` — строка `k = _result_binding_atom(count)`
+  (хелпер `_result_binding_atom` в `notebook.py:640`, та же строка, что передана
+  в `save_result`/`cell_form` при сохранении результата); выполняется один RPC
+  `inspect_values(None, snap_names=[], live_names=[k])` (`cell_id=None` →
+  `CellIdBin = <<>>` на BEAM, чтение `snapshots` не нужно), читается
+  `live_dict.get(k)` (ключ `str(k)`);
+- если ключ найден — подсказка по формату ссылок §27.3.5 с этим `count` и
+  `value`; если ключа нет в `Bindings` (например внутренний ключ когда-то был
+  удалён или рантайм перезапущен, а `result_history` новая пустая/несовпадающая
+  — проверка `n in result_history` выше уже отсекает старые номера) — `found=False`.
+
+Ссылки результатов не требуют наличия снимка у текущей ячейки, не проверяют
+`same_code` и не ограничиваются строками тел функций/лямбд/comprehension снимка
+(однако проверки общей позиции токена — не после `.`, не в позиции цели
+присваивания/`for`/comprehension/`case`/`as`/`import`, наличие `ast.Name` с
+`ast.Load` на этой строке и не `ast.arg` — применяются к ним по §27.3.4).
+
+#### 27.3.4. Проверка позиции курсора, токена и затенения
+
+- **Вход и `cursor_pos`.** Имя под курсором ищется **только в исходном `code` из
+  запроса до rewrite'ов eel**. `cursor_pos` — смещение в символах Unicode
+  (кодпоинтах) строки `code` (совпадает с индексацией `str` в Python): если
+  `not isinstance(cursor_pos, int) or isinstance(cursor_pos, bool)` либо
+  `cursor_pos < 0` либо `cursor_pos > len(code)` — ответ `found=False`.
+  Перевод в `(row, col)` (1-based `row`, 0-based `col` в символах): пусть
+  `before = code[:cursor_pos]`; `row = before.count("\n") + 1`, `col` —
+  `len(before.rsplit("\n", 1)[-1])` (это в точности `cursor_pos` минус индекс
+  последнего `\n` минус 1, при отсутствии `\n` — просто `cursor_pos`). Для
+  сравнений с `ast` (`col_offset` в Python AST — смещение в **байтах UTF-8**, не
+  в символах) параллельно вычисляется байтовое смещение внутри строки
+  `col_bytes = len(before.rsplit("\n", 1)[-1].encode("utf-8"))` и байтовая длина
+  имени `name_bytes = len(name.encode("utf-8"))` (`ast.arg` не переписывается
+  `parse_cell`, его колонки соответствуют исходному `code`). Позиция перевода строки (`col == len(текущей строки)`,
+  когда символ `code[cursor_pos]` — `\n`) не входит ни в один однострочный
+  токен `NAME` и естественно даёт `found=False` на следующем шаге.
+- **Поиск токена.** Берутся токены `tokenize.generate_tokens(io.StringIO(code).readline)`.
+  Ищется токен типа `tokenize.NAME` с однострочным диапазоном (`tok.start[0] == tok.end[0]`),
+  для которого `tok.start[0] == row` и `tok.start[1] <= col < tok.end[1]`
+  (курсор строго внутри символов имени). Если `tokenize` выбрасывает исключение
+  (`TokenError`, `IndentationError`, `SyntaxError` и т.п.), токенов несколько на
+  одну позицию быть не может по непересекаемости диапазонов `tokenize`, а если
+  токена нет — `found=False`.
+- **Значимые токены.** Из полного списка токенов отбрасываются токены типов
+  `tokenize.ENCODING`, `tokenize.NL`, `tokenize.NEWLINE`, `tokenize.INDENT`,
+  `tokenize.DEDENT`, `tokenize.COMMENT` и `tokenize.ENDMARKER` (тип `ERRORTOKEN`
+  не отбрасывается из значимых, но сам `NAME` найден выше). Для токена `name`
+  определяются `prev` — ближайший значимый токен перед ним (или `None`) и `next` —
+  ближайший значимый токен после него (или `None`); в сравнениях ниже токен
+  сравнивается по строке `tok.string` (`"."`, `"="`, `"case"`, `"as"`, `"import"`,
+  `"for"`, `"in"`).
+- **Общие запреты для всех подсказок (и ссылок результатов, и имён снимка).**
+  Ответ `found=False`, если:
+  - `name[0].isupper()` (атомы вроде `Ok`, `True`, `False`, `None` — не имена
+    переменных) — то есть имя должно быть lowercase-идентификатором eel
+    (`name[0].islower()`, включая `_` и `_x`) ИЛИ проходить `_is_result_ref_name(name)`;
+  - `prev is not None` и `prev.string == "."` (имя после точки);
+  - `parse_cell(code)` выбрасывает `EelError`/`SyntaxError` (обеим веткам нужен
+    AST исходного `code`). Обозначим `tree = parse_cell(code)[0]` после успеха.
+- **Дополнительные запреты позиции для ссылок результатов** (`_is_result_ref_name(name)`):
+  ответ `found=False`, если выполнено хотя бы одно:
+  - `next is not None` и `next.string == "="` (позиция слева от присваивания);
+  - `prev is not None` и `prev.string` входит в `{"case", "as", "import", "for"}`;
+  - существует узел `a` типа `ast.arg` в `ast.walk(tree)` (параметр `def`/`lambda`,
+    в т.ч. `def f(_)`) с `a.arg == name` и попаданием в точный байтовый интервал
+    этой строки: `a.lineno == row` и `a.col_offset <= col_bytes < a.col_offset + name_bytes`;
+  - в дереве `tree` нет узла `n` типа `ast.Name` с `n.id == name`,
+    `isinstance(n.ctx, ast.Load)` и `n.lineno == row`, чей `id(n)` не входит в
+    множество `target_ids` целевых узлов присваивания: `target_ids` собирается
+    обходом `ast.walk(tree)` по узлам `ast.Assign` (`node.targets`), `ast.AnnAssign`,
+    `ast.NamedExpr`, `ast.For`, `ast.AsyncFor` (`node.target`) и
+    `ast.comprehension` (`node.target`) с помощью существующего хелпера
+    `_target_name_nodes` из `notebook.py` (собираются `id(...)` всех найденных
+    `ast.Name`, по образцу строк 664–675 `_check_result_names_unbound` — это
+    учитывает, что `parse_cell` оставляет цели присваивания с контекстом `Load`).
+- **Дополнительные запреты позиции и области для имён снимка** (не для ссылок
+  результатов): по `tree` ответ `found=False`, если выполнено хотя бы одно:
+  - `name` совпадает с параметром `ast.arg` по точному байтовому интервалу на этой
+    строке: существует `a` в `ast.walk(tree)` типа `ast.arg` с `a.arg == name`,
+    `a.lineno == row` и `a.col_offset <= col_bytes < a.col_offset + name_bytes`;
+  - строка `row` входит в строковый диапазон тела любого `fn` типа
+    `ast.FunctionDef` или `ast.AsyncFunctionDef` из `ast.walk(tree)` с
+    непустым `fn.body` — диапазон строк `fn.body[0].lineno <= row <= max(getattr(s, "end_lineno", s.lineno) or s.lineno for s in fn.body)` (строка заголовка
+    `def f(...):` сюда не входит, поэтому имя функции `f` в заголовке доступно
+    для подсказки, а параметры в заголовке уже отсечены правилом `ast.arg` выше);
+  - строка `row` входит в диапазон узла `ast.Lambda` целиком:
+    `lam.lineno <= row <= (lam.end_lineno or lam.lineno)` (диапазон лямбды
+    покрывает и её параметры, и её тело на одной или нескольких строках);
+  - строка `row` входит в диапазон любого comprehension (`ast.ListComp`,
+    `ast.SetComp`, `ast.DictComp`, `ast.GeneratorExp`) целиком:
+    `node.lineno <= row <= (node.end_lineno or node.lineno)`;
+  - существует узел `tr` типа `ast.Try` в `ast.walk(tree)` и в `tr.handlers`
+    есть `h` с `h.name == name` (поле `handler.name` может быть `None` — `None`
+    с непустым `name` не совпадает), причём строка `row` покрывается диапазоном
+    этого `try` `tr.lineno <= row <= (tr.end_lineno or tr.lineno)` (диапазон
+    `Try` охватывает заголовки и тела всех `except`, `else` и `finally` этого
+    `try`, включая строку `except ... as name:`).
+  Если хотя бы у одного использованного для отказа узла `end_lineno` оказался
+  `None`, используется указанный выше fallback `or ...lineno` (правило однозначно
+  и не требует `None`-проверок отказа дополнительно).
+
+#### 27.3.5. Нормативный однострочный формат текста подсказки (`text/plain`)
+
+Подсказка **всегда ровно одна строка** (строка `str` не содержит символов `\n` и
+`\r`; без второй строки текущего живого значения рантайма и без статусных
+строк-предупреждений — при изменённом коде вместо предупреждения выдаётся
+`found=False`):
+
+- для обычного значения (вход снимка или объявление-значение в `declarations`
+  снимка): `<name> = <value>  (In [<n>])` — с одним пробелом вокруг `=`, двумя
+  пробелами перед открывающей скобкой; `<name>` — eel-имя переменной как в коде
+  (не атом `"X"`), `<value>` — строка, полученная из `format_inspect_value`
+  (§27.2), `<n>` — `snapshot.execution_count` (десятичное целое). Примеры:
+  `x = 1  (In [2])`, `s = 'hi'  (In [3])`, `f = fun/2  (In [4])`;
+- для импортного алиаса (`entry` типа `Import` — либо `snapshot.imports[name]` для
+  чужого, либо `self.imports[name].entry` для собственного живого): одна строка
+  `<import_text>  (In [<n>])`, где `<import_text>` равен
+  `f"from {entry.module} import {entry.function} as {entry.alias}"` при
+  `entry.alias != entry.function` и `f"from {entry.module} import {entry.function}"`
+  при `entry.alias == entry.function` (`entry.module` подставляется как есть —
+  это snake-атом модуля, например `"lists"`, `entry.function` и `entry.alias` —
+  eel-имена функции и локального алиаса), `<n>` — `snapshot.execution_count`.
+  Примеры: `from lists import map as rev  (In [2])` и (при равенстве
+  `function == alias`) `from lists import map  (In [2])`. Текущий изменившийся
+  алиас владельца в строку чужого алиаса снимка не добавляется;
+- для ссылки результата `_`, `__` или `_<n>` (по §27.3.3): одна строка
+  `<name> = <value>  (результат In [<count>])`, где `<name>` — исходный текст
+  токена (`_`, `__` или `_<n>` как в коде), `<value>` — строка
+  `format_inspect_value` значения результата, `<count>` — целое `count`,
+  вычисленное в §27.3.3 (десятичная запись целого числа без ведущих нулей, для `_<n>` равная `int(name[1:])`). Пример: `_ = 42  (результат In [7])`.
+
+Возвращаемый `reply_content` для Jupyter всегда имеет один из двух видов:
+- при подсказке: `{"status": "ok", "found": True, "data": {"text/plain": <строка по §27.3.5>}, "metadata": {}}`;
+- при отсутствии подсказки: `{"status": "ok", "found": False, "data": {}, "metadata": {}}`
+  (`found` — булев `True`/`False`, `data` при `found=False` — ровно `{}`, ключ
+  `"text/html"` не добавляется).
+
+#### 27.3.6. Контракт Jupyter `do_inspect` / `inspect_request` в ядре
+
+В классе ядра (`_kernel_class()` в `eel/kernel.py`, наследник
+`ipykernel.kernelbase.Kernel`) реализуются все три элемента (общий синхронный
+движок `_compute_inspect_hint(code, cursor_pos, cell_id=None) -> dict`, метод
+`do_inspect` и переопределение `inspect_request`):
+
+- **Общий движок.** Чистая синхронная функция (метод ядра `_compute_inspect_hint`
+  или функция модуля `eel/hover.py`, принимающая `runner`/`session` — ориентир
+  выделения в §25), реализующая §27.3.1–§27.3.5. Она ничего не мутирует, не
+  пишет в IOPub, не меняет `execution_count`/`numbers`/`values`/`imports`/`last`/
+  `result_history`/`input_snapshots`, не запускает `do_execute`/`Runner.run`/
+  worker и не устанавливает `_fatal_error`. Вызовы `inspect_values` внутри неё
+  идут с `timeout=None` (§7.1), ошибки `RuntimeError`/`RpcError` перехватываются
+  внутри движка и превращаются в ответ `found=False`. Перед любым RPC движок
+  проверяет `Runner._fatal_error is None` и закрытость клиента канала.
+- **`do_inspect`.** Определён ровно как
+  `async def do_inspect(self, code, cursor_pos, detail_level=0, omit_sections=())`
+  — сигнатура по именам и дефолтам параметров совпадает с базовым
+  `ipykernel.kernelbase.Kernel.do_inspect` (проверено в установленном пакете:
+  `(self, code, cursor_pos, detail_level=0, omit_sections=())`). Метод является
+  корутиной и возвращает `self._compute_inspect_hint(code, cursor_pos, cell_id=None)`
+  (для явного прямого вызова с `self` `cell_id` по умолчанию `None` → путь
+  уникального снимка по `same_code` из §27.3.1). `detail_level` и `omit_sections`
+  в v1 на содержимое подсказки не влияют (принимаются по контракту Jupyter).
+- **`inspect_request` — обязательно переопределяется** в `EelKernel` ровно с
+  сигнатурой `async def inspect_request(self, stream, ident, parent)`. Она
+  повторяет код базового `Kernel.inspect_request` установленного `ipykernel`
+  (проверенный исходник `kernelbase.py`: `if not self.session: return`, чтение
+  `content = parent["content"]`, вычисление `reply_content`,
+  `json_clean(reply_content)` и `msg = self.session.send(stream, "inspect_reply", reply_content, parent, ident)`
+  с последующим `self.log.debug("%s", msg)`), с **одним** отличием в способе
+  получения `reply_content`: вместо вызова `self.do_inspect(content["code"], content["cursor_pos"], content.get("detail_level", 0), set(content.get("omit_sections", [])))`
+  вычисляется синхронный `reply_content = self._compute_inspect_hint(content["code"], content["cursor_pos"], cell_id=cell_id)`,
+  где `cell_id` извлекается так: пусть `meta = content.get("metadata")`;
+  если `isinstance(meta, dict)` и `isinstance(meta.get("cellId"), str)` и
+  `meta.get("cellId") != ""` — `cell_id = meta["cellId"]`, иначе `cell_id = None`.
+  Поскольку `reply_content` сразу является синхронным `dict` (не awaitable),
+  ветка `warnings.warn(..., PendingDeprecationWarning)` из базового
+  `inspect_request` в нашем переопределении не выполняется (её код может быть
+  опущен вместе с ветвлением `inspect.isawaitable` — нормативно `PendingDeprecationWarning`
+  не вызывается никогда, а сигнатура `do_inspect` при этом всё равно совпадает с
+  базовой). Сторонние клиенты без `metadata.cellId` проходят с `cell_id = None`
+  (поиск уникального снимка по `same_code` по §27.3.1). Сам `do_inspect` при
+  прямом вызове клиентом/тестом тоже работает и возвращает тот же формат `dict`.
+- **Отсутствие побочных эффектов и сериализация с `do_execute`.** Ни движок, ни
+  `do_inspect`, ни `inspect_request` не вызывают `do_execute`/`Runner.run`/
+  `run_service`, не запускают worker в REPL, не меняют `values`, `imports`,
+  `numbers`, `last`, `result_history`, `input_snapshots`, `Bindings` или
+  `snapshots`, не меняют `self.execution_count` (и `Runner.execution_count`) и
+  не публикуют никаких сообщений в IOPub (`stream`, `execute_result`, `error` —
+  ядро шлёт только один ответный кадр `inspect_reply` в ответ на `inspect_request`).
+  Безопасность синхронного RPC с `timeout=None` при `async def`: `do_execute`
+  ядра синхронный (`def do_execute`, §25) и исполняется в диспетчеризации
+  `shell`-канала `ipykernel`; обработчик `inspect_request` того же `shell`-канала
+  не исполняется параллельно с `do_execute` в одном event loop, пока синхронный
+  `do_execute` занят выполнением ячейки (синхронный `do_execute` не отдаёт
+  управление в event loop). Поэтому в момент вызова `inspect_values` из
+  `inspect_request` предыдущее исполнение ячейки уже завершилось, session
+  процесс REPL находится в `idle_loop` (не в `busy_loop`) и отвечает на кадр
+  `inspect_cell` немедленно по порядку mailbox — ожидание `timeout=None` не
+  блокируется за долгой ячейкой и не убивает процесс REPL (в отличие от любого
+  конечного `timeout` в `FrameClient`). Прямой вызов `do_inspect` из тестов вне
+  `do_execute` подчиняется тому же правилу (тест вызывает его вне активного
+  исполнения ячейки, либо на `idle` раннере).
+
+### 27.4. Показ подсказки в PyCharm (плагин `DocumentationProvider`)
+
+- В плагине реализуется `EelInspectDocumentationProvider`, реализующий
+  `com.intellij.lang.documentation.DocumentationProvider` и зарегистрированный
+  с `language="Python"`. Он срабатывает только для eel-ноутбука (проверка
+  eel-контекста ноутбука по принципам существующего кода плагина и наличия
+  активной сессии ядра в локальной карте сессий) и возвращает `null` для `.eel`
+  модулей и чужих ноутбуков. Переопределяется `generateDoc(element, originalElement)` —
+  базовый `generateHoverDoc` интерфейса делегирует в `generateDoc`, поэтому оба
+  пути (наведение мыши и `Ctrl+Q` / Quick Documentation) идут через один метод
+  (сам `generateHoverDoc` можно не переопределять). При вызове на EDT
+  (`ApplicationManager.getApplication().isDispatchThread`) метод немедленно
+  возвращает `null` и не выполняет сетевых/RPC/сессионных ожиданий.
+- Активная сессия ядра ноутбука берётся из **локальной карты сессий плагина**
+  (`ConcurrentHashMap<VirtualFile, JupyterNotebookSession>` в `EelJupyterSessionTracker`,
+  ключ — `session.virtualFile.file`), ведомой через публичный
+  `jupyterRuntimeListener` (`com.intellij.jupyter.core.executor.JupyterExecutionListener`):
+  - сессия регистрируется в `sessionCreated(session)` (`map[session.virtualFile.file] = session`),
+  - удаляется в `sessionDeleted(session)` (удаляет запись по ключу `session.virtualFile.file`,
+    если в карте сейчас лежит именно эта сессия — `map.remove(file, session)` — чтобы
+    позднее событие удаления старой сессии не снёсло новую) и в
+    `sessionWillTerminate(backedFile)` (`map.remove(backedFile.file)`).
+  Все три метода — публичные `suspend` default-методы интерфейса
+  `JupyterExecutionListener`. Провайдер **не создаёт** сессию/ядро и **не вызывает**
+  `getOrCreateSession` или Kotlin `internal` методы `JupyterRuntimeService`
+  (`getSession$...`). Если в карте нет живой сессии для `VirtualFile` ноутбука —
+  `null`. Проверка того, что сессия использует ядро eel, выполняется по
+  доступным публичным свойствам (`kernelName`/`kernelSpec`); если проверить
+  заранее нельзя, запрос всё равно безопасен (ядро без нашей модели вернёт
+  `found=False` или не ответит за `0.5` с → `null`).
+- Из `element`/`originalElement` и документа редактора плагин определяет
+  code-ячейку ноутбука, содержащую позицию элемента (по диапазону текста
+  code-ячейки в документе — тот же принцип работы с code-ячейками и
+  `OuterLanguageElement`, что в существующем коде плагина), и формирует запрос:
+  - `code` — текст этой code-ячейки;
+  - `offset_in_code` — смещение внутри `code` (в UTF-16 кодовых единицах Java
+    `String`), гарантированно попадающее внутрь символов токена имени элемента:
+    пусть `s` — начало текстового диапазона элемента (`(originalElement ?: element).textRange.startOffset`)
+    относительно начала `code`, а `e` — конец его текстового диапазона
+    относительно начала `code` (приведённые к границам `0..code.length`); если
+    `e > s`, берётся `offset_in_code = min(s + 1, e - 1)` (для имени длины `L >= 1`
+    это индекс между `s` и `s + L - 1` включительно — строго внутри `[s, e)`,
+    а для односимвольного имени ровно `s`); если диапазон пуст (`e == s`), берётся
+    `offset_in_code = min(s, max(0, code.length - 1))`;
+  - `cursor_pos` — `code.codePointCount(0, offset_in_code)` (число Unicode code
+    points до этой позиции — совпадает с индексацией Python `str` и правилом
+    `cursor_pos` в §27.3.4);
+  - в `content` запроса (`ObjectNode`) кладутся `code`, `cursor_pos`,
+    `detail_level: 0`, `omit_sections: []` и `metadata` (`ObjectNode`) с полем
+    `"cellId"` = `id` этой code-ячейки в модели `.ipynb`, если `id` доступен и
+    непуст (иначе `metadata` пустой объект или без `cellId` — ядро ищет уникальный
+    снимок по `same_code`).
+- Отправка — стандартным Jupyter-типом `inspect_request` через публичные API
+  PyCharm 2026.3 (сигнатуры проверены в jar'ах локальной установки):
+  заголовок через `JupyterMessageHeaderBuilderBase` (либо стандартную фабрику
+  заголовка `createProtocolSchema()` из `JupyterMessageBuildersKt`), схема
+  `createProtocolSchema()`, тип `JupyterMessageType.INSPECT_REQUEST`, канал
+  `JupyterMessageChannel.SHELL`, сообщение `JupyterMessageBuilderBase(...).build()`,
+  отправка вызовом suspend-функции `session.sendMessage(message, arrayOf(callback))`
+  на фоновом потоке внутри `runBlocking`. Ожидание **ответа** `inspect_reply` —
+  через собственный `CountDownLatch(1)` в экземпляре `JupyterExecutionCallback`
+  этого запроса (`onInspectReply(msg)` сохраняет `msg` в поле результата и
+  вызывает `latch.countDown()`): после `sendMessage` фоновый поток вызывает
+  `latch.await(500, TimeUnit.MILLISECONDS)` (в `runBlocking` на фоновом потоке
+  последовательно: сначала выполняется suspend `sendMessage(...)`, затем
+  блокирующий `latch.await(500, TimeUnit.MILLISECONDS)`). Таймаут **`0.5` с (`500` мс)** живёт
+  **только в плагине**: он не передаётся в `repl.py`/`FrameClient` и никак не
+  влияет на процесс REPL и канал ядра. Хранилище колбэков сессии PyCharm
+  (`JupyterSessionCallbacksStorage`) сопоставляет ответ с колбэком по `msg_id`
+  запроса (`parentHeader.msg_id` ответа); дополнительно в `onInspectReply`
+  проверяется, что `msg` относится к нашему запросу (тип сообщения —
+  `inspect_reply` и, если `msg_id` нашего запроса доступен из заголовка
+  построенного `message` — совпадение `msg.parentHeader` `msg_id` с этим `msg_id`),
+  и только при совпадении сохраняет результат и делает `countDown()`. Для
+  каждого `generateDoc` создаётся отдельный одноразовый экземпляр callback и
+  отдельный `CountDownLatch(1)` (поэтому параллельные вызовы `generateDoc` для
+  разных элементов не делят один latch и не перезаписывают чужой результат).
+- Обработка результата в плагине:
+  - если ответ не получен в таймаут `0.5` с, `msg` равен `null`,
+    `msg.getMessageContent().get("found")?.asBoolean(false) != true`,
+    отсутствует `content["data"]` или `data["text/plain"]` не является текстовой
+    строкой (`isTextual`/`asText` при `isTextual`) — возвращается `null` (наш
+    popup не показывается, стандартная документация PyCharm работает как прежде);
+  - иначе строка `text/plain` HTML-экранируется (`&` → `&amp;`, `<` → `&lt;`,
+    `>` → `&gt;`, `"` → `&quot;` — в этом порядке, `&` первым) и возвращается как
+    `<pre>...</pre>` (допускается `<pre><code>...</code></pre>`) без
+    дополнительного текста.
+- Регистрация и совместимость с PyCharm Community:
+  - `jupyterRuntimeListener` `EelJupyterSessionTracker` регистрируется в
+    `pycharm-plugin/src/main/resources/META-INF/eel-jupyter.xml` (optional
+    `config-file` при `intellij.jupyter` — уже подключён в `plugin.xml`), рядом
+    с существующим `EelJupyterExecutionListener` (который не меняется);
+  - `DocumentationProvider` регистрируется в основном `plugin.xml` в блоке
+    `<extensions defaultExtensionNs="com.intellij">` как
+    `<documentationProvider language="Python" implementationClass="eel.ide.EelInspectDocumentationProvider"/>`;
+    дополнительно обязательно регистрируется в EP выбора провайдера документации языка PyCharm
+    `com.intellij.lang.documentationProvider` (`LanguageDocumentation`) — тем же блоком
+    `<extensions defaultExtensionNs="com.intellij">` как
+    `<lang.documentationProvider language="Python" implementationClass="eel.ide.EelInspectDocumentationProvider" order="first"/>`:
+    hover и Quick Documentation PyCharm 2026.3 выбирают провайдера через `LanguageDocumentation`
+    → `CompositeDocumentationProvider` (первый непустой `getDocumentationParts`/`generateDoc`),
+    а тег `documentationProvider` относится к вспомогательному EP `com.intellij.documentationProvider`
+    и при наличии Python-провайдера языка сам не выбирается (проверено вживую на PyCharm 2026.3.2);
+    `order="first"` ставит наш провайдер перед стандартным Python-провайдером (для не-eel контекста
+    он возвращает `null`, и дальше срабатывает обычный Python-провайдер);
+    сам класс `EelInspectDocumentationProvider` **не ссылается на классы
+    `com.intellij.jupyter.*` в сигнатурах методов, полях, объявлении
+    класса/интерфейсов или `throws`** — он обращается к bridge-классу (содержащему
+    все обращения к `JupyterNotebookSession` и др.) только после успешной проверки
+    наличия `intellij.jupyter` (например `PluginManagerCore.getPlugin(...)` для
+    `PluginId.getId("intellij.jupyter")` с `isEnabled` и доступности класса
+    `JupyterNotebookSession` через `Class.forName(..., false, classLoader)`), поэтому
+    при работе PyCharm Community без Jupyter-плагина bridge-класс не загружается
+    и не инициализируется JVM, `NoClassDefFoundError` не возникает, провайдер
+    просто возвращает `null`. Проверка `isDispatchThread` и проверка eel-контекста
+    выполняются до касания bridge-класса (сам bridge класс не грузится ссылкой
+    в сигнатуре, вызов идёт через отдельный helper или отражение/линковку внутри
+    изолированного метода, чьи сигнатуры тоже не содержат Jupyter-типов).
+- Пользовательская видимость в ноутбуках:
+  - код ячейки в редакторе совпадает с `source` последнего успешного запуска по
+    `same_code` (например отличается максимум одним завершающим переводом строки):
+    для входов снимка, объявлений `D(C)` и алиасов показывается одна строка
+    значения с `(In [n])` — включая случай, когда ячейка владельца позже
+    переприсваивала свой вход другим значением (для входа показывается именно то
+    значение, которое эта ячейка получила на входе при своём последнем успешном
+    запуске, а не текущее живое в рантайме; для собственного объявления `D(C)`
+    живое значение равно значению этого запуска по инварианту владения §27.1);
+  - если код в редакторе изменён после последнего успешного выполнения (кроме
+    допустимого `same_code` завершающего перевода строки/CRLF), подсказки имён
+    снимка не показываются (`found=False` / `null` в плагине); ссылки на
+    результаты `_`/`__`/`_<n>` при этом продолжают работать по живой
+    `result_history` (если плагин/клиент вызывает ядро и получает для них
+    `found=True` — плагин показывает их так же, так как ядро возвращает для них
+    обычный `inspect_reply` с `found=True`);
+  - если последний запуск ячейки упал, но текущий код в редакторе совпадает с
+    `source` снимка последнего успешного запуска по `same_code` (например код не
+    меняли, повторный запуск упал в рантайме из-за изменившегося чужого входа, а
+    потом отредактировали обратно к тому же тексту), подсказка показывает
+    значения последнего успешного снимка; если после падения код в редакторе
+    отличается от `source` последнего успешного снимка — имён снимка не показывается;
+  - после перезапуска ядра ноутбука снимков и истории результатов нет до новых
+    успешных запусков — подсказки снимка и ссылок результатов не показываются.

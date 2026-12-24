@@ -3,9 +3,10 @@
 %% Persistent eel REPL over binary ETF frames (spec.md §7.1, §21):
 %% loopback TCP socket (gen_tcp {packet, 4}) — avoids Windows fd-pipe CR translation.
 %% Requests (flat tuples, ReqId first):
-%%   {ReqId, cell, CellsDir, Forms, Removals, Commit}
-%%   {ReqId, compile_cell, CellsDir, Forms, Removals, Commit}
+%%   {ReqId, cell, CellsDir, Forms, Removals, Commit[, CellIdBin]}
+%%   {ReqId, compile_cell, CellsDir, Forms, Removals, Commit[, CellIdBin]}
 %%   {ReqId, run_cell, SlotIndex}
+%%   {ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames}
 %%   {ReqId, pp, Form}
 %%   {IntReqId, interrupt}
 %% Replies: {reply, ReqId, ok | error, Payload, Printed} — all via the Reader port owner.
@@ -19,10 +20,12 @@
     k,
     next_slot = 0,
     slots = #{},
+    snapshots = #{},
     collector = undefined,
     worker = undefined,
     mon = undefined,
     cell_req = undefined,
+    cell_id = <<>>,
     commit = true,
     removals = []
 }).
@@ -148,11 +151,62 @@ handle_call_idle(St, {ReqId, pp, Form}) ->
 handle_call_idle(St, {ReqId, compile_cell, CellsDir, Forms, Removals, Commit})
   when is_list(CellsDir), is_list(Forms), is_list(Removals),
        (Commit =:= true orelse Commit =:= false) ->
+    handle_compile_cell(St, ReqId, CellsDir, Forms, Removals, Commit, <<>>);
+
+handle_call_idle(St, {ReqId, compile_cell, CellsDir, Forms, Removals, Commit, CellIdBin})
+  when is_list(CellsDir), is_list(Forms), is_list(Removals),
+       (Commit =:= true orelse Commit =:= false), is_binary(CellIdBin) ->
+    handle_compile_cell(St, ReqId, CellsDir, Forms, Removals, Commit, CellIdBin);
+
+handle_call_idle(St, {ReqId, cell, CellsDir, Forms, Removals, Commit})
+  when is_list(CellsDir), is_list(Forms), is_list(Removals),
+       (Commit =:= true orelse Commit =:= false) ->
+    handle_cell(St, ReqId, CellsDir, Forms, Removals, Commit, <<>>);
+
+handle_call_idle(St, {ReqId, cell, CellsDir, Forms, Removals, Commit, CellIdBin})
+  when is_list(CellsDir), is_list(Forms), is_list(Removals),
+       (Commit =:= true orelse Commit =:= false), is_binary(CellIdBin) ->
+    handle_cell(St, ReqId, CellsDir, Forms, Removals, Commit, CellIdBin);
+
+handle_call_idle(St, {ReqId, run_cell, SlotIndex}) when is_integer(SlotIndex) ->
+    K = St#st.k,
+    case (SlotIndex >= 0 andalso SlotIndex < K) andalso maps:is_key(SlotIndex, St#st.slots) of
+        true ->
+            {Mod, Args, Removals, Commit, CellIdBin} = maps:get(SlotIndex, St#st.slots),
+            start_cell_worker(St, ReqId, Mod, Args, Removals, Commit, CellIdBin);
+        false ->
+            Msg = unicode:characters_to_binary(io_lib:format("no loaded cell for slot ~p", [SlotIndex])),
+            send_reply(St, {reply, ReqId, error, Msg, <<>>}),
+            idle_loop(St)
+    end;
+
+handle_call_idle(St, {ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames})
+  when is_binary(CellIdBin), is_list(SnapNames), is_list(LiveNames) ->
+    case lists:all(fun is_atom/1, SnapNames) andalso lists:all(fun is_atom/1, LiveNames) of
+        false ->
+            send_reply(St, {reply, ReqId, error, <<"bad request">>, <<>>}),
+            idle_loop(St);
+        true ->
+            SnapMap = case CellIdBin of
+                <<>> -> #{};
+                _ -> maps:get(CellIdBin, St#st.snapshots, #{})
+            end,
+            SnapPairs = inspect_pairs(SnapNames, fun(N) -> maps:find(N, SnapMap) end),
+            LivePairs = inspect_pairs(LiveNames, fun(N) -> erl_eval:binding(N, St#st.bindings) end),
+            send_reply(St, {reply, ReqId, ok, {SnapPairs, LivePairs}, <<>>}),
+            idle_loop(St)
+    end;
+
+handle_call_idle(St, Term) ->
+    send_reply(St, {reply, element(1, Term), error, <<"bad request">>, <<>>}),
+    idle_loop(St).
+
+handle_compile_cell(St, ReqId, CellsDir, Forms, Removals, Commit, CellIdBin) ->
     case extract_cell_parts(Forms) of
         {ok, Clause, _Params, Args, Arity} ->
             case compile_into_slot(St, CellsDir, Clause, Arity) of
                 {ok, SlotIdx, SourcePath, Mod} ->
-                    NewSlots = maps:put(SlotIdx, {Mod, Args, Removals, Commit}, St#st.slots),
+                    NewSlots = maps:put(SlotIdx, {Mod, Args, Removals, Commit, CellIdBin}, St#st.slots),
                     St2 = St#st{slots = NewSlots, next_slot = (SlotIdx + 1) rem St#st.k},
                     Payload = {SlotIdx, unicode:characters_to_binary(SourcePath), Mod},
                     send_reply(St2, {reply, ReqId, ok, Payload, <<>>}),
@@ -164,17 +218,15 @@ handle_call_idle(St, {ReqId, compile_cell, CellsDir, Forms, Removals, Commit})
         {error, BadBin} ->
             send_reply(St, {reply, ReqId, error, BadBin, <<>>}),
             idle_loop(St)
-    end;
+    end.
 
-handle_call_idle(St, {ReqId, cell, CellsDir, Forms, Removals, Commit})
-  when is_list(CellsDir), is_list(Forms), is_list(Removals),
-       (Commit =:= true orelse Commit =:= false) ->
+handle_cell(St, ReqId, CellsDir, Forms, Removals, Commit, CellIdBin) ->
     case extract_cell_parts(Forms) of
         {ok, Clause, _Params, Args, Arity} ->
             case compile_into_slot(St, CellsDir, Clause, Arity) of
                 {ok, SlotIdx, _SourcePath, Mod} ->
                     St2 = St#st{next_slot = (SlotIdx + 1) rem St#st.k},
-                    start_cell_worker(St2, ReqId, Mod, Args, Removals, Commit);
+                    start_cell_worker(St2, ReqId, Mod, Args, Removals, Commit, CellIdBin);
                 {error, ReasonBin} ->
                     send_reply(St, {reply, ReqId, error, ReasonBin, <<>>}),
                     idle_loop(St)
@@ -182,27 +234,20 @@ handle_call_idle(St, {ReqId, cell, CellsDir, Forms, Removals, Commit})
         {error, BadBin} ->
             send_reply(St, {reply, ReqId, error, BadBin, <<>>}),
             idle_loop(St)
-    end;
+    end.
 
-handle_call_idle(St, {ReqId, run_cell, SlotIndex}) when is_integer(SlotIndex) ->
-    K = St#st.k,
-    case (SlotIndex >= 0 andalso SlotIndex < K) andalso maps:is_key(SlotIndex, St#st.slots) of
-        true ->
-            {Mod, Args, Removals, Commit} = maps:get(SlotIndex, St#st.slots),
-            start_cell_worker(St, ReqId, Mod, Args, Removals, Commit);
-        false ->
-            Msg = unicode:characters_to_binary(io_lib:format("no loaded cell for slot ~p", [SlotIndex])),
-            send_reply(St, {reply, ReqId, error, Msg, <<>>}),
-            idle_loop(St)
-    end;
-
-handle_call_idle(St, Term) ->
-    send_reply(St, {reply, element(1, Term), error, <<"bad request">>, <<>>}),
-    idle_loop(St).
+inspect_pairs(Names, Finder) ->
+    lists:foldr(fun(N, Acc) ->
+        case Finder(N) of
+            {ok, V} -> [{N, format_inspect_value(V)} | Acc];
+            {value, V} -> [{N, format_inspect_value(V)} | Acc];
+            _ -> Acc
+        end
+    end, [], Names).
 
 %% --- Start worker and busy loop ---
 
-start_cell_worker(St, CellReqId, Mod, Args, Removals, Commit) ->
+start_cell_worker(St, CellReqId, Mod, Args, Removals, Commit, CellIdBin) ->
     Collector = start_collector(?CELL_COLLECTOR_MAX_BYTES),
     BindingsSnapshot = St#st.bindings,
     Session = self(),
@@ -211,7 +256,7 @@ start_cell_worker(St, CellReqId, Mod, Args, Removals, Commit) ->
     end),
     St2 = St#st{
         worker = Worker, mon = MonRef, collector = Collector, cell_req = CellReqId,
-        commit = Commit, removals = Removals
+        cell_id = CellIdBin, commit = Commit, removals = Removals
     },
     busy_loop(St2).
 
@@ -245,20 +290,28 @@ busy_loop(St = #st{worker = Worker, mon = MonRef, cell_req = CellReqId, collecto
 
 clear_busy(St) ->
     St#st{worker = undefined, mon = undefined, collector = undefined,
-          cell_req = undefined, commit = true, removals = []}.
+          cell_req = undefined, cell_id = <<>>, commit = true, removals = []}.
 
 finish_cell_result(St, Result, Printed) ->
     CellReqId = St#st.cell_req,
     Bindings = St#st.bindings,
     case Result of
         {ok_value, Value, Pairs} ->
+            finish_cell_result(St, {ok_value, Value, Pairs, []}, Printed);
+        {ok_value, Value, Pairs, InputPairs} ->
             NewBindings = case St#st.commit of
                 true -> apply_bindings(Bindings, St#st.removals, Pairs);
                 false -> Bindings
             end,
+            NewSnapshots = case {St#st.commit, St#st.cell_id} of
+                {true, IdBin} when is_binary(IdBin), IdBin =/= <<>> ->
+                    maps:put(IdBin, maps:from_list(InputPairs), St#st.snapshots);
+                _ ->
+                    St#st.snapshots
+            end,
             ReprBin = try eel_rt:repr(Value) catch _:_ -> <<"undefined">> end,
             send_reply(St, {reply, CellReqId, ok, ReprBin, Printed}),
-            idle_loop((clear_busy(St))#st{bindings = NewBindings});
+            idle_loop((clear_busy(St))#st{bindings = NewBindings, snapshots = NewSnapshots});
         {error_value, Mod, Class, Reason, Stack} ->
             Payload = format_error_reason(Mod, Class, Reason, Stack),
             send_reply(St, {reply, CellReqId, error, Payload, Printed}),
@@ -280,8 +333,10 @@ cell_worker(Session, CellReqId, Mod, Args, Bindings, Collector) ->
             ArgValues = [arg_value(Arg, Bindings) || Arg <- Args],
             Raw = erlang:apply(Mod, run, ArgValues),
             case Raw of
-                {eel_cell, Value, Pairs} when is_list(Pairs) -> {ok_value, Value, Pairs};
-                Other -> {ok_value, Other, []}
+                {eel_cell, Value, Pairs} when is_list(Pairs) -> {ok_value, Value, Pairs, []};
+                {eel_cell, Value, Pairs, InputPairs} when is_list(Pairs), is_list(InputPairs) ->
+                    {ok_value, Value, Pairs, InputPairs};
+                Other -> {ok_value, Other, [], []}
             end
         catch
             Class:Reason:Stack -> {error_value, Mod, Class, Reason, Stack}
@@ -381,6 +436,27 @@ to_utf8_bin(T) ->
         Bin when is_binary(Bin) -> Bin
     catch
         _:_ -> unicode:characters_to_binary(io_lib:format("~p", [T]))
+    end.
+
+%% One-line value text for hover hints (spec.md §27.2): fun/<arity> for functions,
+%% eel_rt:repr otherwise, CR/LF escaped to \n, at most 512 codepoints with … ellipsis.
+format_inspect_value(V) when is_function(V) ->
+    {arity, Arity} = erlang:fun_info(V, arity),
+    unicode:characters_to_binary([<<"fun/">>, integer_to_binary(Arity)]);
+format_inspect_value(V) ->
+    Raw = try eel_rt:repr(V) catch _:_ -> unicode:characters_to_binary(io_lib:format("~p", [V])) end,
+    Chars0 = case unicode:characters_to_list(Raw) of
+        L when is_list(L) -> L;
+        _ -> unicode:characters_to_list(unicode:characters_to_binary(io_lib:format("~p", [V])))
+    end,
+    Chars = case is_list(Chars0) of
+        true -> Chars0;
+        false -> binary_to_list(Raw)
+    end,
+    Flat = lists:flatmap(fun(10) -> [92, 110]; (13) -> [92, 110]; (C) -> [C] end, Chars),
+    case length(Flat) > 512 of
+        true -> unicode:characters_to_binary(lists:sublist(Flat, 511) ++ [16#2026]);
+        false -> unicode:characters_to_binary(Flat)
     end.
 
 %% --- Collector (I/O server via group_leader) ---

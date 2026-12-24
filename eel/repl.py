@@ -165,28 +165,31 @@ class ErlangRepl:
         # Bindings keys in erl_eval are Erlang variable atoms ('X' for eel `x`).
         return [Atom(variable_name(name)) for name in removals]
 
-    def eval_cell(self, forms: list, removals=(), commit: bool = True) -> tuple[str, str, str]:
+    def eval_cell(self, forms: list, removals=(), commit: bool = True, *,
+                  cell_id: str | None = None) -> tuple[str, str, str]:
         """Compile and run a cell in a pool slot; return ``(status, printed, value_text)``.
 
         ``status`` is ``"ok"`` or ``"error"``; for ``"error"`` `value_text` is the reason
         text without the ``eel runtime error:`` prefix (``Runner`` adds that prefix).
         On a fatal transport/process failure raises ``RuntimeError`` (no cell reply exists).
+        A non-empty `cell_id` adds ``CellIdBin`` as the 7th frame element (input snapshot).
         """
         commit_atom = Atom("true") if commit else Atom("false")
-        reply = self._rpc(
-            (
-                Atom("cell"),
-                str(self._cells_dir),
-                forms,
-                self._removal_atoms(removals),
-                commit_atom,
-            ),
-            timeout=None,
+        tail = (
+            Atom("cell"),
+            str(self._cells_dir),
+            forms,
+            self._removal_atoms(removals),
+            commit_atom,
         )
+        if isinstance(cell_id, str) and cell_id != "":
+            tail = tail + (cell_id.encode("utf-8"),)
+        reply = self._rpc(tail, timeout=None)
         return self._cell_reply(reply)
 
     def compile_cell(
-        self, forms: list, cells_dir=None, removals=(), commit: bool = True
+        self, forms: list, cells_dir=None, removals=(), commit: bool = True, *,
+        cell_id: str | None = None
     ) -> tuple[int, str, str]:
         """Compile and load a cell into a pool slot without running it (Debug Cell).
 
@@ -195,20 +198,49 @@ class ErlangRepl:
         """
         commit_atom = Atom("true") if commit else Atom("false")
         dir_str = str(cells_dir) if cells_dir is not None else str(self._cells_dir)
-        status, payload, _extra = self._rpc(
-            (
-                Atom("compile_cell"),
-                dir_str,
-                forms,
-                self._removal_atoms(removals),
-                commit_atom,
-            ),
-            timeout=120.0,
+        tail = (
+            Atom("compile_cell"),
+            dir_str,
+            forms,
+            self._removal_atoms(removals),
+            commit_atom,
         )
+        if isinstance(cell_id, str) and cell_id != "":
+            tail = tail + (cell_id.encode("utf-8"),)
+        status, payload, _extra = self._rpc(tail, timeout=120.0)
         if status != Atom("ok"):
             raise EelError(self._decode_text(payload))
         slot_index, source_bin, mod_atom = payload
         return int(slot_index), self._decode_text(source_bin), str(mod_atom)
+
+    def inspect_values(
+        self, cell_id: str | None, snap_names=(), live_names=()
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Read-only values for hover hints (spec.md §7.1, §27.3.2); never starts a worker.
+
+        `snap_names` atoms are read only from ``snapshots[CellIdBin]``, `live_names` atoms
+        only from live `Bindings`.  Uses ``timeout=None`` strictly: a finite timeout in
+        `FrameClient.request` kills the REPL process on expiry.
+        """
+        cell_id_bin = (
+            cell_id.encode("utf-8") if isinstance(cell_id, str) and cell_id != "" else b""
+        )
+        status, payload, _extra = self._rpc(
+            (
+                Atom("inspect_cell"),
+                cell_id_bin,
+                [Atom(a) for a in snap_names],
+                [Atom(a) for a in live_names],
+            ),
+            timeout=None,
+        )
+        if status != Atom("ok"):
+            raise RuntimeError(self._decode_text(payload))
+        snap_pairs, live_pairs = payload
+        return (
+            {str(k): bytes(v).decode("utf-8") for k, v in snap_pairs},
+            {str(k): bytes(v).decode("utf-8") for k, v in live_pairs},
+        )
 
     def run_cell(self, slot_index: int) -> tuple[str, str, str]:
         """Run a module previously loaded by ``compile_cell`` into ``slot_index``."""

@@ -1,6 +1,6 @@
 """Notebook cells: the executed cells in the runtime are the source of truth.
 
-This module implements the model of part II of `spec.md` (§13–§26):
+This module implements the model of part II of `spec.md` (§13–§27):
 
 * the kernel keeps a record of every executed cell: its `cell_id`, the names its last
   successful execution declared (variables, functions, import aliases) and the Jupyter
@@ -367,16 +367,36 @@ class RuntimeBinding:
 
 
 class CompiledCell:
-    __slots__ = ("declarations", "forms", "fun_arities", "imports", "only_definitions")
+    __slots__ = (
+        "declarations", "forms", "fun_arities", "imports", "only_definitions", "input_names",
+    )
 
     def __init__(self, forms: list, only_definitions: bool, declarations: frozenset[str],
-                 imports: dict[str, Import], fun_arities: dict[str, int]):
+                 imports: dict[str, Import], fun_arities: dict[str, int],
+                 input_names: frozenset[str] = frozenset()):
         self.forms = forms
         self.only_definitions = only_definitions
         self.declarations = declarations
         #: The cell's own top-level imports (alias -> Import).
         self.imports = imports
         self.fun_arities = fun_arities
+        #: User input names captured for hover hints (spec.md §27); empty unless captured.
+        self.input_names = input_names
+
+
+class InputSnapshot:
+    """Metadata of a cell's last successful committing run (values live in BEAM `snapshots`)."""
+
+    __slots__ = ("source", "execution_count", "input_names", "declarations", "imports")
+
+    def __init__(self, source: str, execution_count: int,
+                 input_names: frozenset[str], declarations: frozenset[str],
+                 imports: dict[str, Import]):
+        self.source = source
+        self.execution_count = execution_count
+        self.input_names = input_names
+        self.declarations = declarations
+        self.imports = imports
 
 
 class PreparedCell:
@@ -424,6 +444,8 @@ class NotebookSession:
         #: run's cell result lives in the REPL `Bindings` under its own variable atom
         #: (see `_result_binding_atom`), so `_`, `__` and `_<n>` are just parameter reads.
         self.result_history: list[int] = []
+        #: cell_id -> metadata of the last successful committing snapshot (§27.1).
+        self.input_snapshots: dict[str, InputSnapshot] = {}
         self._scan_cache: dict[str, DeclarationScan | EelError] = {}
 
     @property
@@ -589,6 +611,7 @@ class NotebookSession:
             prepared.source, prepared.declarations, live_values, live_imports,
             result_history=self.result_history,
             save_result_count=prepared.execution_count,
+            capture_inputs=True,
         )
 
 
@@ -628,6 +651,17 @@ class NotebookSession:
         if count in self.result_history:
             self.result_history.remove(count)
         self.result_history.append(count)
+        self.input_snapshots[origin] = InputSnapshot(
+            source=prepared.source,
+            execution_count=prepared.execution_count,
+            input_names=compiled.input_names,
+            declarations=frozenset(prepared.declarations),
+            imports={
+                name: b.entry
+                for name, b in self.imports.items()
+                if b.origin != origin and b.entry is not None
+            },
+        )
 
 
 # ---- compiling one cell against the live runtime -----------------------------------
@@ -791,6 +825,7 @@ def compile_cell_language(
     *,
     result_history=(),
     save_result_count: int | None = None,
+    capture_inputs: bool = False,
 ) -> CompiledCell:
     """Language pass of a cell without notebook ownership (`prepare`) and without running.
 
@@ -821,6 +856,7 @@ def compile_cell_language(
         tree, chars, body_nodes, declarations, own_imports,
         live_values, live_imports, value_names, only_definitions,
         extra_inputs=extra_inputs, save_result=save_result,
+        capture_inputs=capture_inputs,
     )
 
 
@@ -865,6 +901,7 @@ def _compile_nodes(
     *,
     extra_inputs: frozenset[str] = frozenset(),
     save_result=None,
+    capture_inputs: bool = False,
 ) -> CompiledCell:
     input_values = {
         name: binding for name, binding in live_values.items()
@@ -925,7 +962,15 @@ def _compile_nodes(
                 f"declaration {name!r} is not bound after analysis"
             )
 
+    hint_input_names = (
+        sorted(name for name in params if name in input_values)
+        if capture_inputs else None
+    )
     return CompiledCell(
-        cell_form(body_nodes, fn, module, params, value_names, save_result=save_result),
+        cell_form(
+            body_nodes, fn, module, params, value_names, save_result=save_result,
+            input_hint_names=hint_input_names,
+        ),
         only_definitions, declarations, own_imports, fun_arities,
+        input_names=frozenset(hint_input_names or ()),
     )

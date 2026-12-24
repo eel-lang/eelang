@@ -110,7 +110,9 @@ class Runner:
         # a single execution path committing removals with the cell run itself.
         if debug is None:
             status, printed, value = self._eval(
-                lambda: self.repl.eval_cell(compiled.forms, prepared.removals, True)
+                lambda: self.repl.eval_cell(
+                    compiled.forms, prepared.removals, True, cell_id=prepared.target
+                )
             )
         else:
             cell, bridge = debug
@@ -120,6 +122,7 @@ class Runner:
                     cells_dir=str(bridge.cells_dir),
                     removals=prepared.removals,
                     commit=True,
+                    cell_id=prepared.target,
                 )
             except EelError as exc:
                 return "error", "", error_text(exc)
@@ -229,6 +232,11 @@ class Runner:
     def close(self) -> None:
         self.repl.close()
 
+    def _compute_inspect_hint(self, code, cursor_pos, cell_id=None) -> dict:
+        from .hover import compute_inspect_hint
+
+        return compute_inspect_hint(self, code, cursor_pos, cell_id=cell_id)
+
 
 def _save_wait_seconds() -> float:
     """The save grace period of a real kernel process.
@@ -299,6 +307,7 @@ class _InterruptDispatcher:
 def _kernel_class():
     """Build the Kernel subclass; ipykernel is imported only when a kernel is actually run."""
     from ipykernel.kernelbase import Kernel
+    from ipykernel.jsonutil import json_clean
 
     class EelKernel(Kernel):
         implementation = "eel"
@@ -448,6 +457,34 @@ def _kernel_class():
                 code, cell_id=cell_id, execution_count=self.execution_count,
                 save_wait=save_wait,
             )
+
+        def _compute_inspect_hint(self, code, cursor_pos, cell_id=None) -> dict:
+            from .hover import compute_inspect_hint
+
+            return compute_inspect_hint(self.runner, code, cursor_pos, cell_id=cell_id)
+
+        async def do_inspect(self, code, cursor_pos, detail_level=0, omit_sections=()):
+            return self._compute_inspect_hint(code, cursor_pos, cell_id=None)
+
+        async def inspect_request(self, stream, ident, parent):
+            if not self.session:
+                return
+            content = parent["content"]
+            meta = content.get("metadata")
+            if (
+                isinstance(meta, dict)
+                and isinstance(meta.get("cellId"), str)
+                and meta.get("cellId") != ""
+            ):
+                cell_id = meta["cellId"]
+            else:
+                cell_id = None
+            reply_content = self._compute_inspect_hint(
+                content["code"], content["cursor_pos"], cell_id=cell_id
+            )
+            reply_content = json_clean(reply_content)
+            msg = self.session.send(stream, "inspect_reply", reply_content, parent, ident)
+            self.log.debug("%s", msg)
 
         async def do_debug_request(self, msg):
             """A Jupyter debug_request (the payload is DAP JSON): proxy it to `edb dap`.

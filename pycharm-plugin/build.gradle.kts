@@ -27,6 +27,9 @@ dependencies {
         bundledPlugin("PythonCore")
         // Jupyter execution listener: saves an eel notebook before its cell is sent to the kernel
         bundledPlugin("intellij.jupyter")
+        // ObjectNode / TreeNode appear in public Jupyter message APIs (inspect_request / inspect_reply)
+        bundledModule("intellij.libraries.jackson.databind")
+        bundledModule("intellij.libraries.jackson")
         testFramework(TestFrameworkType.Platform)
         // the IntelliJ Plugin Verifier CLI, used by `./gradlew verifyPlugin`
         pluginVerifier()
