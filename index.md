@@ -105,7 +105,7 @@ _Python + Erlang distribution_
 
 The target platform is a distribution combining Python and Erlang, bringing the CPython and BEAM ecosystems closer — like [Hornbeam](https://hornbeam.dev).
 
-## Stdlib, _OOP style_
+## Python-like stdlib _(OOP-style)_
 
 Data methods below never change their receiver, and every method name and arity is checked against a fixed whitelist. To transform a collection, use the `map(f, xs)` or `reduce(f, xs, initial)` functions — they take lists, tuples, strings (iterated by Unicode codepoint) and map keys — or write a comprehension. Pid and application handles are the intentional exception to purity: they inspect or act on live runtime entities.
 
@@ -182,20 +182,18 @@ _2
 _Cells that only define names stay quiet; `_2` recalls what the second run produced._
 
 ### Getting the kernel running
-_install the extra, register the kernelspec_
+_install extra, register kernel_
 
-A base install of `eelang` includes the compiler, project build and run commands, a terminal shell and batch notebook execution without pulling in Jupyter packages. For interactive notebooks, install the extra with `pip install "eelang[notebook]"` and register the kernel with `python -m eel install-kernel`.
+Run `pip install "eelang[notebook]"` and `python -m eel install-kernel`.
 
-- `python -m eel install-kernel --prefix ENV` writes the kernelspec into a specific environment; `eel install-kernel` invokes the same command.
-- `eel shell` opens a terminal REPL, while `eel run-notebook FILE.ipynb` runs a saved notebook in cell order without rewriting the file.
-- To use Debug Cell from PyCharm, build `edb` with Erlang/OTP 29+ and put it on `PATH` or point `EEL_EDB` at it — the kernel speaks to `edb dap` on PyCharm's behalf.
+- Add `--prefix ENV` to target a specific environment.
+- `eel shell` — REPL; `eel run-notebook FILE.ipynb` — batch run without rewriting the file.
+- Debug Cell needs `edb` (Erlang/OTP 29+) on `PATH` or in `EEL_EDB`.
 
 ### How a live session remembers
-_the runtime decides what a cell sees_
+_live session scope_
 
-A cell can read names from every cell that has already completed successfully, regardless of where that cell sits in the document. The runtime session, rather than the saved `.ipynb`, defines what is in scope.
+Cells see names from all successfully run cells, in any order.
 
-- Each live name belongs to exactly one cell; no other cell can claim that name while its owner holds it.
-- An owner can re-run at any time and in any order. Its new values commit only on full success — failed or interrupted runs leave bindings and history untouched.
-- Derived values never recalculate by themselves: when an input changes, re-run the cell that computed from it.
-- `_` and `__` refer to the last two successful results, and `_<n>` recalls the result of execution number `n`.
+- Each name belongs to one cell; failed runs leave bindings untouched.
+- Dependents update only on re-run; `_`/`__`/`_<n>` recall past results.

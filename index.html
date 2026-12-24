@@ -137,7 +137,7 @@
   <!-- STANDARD LIBRARY -->
   <section class="stdlib" id="stdlib">
     <div class="std-head">
-      <h2>Stdlib, <span class="muted">OOP style</span></h2>
+      <h2>Python-like stdlib <span class="muted">(OOP-style)</span></h2>
       <p class="std-note">Data methods below never change their receiver, and every method name and arity is checked against a fixed whitelist. To transform a collection, use the <code>map(f, xs)</code> or <code>reduce(f, xs, initial)</code> functions — they take lists, tuples, strings (iterated by Unicode codepoint) and map keys — or write a comprehension. Pid and application handles are the intentional exception to purity: they inspect or act on live runtime entities.</p>
     </div>
 
@@ -277,24 +277,22 @@ except BadIndex <span class="k">as</span> e:
       <article class="jp-note">
         <span class="idx">01</span>
         <h3>Getting the kernel running</h3>
-          <p class="sub">install the extra, register the kernelspec</p>
-          <p class="desc">A base install of <code>eelang</code> includes the compiler, project build and run commands, a terminal shell and batch notebook execution without pulling in Jupyter packages. For interactive notebooks, install the extra with <code>pip install &quot;eelang[notebook]&quot;</code> and register the kernel with <code>python -m eel install-kernel</code>.</p>
+          <p class="sub">install extra, register kernel</p>
+          <p class="desc">Run <code>pip install &quot;eelang[notebook]&quot;</code> and <code>python -m eel install-kernel</code>.</p>
           <ul>
-            <li><code>python -m eel install-kernel --prefix ENV</code> writes the kernelspec into a specific environment; <code>eel install-kernel</code> invokes the same command.</li>
-            <li><code>eel shell</code> opens a terminal REPL, while <code>eel run-notebook FILE.ipynb</code> runs a saved notebook in cell order without rewriting the file.</li>
-            <li>To use Debug Cell from PyCharm, build <code>edb</code> with Erlang/OTP 29+ and put it on <code>PATH</code> or point <code>EEL_EDB</code> at it — the kernel speaks to <code>edb dap</code> on PyCharm&#x27;s behalf.</li>
+            <li>Add <code>--prefix ENV</code> to target a specific environment.</li>
+            <li><code>eel shell</code> — REPL; <code>eel run-notebook FILE.ipynb</code> — batch run without rewriting the file.</li>
+            <li>Debug Cell needs <code>edb</code> (Erlang/OTP 29+) on <code>PATH</code> or in <code>EEL_EDB</code>.</li>
           </ul>
       </article>
       <article class="jp-note">
         <span class="idx">02</span>
         <h3>How a live session remembers</h3>
-          <p class="sub">the runtime decides what a cell sees</p>
-          <p class="desc">A cell can read names from every cell that has already completed successfully, regardless of where that cell sits in the document. The runtime session, rather than the saved <code>.ipynb</code>, defines what is in scope.</p>
+          <p class="sub">live session scope</p>
+          <p class="desc">Cells see names from all successfully run cells, in any order.</p>
           <ul>
-            <li>Each live name belongs to exactly one cell; no other cell can claim that name while its owner holds it.</li>
-            <li>An owner can re-run at any time and in any order. Its new values commit only on full success — failed or interrupted runs leave bindings and history untouched.</li>
-            <li>Derived values never recalculate by themselves: when an input changes, re-run the cell that computed from it.</li>
-            <li><code>_</code> and <code>__</code> refer to the last two successful results, and <code>_&lt;n&gt;</code> recalls the result of execution number <code>n</code>.</li>
+            <li>Each name belongs to one cell; failed runs leave bindings untouched.</li>
+            <li>Dependents update only on re-run; <code>_</code>/<code>__</code>/<code>_&lt;n&gt;</code> recall past results.</li>
           </ul>
       </article>
       </div>
