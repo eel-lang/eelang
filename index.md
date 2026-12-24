@@ -19,13 +19,13 @@ footer: Eel · Python-shaped syntax, Erlang behaviour.
   - In the Jupyter section, a ```notebook block splits cells on `---` and marks output with `=>`.
 -->
 
-# Simplified Python on the _BEAM_
+# Simplified Python _on the BEAM_
 
 Use Python's grammar for functions, patterns, comprehensions, slices and f-strings, then let Erlang semantics run the program. Names bind once, `=` matches patterns, capitalized words are atoms, and processes communicate by message.
 
 [Browse the repository](https://github.com/eel-lang/eelang)
 
-### fib.eel
+### Fib.eel
 _Two arities under one name · guarded recursion that returns 55 for input 10_
 
 ```python
@@ -40,7 +40,7 @@ def fib(n):
     fib(n, 0, 1)
 ```
 
-### mailbox.eel
+### Mailbox.eel
 _A spawned worker answers a message before the timeout · the round trip returns 42_
 
 ```python
@@ -62,7 +62,7 @@ def main():
             -1
 ```
 
-### patterns.eel
+### Patterns.eel
 _Type patterns, list tails and literal map keys · slices leave the source list untouched_
 
 ```python
@@ -118,7 +118,7 @@ Data methods below never change their receiver, and every method name and arity 
 
 ### Lists
 - `map(lambda x: x * x, [1, 2, 3])` — maps a function over a list and returns a plain new list
-- `[3, 1, 2, 1].filter(lambda x: x > 1)` — keeps elements whose test is truthy, leaving the source list alone
+- `filter(lambda x: x > 1, [3, 1, 2, 1])` — keeps elements whose test is truthy, leaving the source list alone
 - `[3, 1, 2, 1].sort_desc()` — returns a descending copy; `sort` sorts ascending and both accept a key function
 - `[1, [2, [3]], 4].flatten()` — unpacks nested lists recursively into one flat list
 - `[1, 1.0, 2].unique()` — drops strict duplicates in first-seen order, keeping `1` and `1.0` apart

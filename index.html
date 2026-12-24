@@ -34,7 +34,7 @@
   <!-- HERO -->
   <section class="hero">
     <div class="hero-left">
-      <h1>Simplified Python on the <span class="muted">BEAM</span></h1>
+      <h1>Simplified Python <span class="muted">on the BEAM</span></h1>
       <p class="hero-sub">Use Python&#x27;s grammar for functions, patterns, comprehensions, slices and f-strings, then let Erlang semantics run the program. Names bind once, <code>=</code> matches patterns, capitalized words are atoms, and processes communicate by message.</p>
 
 <a class="after-link" href="https://github.com/eel-lang/eelang">Browse the repository</a>
@@ -44,9 +44,9 @@
     <div class="hero-right">
       <div class="viewer" data-tabs>
         <div class="viewer-tabs" role="tablist" aria-label="Sample Eel programs">
-          <button class="vtab" id="tab-0" role="tab" aria-selected="true" aria-controls="panel-0" type="button">fib.eel</button>
-          <button class="vtab" id="tab-1" role="tab" aria-selected="false" aria-controls="panel-1" tabindex="-1" type="button">mailbox.eel</button>
-          <button class="vtab" id="tab-2" role="tab" aria-selected="false" aria-controls="panel-2" tabindex="-1" type="button">patterns.eel</button>
+          <button class="vtab" id="tab-0" role="tab" aria-selected="true" aria-controls="panel-0" type="button">Fib.eel</button>
+          <button class="vtab" id="tab-1" role="tab" aria-selected="false" aria-controls="panel-1" tabindex="-1" type="button">Mailbox.eel</button>
+          <button class="vtab" id="tab-2" role="tab" aria-selected="false" aria-controls="panel-2" tabindex="-1" type="button">Patterns.eel</button>
         </div>
         <div class="viewer-body">
           <div class="viewer-panel" id="panel-0" role="tabpanel" aria-labelledby="tab-0">
@@ -156,7 +156,7 @@
         <h3 class="std-label">Lists</h3>
         <ul>
           <li><span class="std-code"><code>map(lambda x: x * x, [1, 2, 3])</code></span><span>maps a function over a list and returns a plain new list</span></li>
-          <li><span class="std-code"><code>[3, 1, 2, 1].filter(lambda x: x &gt; 1)</code></span><span>keeps elements whose test is truthy, leaving the source list alone</span></li>
+          <li><span class="std-code"><code>filter(lambda x: x &gt; 1, [3, 1, 2, 1])</code></span><span>keeps elements whose test is truthy, leaving the source list alone</span></li>
           <li><span class="std-code"><code>[3, 1, 2, 1].sort_desc()</code></span><span>returns a descending copy; <code>sort</code> sorts ascending and both accept a key function</span></li>
           <li><span class="std-code"><code>[1, [2, [3]], 4].flatten()</code></span><span>unpacks nested lists recursively into one flat list</span></li>
           <li><span class="std-code"><code>[1, 1.0, 2].unique()</code></span><span>drops strict duplicates in first-seen order, keeping <code>1</code> and <code>1.0</code> apart</span></li>
