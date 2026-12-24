@@ -166,13 +166,15 @@ class ErlangRepl:
         return [Atom(variable_name(name)) for name in removals]
 
     def eval_cell(self, forms: list, removals=(), commit: bool = True, *,
-                  cell_id: str | None = None) -> tuple[str, str, str]:
+                  cell_id: str | None = None,
+                  snap_names=()) -> tuple[str, str, str]:
         """Compile and run a cell in a pool slot; return ``(status, printed, value_text)``.
 
         ``status`` is ``"ok"`` or ``"error"``; for ``"error"`` `value_text` is the reason
         text without the ``eel runtime error:`` prefix (``Runner`` adds that prefix).
         On a fatal transport/process failure raises ``RuntimeError`` (no cell reply exists).
-        A non-empty `cell_id` adds ``CellIdBin`` as the 7th frame element (input snapshot).
+        A non-empty `cell_id` (or non-empty `snap_names`) adds ``CellIdBin`` and ``SnapNames``
+        (input atom names read by session from its pre-commit `Bindings`, spec.md §27.2).
         """
         commit_atom = Atom("true") if commit else Atom("false")
         tail = (
@@ -182,14 +184,17 @@ class ErlangRepl:
             self._removal_atoms(removals),
             commit_atom,
         )
-        if isinstance(cell_id, str) and cell_id != "":
-            tail = tail + (cell_id.encode("utf-8"),)
+        cid_bin = (
+            cell_id.encode("utf-8") if isinstance(cell_id, str) and cell_id != "" else b""
+        )
+        if cid_bin or snap_names:
+            tail = tail + (cid_bin, [Atom(a) for a in snap_names])
         reply = self._rpc(tail, timeout=None)
         return self._cell_reply(reply)
 
     def compile_cell(
         self, forms: list, cells_dir=None, removals=(), commit: bool = True, *,
-        cell_id: str | None = None
+        cell_id: str | None = None, snap_names=()
     ) -> tuple[int, str, str]:
         """Compile and load a cell into a pool slot without running it (Debug Cell).
 
@@ -205,8 +210,11 @@ class ErlangRepl:
             self._removal_atoms(removals),
             commit_atom,
         )
-        if isinstance(cell_id, str) and cell_id != "":
-            tail = tail + (cell_id.encode("utf-8"),)
+        cid_bin = (
+            cell_id.encode("utf-8") if isinstance(cell_id, str) and cell_id != "" else b""
+        )
+        if cid_bin or snap_names:
+            tail = tail + (cid_bin, [Atom(a) for a in snap_names])
         status, payload, _extra = self._rpc(tail, timeout=120.0)
         if status != Atom("ok"):
             raise EelError(self._decode_text(payload))

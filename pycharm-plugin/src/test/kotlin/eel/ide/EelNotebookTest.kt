@@ -1,5 +1,8 @@
 package eel.ide
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonNull
+import com.google.gson.JsonObject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
@@ -73,9 +76,56 @@ class EelNotebookTest : BasePlatformTestCase() {
         assertEquals(emptyList<String>(), annotatorMessages(python))
     }
 
-    fun test_a_cell_can_use_a_name_declared_in_a_later_cell() {
-        val python = pythonViewOf(twoCellNotebook("x", "x = 1"))
-        assertEquals(emptyList<String>(), annotatorMessages(python))
+    fun test_a_cell_reads_names_from_cells_above_it_in_document_order() {
+        assertEquals(emptyList<String>(), annotatorMessages(pythonViewOf(cellsNotebook("eel", "x = 1", "x"))))
+        assertEquals(
+            emptyList<String>(),
+            annotatorMessages(pythonViewOf(cellsNotebook("eel", "def f(x):\n    x\n", "f(1)"))),
+        )
+    }
+
+    fun test_a_cell_does_not_read_a_name_declared_only_in_a_cell_below() {
+        assertEquals(
+            listOf("name 'x' is not defined"),
+            annotatorMessages(pythonViewOf(cellsNotebook("eel", "x", "x = 1"))),
+        )
+        assertEquals(
+            listOf("name 'f' is not defined (function f/1)"),
+            annotatorMessages(pythonViewOf(cellsNotebook("eel", "f(1)", "def f(x):\n    x"))),
+        )
+        assertEquals(
+            listOf("name 'reverse' is not defined (function reverse/1)"),
+            annotatorMessages(pythonViewOf(cellsNotebook("eel", "reverse([1, 2])", "from Lists import reverse"))),
+        )
+    }
+
+    fun test_python_unresolved_reference_inspection_does_not_duplicate_eel_diagnostics() {
+        // Like a Python notebook, `x` above `x = 14` is undefined in document order, and
+        // `y = x + 5` below `x = 14` resolves. Each undefined name is reported once by eel.
+        val three = pythonViewOf(cellsNotebook("eel", "x", "x = 14", "y = x + 5"))
+        assertEquals(listOf("name 'x' is not defined"), annotatorMessages(three))
+        assertEquals(emptyList<String>(), pythonUnresolvedReferenceMessages(three, testRootDisposable))
+
+        val declaredAbove = pythonViewOf(cellsNotebook("eel", "x = 14", "x", "y = x + 5"))
+        assertEquals(emptyList<String>(), annotatorMessages(declaredAbove))
+        assertEquals(emptyList<String>(), pythonUnresolvedReferenceMessages(declaredAbove, testRootDisposable))
+    }
+
+    fun test_unknown_names_in_an_eel_notebook_are_reported_by_eel_not_python() {
+        val python = pythonViewOf(notebook("eel", "missing_var + missing_fn(1)"))
+        assertEquals(emptyList<String>(), pythonUnresolvedReferenceMessages(python, testRootDisposable))
+        assertEquals(
+            listOf("name 'missing_var' is not defined", "name 'missing_fn' is not defined (function missing_fn/1)"),
+            annotatorMessages(python),
+        )
+    }
+
+    fun test_python_unresolved_reference_inspection_stays_on_in_a_python_notebook() {
+        val python = pythonViewOf(notebook("python3", "missing_name"))
+        assertEquals(
+            listOf("Unresolved reference 'missing_name'"),
+            pythonUnresolvedReferenceMessages(python, testRootDisposable),
+        )
     }
 
     fun test_two_cells_may_declare_the_same_name() {
@@ -252,6 +302,34 @@ class EelNotebookTest : BasePlatformTestCase() {
             }
             """.trimIndent(),
         )
+
+    private var cellNotebookSeq = 0
+
+    private fun cellsNotebook(kernel: String, vararg sources: String): VirtualFile {
+        val cells = JsonArray()
+        sources.forEachIndexed { index, source ->
+            val cell = JsonObject()
+            cell.addProperty("cell_type", "code")
+            cell.add("execution_count", JsonNull.INSTANCE)
+            cell.addProperty("id", "${index + 1}")
+            cell.add("metadata", JsonObject())
+            cell.add("outputs", JsonArray())
+            cell.add("source", JsonArray().apply { add(source) })
+            cells.add(cell)
+        }
+        val kernelspec = JsonObject().apply {
+            addProperty("display_name", kernel)
+            addProperty("language", "python")
+            addProperty("name", kernel)
+        }
+        val root = JsonObject().apply {
+            add("cells", cells)
+            add("metadata", JsonObject().apply { add("kernelspec", kernelspec) })
+            addProperty("nbformat", 4)
+            addProperty("nbformat_minor", 5)
+        }
+        return myFixture.tempDirFixture.createFile("cells-${++cellNotebookSeq}.ipynb", root.toString())
+    }
 
     private fun notebook(kernel: String, code: String): VirtualFile =
         myFixture.tempDirFixture.createFile("nb.ipynb", notebookJson(kernel, code))

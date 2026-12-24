@@ -293,8 +293,9 @@ def test_debug_cell_and_silent_with_cell_id_commit_snapshots(start_runner, tmp_p
     assert runner.session.input_snapshots["dbg"].input_names == frozenset({"x"})
     assert runner.repl.inspect_values("dbg", ["X"], []) == ({"X": "1"}, {})
 
-    # raw compile_cell + run_cell path carries CellIdBin via the 5-element slot record
+    # raw compile_cell + run_cell path carries CellIdBin and SnapNames via the 6-element slot record
     from eel.notebook import compile_cell_language, scan_declarations, RuntimeBinding
+    from eel.emit import variable_name
 
     compiled = compile_cell_language(
         "z = x * 3",
@@ -305,7 +306,8 @@ def test_debug_cell_and_silent_with_cell_id_commit_snapshots(start_runner, tmp_p
         capture_inputs=True,
     )
     slot, _sp, _mod = runner.repl.compile_cell(
-        compiled.forms, cells_dir=str(tmp_path / "raw_slots"), commit=True, cell_id="raw"
+        compiled.forms, cells_dir=str(tmp_path / "raw_slots"), commit=True, cell_id="raw",
+        snap_names=[str(variable_name(n)) for n in sorted(compiled.input_names)],
     )
     assert runner.repl.run_cell(slot)[0] == "ok"
     assert runner.repl.inspect_values("raw", ["X"], []) == ({"X": "1"}, {})
@@ -986,6 +988,10 @@ def test_s65_direct_repl_protocol_frames_and_atom_safety(start_runner):
         (Atom("inspect_cell"), b"a", [], Atom("not_list")),
         (Atom("cell"), str(repl._cells_dir), [], [], Atom("true"), "bad_cell_id"),
         (Atom("compile_cell"), str(repl._cells_dir), [], [], Atom("true"), "bad_cell_id"),
+        (Atom("cell"), str(repl._cells_dir), [], [], Atom("true"), b"c1", "not_list_snap"),
+        (Atom("cell"), str(repl._cells_dir), [], [], Atom("true"), b"c1", [123]),
+        (Atom("compile_cell"), str(repl._cells_dir), [], [], Atom("true"), b"c1", "not_list_snap"),
+        (Atom("compile_cell"), str(repl._cells_dir), [], [], Atom("true"), b"c1", [123]),
     ]
     for tail in bad_tails:
         st, pl, ex = repl._client.request(tail, timeout=10.0)
@@ -1018,6 +1024,46 @@ def test_s65_direct_repl_protocol_frames_and_atom_safety(start_runner):
     finish_end = src.index("apply_bindings(", finish_start)
     assert "list_to_atom" not in src[finish_start:finish_end]
     assert "list_to_atom" not in src[inspect_start:src.index("handle_compile_cell(", inspect_start)]
+    snap_fn_start = src.index("snapshot_input_map(Names, Bindings) ->")
+    snap_fn_end = src.index("%% --- Start worker and busy loop ---", snap_fn_start)
+    assert "list_to_atom" not in src[snap_fn_start:snap_fn_end]
+
+
+def test_snapshot_values_built_by_session_from_precommit_bindings_not_worker_message(start_runner):
+    """cell_form stays the plain {eel_cell, Value, Pairs} 3-tuple; session builds map from SnapNames."""
+    import inspect as py_inspect
+    from eel.cell import cell_form
+    from eel.notebook import compile_cell_language, scan_declarations, RuntimeBinding
+    from eel.term import Atom
+
+    assert "input_hint_names" not in py_inspect.signature(cell_form).parameters
+
+    runner = start_runner()
+    _run_ok(runner, "x = 1", "a", 1)
+    _run_ok(runner, "y = x + 1", "b", 2)
+    compiled = runner.session.compile(
+        runner.session.prepare("y = x + 1", "b", 3)
+    )
+    assert compiled.input_names == frozenset({"x"})
+    fun_form = compiled.forms[0][2]
+    clause = fun_form[2][1][0]
+    last_expr = clause[4][-1]
+    assert last_expr[0] == Atom("tuple") and len(last_expr[2]) == 3
+    assert last_expr[2][0] == (Atom("atom"), last_expr[2][0][1], Atom("eel_cell"))
+
+    forms = compile_cell_language(
+        "y = x + 5", scan_declarations("y = x + 5").names,
+        {"x": RuntimeBinding("a")}, {},
+    ).forms
+    assert runner.repl.eval_cell(
+        forms, (), True, cell_id="manual", snap_names=["X"]
+    )[0] == "ok"
+    assert runner.repl.inspect_values("manual", ["X"], []) == ({"X": "1"}, {})
+
+    assert runner.repl.eval_cell(
+        forms, (), False, cell_id="manual", snap_names=["X"]
+    )[0] == "ok"
+    assert runner.repl.inspect_values("manual", ["X"], []) == ({"X": "1"}, {})
 
 
 

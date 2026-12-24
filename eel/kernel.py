@@ -108,10 +108,14 @@ class Runner:
 
         # Empty and import-only cells also have compiled.forms (body [Pass()]); there is
         # a single execution path committing removals with the cell run itself.
+        from .emit import variable_name
+
+        snap_atoms = sorted(str(variable_name(n)) for n in compiled.input_names)
         if debug is None:
             status, printed, value = self._eval(
                 lambda: self.repl.eval_cell(
-                    compiled.forms, prepared.removals, True, cell_id=prepared.target
+                    compiled.forms, prepared.removals, True,
+                    cell_id=prepared.target, snap_names=snap_atoms,
                 )
             )
         else:
@@ -123,6 +127,7 @@ class Runner:
                     removals=prepared.removals,
                     commit=True,
                     cell_id=prepared.target,
+                    snap_names=snap_atoms,
                 )
             except EelError as exc:
                 return "error", "", error_text(exc)

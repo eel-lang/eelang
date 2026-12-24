@@ -24,3 +24,4 @@
 - `mergePaths` rebuilds function arities for new common names
 - underscore-preserving `snakeCase` matches the compiler
 - the execution listener saves only the target notebook document and propagates coroutine cancellation
+- notebook highlighting resolves cross-cell names and imports top to bottom in document order (cells above only), like a Python notebook: a name declared only below is reported by eel (`name 'x' is not defined`); Python's `Unresolved reference` inspection is disabled on eel files/notebooks so undefined names are reported once with eel's messages, and stays on for non-eel notebooks and files

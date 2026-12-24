@@ -1125,7 +1125,7 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `RpcError` (для `ErlangRepl` — фатальная ошибка сессии по §15.3, для
     stateless `CompilerProcess` — перезапуск хелпера при следующем вызове).
 - Сигнатуры методов `ErlangRepl` в Python фиксируются однозначно:
-  - `eval_cell(forms, removals=(), commit=True, *, cell_id=None) -> tuple[str, str, str]` —
+  - `eval_cell(forms, removals=(), commit=True, *, cell_id=None, snap_names=()) -> tuple[str, str, str]` —
     основной метод выполнения ячейки: возвращает прежнюю тройку `(status, printed,
     value_text)`. `status` — `"ok"` или `"error"`; `printed` — `str` захваченного
     вывода ячейки (UTF-8 текст `Printed` из ответа, с нормализацией `\r\n` → `\n`
@@ -1133,28 +1133,32 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     ячейки (`Payload.decode("utf-8")`), для `"error"` — текст причины без
     префикса `eel runtime error:` (например `"{error,badmatch} (line 3)"` или
     `"interrupted"`). Внутри вызывает запрос `{ReqId, cell, CellsDir, Forms,
-    Removals, Commit}` (прежний 6-элементный кадр, если `cell_id` не задан или
-    `""`) или расширенный 7-элементный `{ReqId, cell, CellsDir, Forms, Removals,
-    Commit, CellIdBin}` (при непустой строке `cell_id` — опциональный keyword-only
-    параметр; `CellIdBin` — Python `bytes` UTF-8 кодировки `cell_id`, в ETF
-    кодируется бинарником, на стороне Erlang `is_binary(CellIdBin)`). `CellsDir` —
+    Removals, Commit}` (прежний 6-элементный кадр, если `cell_id` пустой/`None` и
+    `snap_names` пуст) или расширенный 8-элементный `{ReqId, cell, CellsDir, Forms,
+    Removals, Commit, CellIdBin, SnapNames}` (когда `cell_id` непустой или `snap_names`
+    непуст; `cell_id` и `snap_names` — опциональные keyword-only параметры; `CellIdBin`
+    — Python `bytes` UTF-8 кодировки `cell_id` или `b""` при пустом `cell_id`, в ETF
+    кодируется бинарником, на стороне Erlang `is_binary(CellIdBin)`; `SnapNames` —
+    список `Atom(a)` имён Erlang-переменных входов из `snap_names` — строк имён атомов,
+    как `"X"`, читаемых session из своих `Bindings` до коммита). `CellsDir` —
     Python `str` пути рабочего каталога ячеек `ErlangRepl` `self._cells_dir`
     (charlist в ETF); `Removals` — список `Atom(variable_name(name))` для имён из
     `removals`; `Commit` — атом `true`/`false`, т.е. `Atom("true")`/`Atom("false")`.
     Все прежние вызовы с 1–3 позиционными аргументами работают без изменений;
-  - `compile_cell(forms, cells_dir, removals=(), commit=True, *, cell_id=None)
+  - `compile_cell(forms, cells_dir, removals=(), commit=True, *, cell_id=None, snap_names=())
     -> tuple[int, str, str]` — для Debug Cell: отправляет
     `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}` (6 элементов при
-    отсутствии/пустом `cell_id`) или `{ReqId, compile_cell, CellsDir, Forms,
-    Removals, Commit, CellIdBin}` (7 элементов при непустом `cell_id`, `CellIdBin`
-    — Python `bytes` UTF-8, keyword-only аргумент), при `ok` декодирует `Payload`
+    пустых `cell_id` и `snap_names`) или `{ReqId, compile_cell, CellsDir, Forms,
+    Removals, Commit, CellIdBin, SnapNames}` (8 элементов при непустом `cell_id` или
+    `snap_names`; `CellIdBin` — Python `bytes` UTF-8 или `b""`, `SnapNames` — список
+    атомов), при `ok` декодирует `Payload`
     кортеж `(SlotIndex, SourcePathBinary, ModAtom)` и возвращает прежнюю тройку
     `(int(SlotIndex), SourcePathBinary.decode("utf-8"), str(ModAtom))`. При
     `error` поднимает `EelError` с декодированным текстом ошибки (`Runner` ловит
     её и возвращает `("error", "", текст)` без фиксации модели и снимка);
   - `run_cell(slot_index) -> tuple[str, str, str]` — отправляет
     `{ReqId, run_cell, SlotIndex}` и возвращает ту же тройку `(status, printed,
-    value_text)`, что `eval_cell` (`cell_id` цели уже хранится в записи слота
+    value_text)`, что `eval_cell` (`cell_id` цели и `snap_names` уже хранятся в записи слота
     `Slots[SlotIndex]` — §27.2, поэтому кадр `run_cell` не меняется);
   - `inspect_values(cell_id, snap_names=(), live_names=()) -> tuple[dict[str, str], dict[str, str]]` —
     **только чтение для подсказок §27** (не исполнение ячейки: worker не
@@ -1369,14 +1373,17 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
 вернул Python `bytes`, а не список целых кодов. Индексы слотов `SlotIndex` — целые
 числа от `0` до `K - 1` включительно.
 
-- `{ReqId, cell, CellsDir, Forms, Removals, Commit}` или расширенный
-  `{ReqId, cell, CellsDir, Forms, Removals, Commit, CellIdBin}` (`CellsDir` —
-  charlist каталога ячеек для метки `{source, ...}`; `Commit` — атом `true` или
-  `false`; `Removals` — список атомов имён Erlang-переменных вида `'X'`; в
-  6-элементной форме `CellIdBin` считается `<<>>`, в 7-элементной обязан быть
-  бинарником `is_binary(CellIdBin)` — иначе сразу `error` с текстом
-  `bad request` и `<<>>` без запуска worker'а и без изменения `Bindings` и
-  `Snapshots`):
+- `{ReqId, cell, CellsDir, Forms, Removals, Commit}`, расширенный 7-элементный
+  `{ReqId, cell, CellsDir, Forms, Removals, Commit, CellIdBin}` или расширенный
+  8-элементный `{ReqId, cell, CellsDir, Forms, Removals, Commit, CellIdBin, SnapNames}`
+  (`CellsDir` — charlist каталога ячеек для метки `{source, ...}`; `Commit` — атом
+  `true` или `false`; `Removals` — список атомов имён Erlang-переменных вида `'X'`; в
+  6-элементной форме `CellIdBin` считается `<<>>` и `SnapNames = []`, в 7-элементной
+  `SnapNames = []`; в 7- и 8-элементной обязан быть бинарником `is_binary(CellIdBin)`,
+  в 8-элементной дополнительно `is_list(SnapNames)` в guard и `lists:all(fun is_atom/1,
+  SnapNames)` в начале обработчика — при нарушении сразу `error` с текстом
+  `bad request` и `<<>>` без запуска worker'а, без компиляции и без изменения `Bindings`,
+  `Snapshots` и `Slots`):
   - в session (до перехода в `busy`) компилирует `Forms` (форма вызова функции,
     как в текущем `cell_form`:
     `[{call, _, {'fun', _, {clauses, [Clause]}}, Args}]` с `Clause` →
@@ -1388,41 +1395,52 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     вычисляет значения аргументов `Args` на слепке `Bindings`, переданном ему
     при старте (`arg_value` через `erl_eval:expr` с текущими `Bindings`), и
     исполняет `Mod:run(ArgValues...)` с `group_leader = Collector`;
-  - `cell_worker` разбирает результат `Mod:run(...)` и приводит успешный кортеж к
-    единому внутреннему виду: `{eel_cell, Value, Pairs}` (3-элементный) →
-    `{ok_value, Value, Pairs, []}`, а `{eel_cell, Value, Pairs, InputPairs}`
-    (4-элементный, §27.2) → `{ok_value, Value, Pairs, InputPairs}` (с проверкой
-    `is_list(Pairs)` и `is_list(InputPairs)`); сообщение worker → session
-    `{cell_done, Pid, ReqId, Result}` остаётся 4-элементным;
-  - при успешном результате `{ok_value, Value, Pairs, InputPairs}` (в общей точке
+  - `cell_worker` разбирает результат `Mod:run(...)` и приводит успешный результат к
+    единому внутреннему виду без значений входов: `{eel_cell, Value, Pairs}` при
+    `is_list(Pairs)` → `{ok_value, Value, Pairs}` (3-элементный), прочий успешный терм
+    `Other` → `{ok_value, Other, []}`; значения входов (`InputPairs`) worker **не
+    собирает и не пересылает** — снимок входов session строит сам из своих `Bindings`;
+    сообщение worker → session `{cell_done, Pid, ReqId, Result}` остаётся 4-элементным;
+  - при успешном результате `{ok_value, Value, Pairs}` (в общей точке
     `finish_cell_result` — она общая и для пути `cell`, и для пути `run_cell`
     Debug Cell): если `Commit == true`, session в одном локальном шаге **до**
-    отправки ответа вычисляет новые значения состояния: обновляет свои `Bindings`
+    отправки ответа вычисляет новые значения состояния из `BindingsBefore = St#st.bindings`
+    (это ровно те `Bindings`, с которыми worker стартовал и от которых вычислял входы,
+    т.к. в `busy_loop` `Bindings` не меняются): обновляет свои `Bindings`
     (удаляет все привязки с именами из `Removals` через `erl_eval:del_binding` и
     добавляет/заменяет привязки из `Pairs` через `erl_eval:add_binding`) и, если
     `CellIdBin` — бинарник и `CellIdBin =/= <<>>`, полностью заменяет запись снимка
-    этой ячейки в своём поле `Snapshots` (`NewSnapshots = maps:put(CellIdBin,
-    maps:from_list(InputPairs), OldSnapshots)`, при пустом `InputPairs` —
-    пустая map `#{}`); затем вызывает `send_reply` с ответом и переходит в
-    `idle_loop` с новыми `bindings` и `snapshots` — один процесс session не
+    этой ячейки в своём поле `Snapshots` (`InputMap = snapshot_input_map(SnapNames,
+    BindingsBefore)`, `NewSnapshots = maps:put(CellIdBin, InputMap, OldSnapshots)`),
+    где `snapshot_input_map(Names, Bindings)` строит через `maps:from_list/1` пары
+    `{N, V}` только для тех `N` из `Names`, для которых `erl_eval:binding(N, Bindings)`
+    вернул `{value, V}` (при `unbound` имя пропускается; пустой `Names` даёт пустую map
+    `#{}`). Значения `V` в снимке — **указатели на те же термы в куче session, что уже
+    лежат в `Bindings` до коммита** (`erl_eval:binding/2` и `maps:from_list/1` внутри
+    одного процесса термы не копируют): ни копии сообщением из worker, ни второй копии
+    значения в куче session не создаётся. Затем session вызывает `send_reply` с ответом
+    и переходит в `idle_loop` с новыми `bindings` и `snapshots` — один процесс session не
     обрабатывает никакой следующий запрос, пока не войдёт в `idle_loop` с уже
     обновлёнными `Bindings` и `Snapshots` (атомарность по отношению к следующим
     запросам обеспечена порядком перехода в `idle_loop`); если `Commit == false` —
-    ни `Bindings`, ни `Snapshots` не меняются вообще (используется для служебных
-    silent-вызовов без `cellId` и `user_expressions`);
+    ни `Bindings`, ни `Snapshots` не меняются вообще и `snapshot_input_map` не вызывается
+    (используется для служебных silent-вызовов без `cellId` и `user_expressions`);
   - отвечает `{reply, ReqId, ok, ReprBinary(Value), Printed}` (или `error` с
     текстом причины и `Printed`, выведенным до точки ошибки/прерывания; `Bindings`
     при ошибке не меняются);
   - если все `K` слотов удерживаются живыми ссылками — `error` с текстом причины
     пула (нормативная фраза `code version pool exhausted`, см. §21), `Bindings`
     не меняются.
-- `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}` или расширенный
-  `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit, CellIdBin}` — для
-  Debug Cell (в 6-элементной форме `CellIdBin = <<>>`; в 7-элементной `CellIdBin`
-  обязан быть бинарником, иначе `error` `bad request`): компилирует и загружает
+- `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit}`, 7-элементный
+  `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit, CellIdBin}` или
+  8-элементный `{ReqId, compile_cell, CellsDir, Forms, Removals, Commit, CellIdBin, SnapNames}` — для
+  Debug Cell (в 6-элементной форме `CellIdBin = <<>>` и `SnapNames = []`; в 7-элементной
+  `SnapNames = []`; `CellIdBin` обязан быть бинарником, `SnapNames` списком атомов — те же
+  проверки и `error` `bad request`, что у `cell`, без компиляции и без записи в `Slots`):
+  компилирует и загружает
   модуль в свободный слот пула в session (не выполняя), записывает в таблицу
   слотов `Slots` запись с ключом `SlotIndex` и значением `{Mod, Args, Removals,
-  Commit, CellIdBin}` (размер `Slots` по ключам ≤ `K` — число ключей не меняется),
+  Commit, CellIdBin, SnapNames}` (6-элементный кортеж, размер `Slots` по ключам ≤ `K` — число ключей не меняется),
   отвечает при
   успехе `{reply, ReqId, ok, {SlotIndex, SourcePathBinary, ModAtom}, <<>>}`, где
   `SourcePath` — `filename:join(CellsDir, "eel_cell_slot_" ++
@@ -1432,11 +1450,11 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
   компиляции или исчерпании пула отвечает `Status == error` с `Payload` =
   UTF-8 binary текста ошибки и `Extra` = `<<>>`.
 - `{ReqId, run_cell, SlotIndex}` — выполняет ранее загруженный в слот `SlotIndex`
-  модуль (запись `Slots[SlotIndex]` — `{Mod, Args, Removals, Commit, CellIdBin}`)
-  в новом worker с новым `Collector`; `Removals`, `Commit` и `CellIdBin` берутся из
-  записи `Slots[SlotIndex]` (`CellIdBin` передаётся в состояние текущего запуска в
-  `St`, чтобы при успехе и `Commit == true` общий путь `finish_cell_result` обновил
-  и снимок `Snapshots[CellIdBin]` по тому же правилу §27.2, что и для `cell`) и
+  модуль (запись `Slots[SlotIndex]` — `{Mod, Args, Removals, Commit, CellIdBin, SnapNames}`)
+  в новом worker с новым `Collector`; `Removals`, `Commit`, `CellIdBin` и `SnapNames` берутся из
+  записи `Slots[SlotIndex]` (`CellIdBin` и `SnapNames` передаются в состояние текущего запуска в
+  `St` (`cell_id` и `snap_names`), чтобы при успехе и `Commit == true` общий путь `finish_cell_result` обновил
+  снимок `Snapshots[CellIdBin]` по тому же правилу §27.2, что и для `cell`) и
   применяются по тому же правилу только при успехе и `Commit == true`; ответ —
   общая форма `{reply, ReqId, Status, Payload, Printed}`.
   Запись в `Slots` после запуска не удаляется (число ключей ограничено `K`). При
@@ -2178,8 +2196,8 @@ Erlang-процессами (`repl.escript` для ячеек и `eel_compile.es
     `funArities` имен, связанных функциями во всех ветках (`f/N` после ветки);
     `snakeCase` сохраняет `_+`; `duplicate parameter` и `def` в ветке поверх
     связанного имени выдают те же подстроки, что Python;
-  - `EelNotebookTest` отражает правило §10.1 для ноутбуков (только локальные ошибки красные,
-    межъячеечное владение не проверяется как ошибка IDE — подробнее §10.1);
+  - `EelNotebookTest` отражает правило §10.1 для ноутбуков (видимость других ячеек — сверху
+    вниз по документу, межъячеечное владение не проверяется как ошибка IDE — подробнее §10.1);
   - тест `EelJupyterExecutionListener` проверяет, что сохраняется **только**
     документ целевого ноутбука, а второй открытый изменённый документ остаётся
     несохранённым, и отмена корутины не проглатывается (`CancellationException`
@@ -2263,7 +2281,7 @@ conformance-кейсами и тестами таблиц (§9.3). Обязат�
     a def in a branch cannot replace an existing binding`, общая подстрока
     `name '<name>' is already defined`); в модуле проверяются все охватывающие
     scope, в ноутбуке в IDE — только имена, связанные в коде этой ячейки (или её
-    вложенных функций), но не имена из `D(C)` других ячеек; свежий `def` в ветке
+    вложенных функций), но не предзаполненные имена из `D(C)` ячеек выше; свежий `def` в ветке
     допустим по all-paths. Глубина ветки отслеживается счётчиком `branchDepth`
     (`_branch_depth` в Python), сбрасываемым в `0` на входе в тело любой функции
     (`analyzeFunction` / `analyze_function`) и восстанавливаемым после неё,
@@ -2310,19 +2328,36 @@ conformance-кейсами и тестами таблиц (§9.3). Обязат�
     как `internal` из `METHODS` в companion) совпадают с Python-таблицами через
     эталон `tests/conformance/tables.json` (§9.3).
 - Диагностики ноутбука в IDE:
-  - Как ошибки (severity error) выдаются проверки, не зависящие от истории
-    выполнения ядра: запрещённые языковые конструкции, правила паттернов/guard'ов,
-    внутриячеечные `unsafe variable`, коллизии с собственными импортами ячейки,
-    дубли `def` внутри ячейки, правила вызовов/арности локальных функций и
-    методов whitelist, декораторы и чтение собственного объявления ячейки до
-    его связывания (`x = x + 1` для свежего `x` в этой ячейке даёт
-    `name 'x' is not defined` и в компиляторе ячейки, и в плагине).
-  - Разрешение имён из других ячеек остаётся приближением через объединение
-    `D(C)` всех code-ячеек документа: имя, входящее в `D(C)` хотя бы одной
-    code-ячейки документа, считается возможно живым из рантайма и не вызывает
-    `name 'x' is not defined` независимо от позиции и факта выполнения его ячейки.
-  - Имя lowercase, которого нет ни в `D(C)` одной из ячеек документа, ни среди
-    импортов этой ячейки и ни среди builtins, вызывает `name 'x' is not defined`.
+  - Как ошибки (severity error) выдаются статические проверки, не зависящие от истории
+    выполнения ядра (опирающиеся на порядок текста документа): запрещённые языковые
+    конструкции, правила паттернов/guard'ов, внутриячеечные `unsafe variable`,
+    коллизии с собственными импортами ячейки, дубли `def` внутри ячейки, правила
+    вызовов/арности локальных функций и методов whitelist, декораторы, чтение
+    собственного объявления ячейки до его связывания (`x = x + 1` для свежего `x`
+    в этой ячейке даёт `name 'x' is not defined` и в компиляторе ячейки, и в плагине)
+    и неразрешённые имена по правилу видимости сверху вниз ниже.
+  - Разрешение имён и импортов из других ячеек в IDE идёт **сверху вниз по порядку
+    ячеек в документе**, как подсветка в Python-ноутбуке: ячейка `C_i` видит `D(C_j)`
+    и импортные алиасы code-ячеек `C_j` с `j < i` (строго выше в документе), а также
+    собственные объявления в порядке операторов своей ячейки. Имя, объявленное только
+    в ячейке ниже (`j > i`), в ячейке `C_i` не видно и вызывает `name 'x' is not defined`
+    (для вызова — `name 'f' is not defined (function f/N)`), даже если ячейка ниже
+    уже выполнялась в ядре. Факт выполнения ячеек выше при этом не проверяется:
+    если объявляющая ячейка выше ещё не выполнялась в рантайме, ошибку выполнения
+    выдаёт ядро. Модель рантайма ядра (§17: ядро видит любую выполненную ячейку
+    независимо от позиции) этим правилом **не меняется** — меняется только
+    статическая подсветка IDE.
+  - Имя, связанное только в части веток одной ячейки, в `D(C)` не входит и не даёт
+    видимости другим ячейкам.
+  - Имя lowercase, которого нет ни в `D(C)` ячеек выше в документе, ни в коде этой
+    ячейки до места чтения, ни среди импортов ячеек выше и этой ячейки, ни среди
+    builtins, вызывает `name 'x' is not defined` (или сообщение об арности вызова).
+  - Python-инспекция `PyUnresolvedReferencesInspection` на eel-файлах и ноутбуках с
+    ядром eel выключена через `EelInspectionExtension.overrideUnresolvedReferenceInspection`
+    (`false` для `file.isEel()`, `null` для остальных файлов): неопределённые имена
+    выдаёт `EelAnalysis` один раз своими сообщениями, без дублей `Unresolved reference`
+    и ложных срабатываний Python на атомы, модули `Module.fun`, методы и результаты
+    ячеек `_1`. В `.py` и ноутбуках с другим ядром Python-инспекция работает как обычно.
   - Межъячеечные конфликты владения (одно имя объявляют две разные ячейки — и для
     top-level `def`, и для `def` в ветке одной ячейки поверх имени из `D(C)`
     другой ячейки) и правила повторного выполнения владельцем **не выдаются как
@@ -2346,9 +2381,9 @@ conformance-кейсами и тестами таблиц (§9.3). Обязат�
     локальным кодом, а не пришло из начального предзаполнения `s.bound` именами
     других ячеек). Комментарии в `EelNotebookTest.kt`,
     `EelAnalysis.kt` и текст `pycharm-plugin/README.md` формулируются так:
-    отсутствие диагностики IDE в ноутбуке означает отсутствие внутриячеечного
-    статического нарушения и не гарантирует отсутствие ошибки владения или
-    порядка выполнения в ядре.
+    отсутствие диагностики IDE в ноутбуке означает отсутствие статического
+    нарушения по правилам этого раздела и не гарантирует отсутствие ошибки
+    владения или факта невыполненной ячейки выше в ядре.
   - Проверки «IDE не считает межъячеечный конфликт владения ошибкой»
     оформляются отдельными тестами в `EelNotebookTest`, а не записями общего
     conformance JSON. Общий conformance JSON содержит только кейсы, в которых
@@ -4025,18 +4060,13 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
   итерация/`zip`, строки, литералы — действуют и в модулях, и в ячейках).
 - Ориентиры подсказок значений при наведении (нормативные контракты — §7.1, §15.3
   и §27; §13–§26 по владению и исполнению не переписываются по смыслу):
-  - `eel/cell.py`: `cell_form(..., save_result=None, input_hint_names: list[str] | None = None)`
-    получает необязательный последний параметр `input_hint_names`. При
-    `input_hint_names is None` возвращает ровно прежний 3-элементный кортеж
-    `{eel_cell, Value, Pairs}` (все старые вызовы и `compile_expression` не
-    меняются). При переданном списке `input_hint_names` (отсортированный список
-    имён пользовательских входов) строит список форм `input_pairs` из кортежей
-    `tuple_(last_line, [atom(last_line, variable_name(name)), var(last_line, variable_name(name))])`
-    и последним элементом `wrapped` ставит
-    `tuple_(last_line, [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs), list_(last_line, input_pairs)])`
-    вместо прежнего 3-элементного — результат `{eel_cell, Value, Pairs, InputPairs}`.
-    Внешняя форма вызова `{call, _, {'fun', _, {clauses, [Clause]}}, Args}` не
-    меняется, поэтому `extract_cell_parts` в `repl.escript` работает без правок.
+  - `eel/cell.py`: `cell_form` **не меняется** вообще — не имеет параметра
+    `input_hint_names` и всегда (и для ноутбука, и для старых вызовов) возвращает
+    прежний 3-элементный кортеж `{eel_cell, Value, Pairs}` с формой вызова
+    `{call, _, {'fun', _, {clauses, [Clause]}}, Args}` (`extract_cell_parts` в
+    `repl.escript` работает без правок). Сбор значений снимка вынесен из worker'а
+    в session-процесс, чтобы не копировать термы входов сообщением worker → session
+    и не дублировать термы в куче session.
   - `eel/notebook.py`:
     - `CompiledCell.__slots__` дополняется `"input_names"`, а `__init__` — последним
       необязательным параметром `input_names: frozenset[str] = frozenset()`
@@ -4046,16 +4076,17 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
     - в `compile_cell_language` и `_compile_nodes` добавляется keyword-only
       параметр `capture_inputs: bool = False` (по умолчанию `False` —
       `compile_cell` совместимости, `compile_service` и `compile_expression`
-      оставляют `False` и `input_hint_names=None`); `compile_cell_language`
+      оставляют `False` и получают `input_names == frozenset()`); `compile_cell_language`
       пробрасывает `capture_inputs` в `_compile_nodes`. В `_compile_nodes` при
       `capture_inputs=True` вычисляется `hint_input_names = sorted(name for name in
       params if name in input_values)` (это пользовательские живые входы-значения
       из `input_values`, упомянутые в коде и попавшие в `params`; `declarations`
       уже исключены из `input_values`, а внутренние параметры результатов
       `_eel_result_*` из `extra_inputs` не входят в `input_values`); при
-      `capture_inputs=False` `hint_input_names = None`. В `cell_form` передаётся
-      `input_hint_names=hint_input_names`, в `CompiledCell` — последним
-      необязательным параметром `input_names=frozenset(hint_input_names or ())`;
+      `capture_inputs=False` `hint_input_names = None`. `cell_form` вызывается без
+      изменений (`cell_form(body_nodes, fn, module, params, value_names, save_result=save_result)`),
+      в `CompiledCell` — последним необязательным параметром
+      `input_names=frozenset(hint_input_names or ())`;
     - добавляется класс `InputSnapshot` в `notebook.py` (`__slots__` или frozen
       dataclass) с полями `source: str`, `execution_count: int`,
       `input_names: frozenset[str]`, `declarations: frozenset[str]`,
@@ -4077,53 +4108,51 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
       переменная `origin = prepared.target` из начала `commit`; чужие записи в
       `self.imports` при коммите цели не менялись, поэтому это ровно чужие живые
       импорты, доступные компиляции запуска).
-  - `eel/repl.py`: в `eval_cell` и `compile_cell` добавляется keyword-only
-    `cell_id: str | None = None` — хвост кортежа для `_rpc` (без `ReqId`, который
-    добавляет `_rpc`/`FrameClient` сам) дополняется последним элементом
-    `cell_id.encode("utf-8")` при непустой строке `cell_id` и остаётся прежним
-    при `cell_id is None`/`""` (на проводе получается 7- или 6-элементный кадр
-    `cell` и 7- или 6-элементный `compile_cell` по §7.1; тройки возврата не
-    меняются). Добавляется `inspect_values` точно по контракту §7.1
+  - `eel/repl.py`: в `eval_cell` и `compile_cell` добавляются keyword-only
+    `cell_id: str | None = None` и `snap_names=()` — хвост кортежа для `_rpc` (без `ReqId`, который
+    добавляет `_rpc`/`FrameClient` сам) дополняется парой `(CellIdBin, [Atom(a) for a in snap_names])`,
+    когда `cell_id` непустой или `snap_names` непуст, и остаётся прежним
+    при пустых `cell_id` и `snap_names` (на проводе получается 8- или 6-элементный кадр
+    `cell` и 8- или 6-элементный `compile_cell` по §7.1; тройки возврата не
+    меняются; BEAM принимает также 7-элементный вариант с `CellIdBin`, где `SnapNames = []`). Добавляется `inspect_values` точно по контракту §7.1
     (`self._rpc` с хвостом `(Atom("inspect_cell"), CellIdBin, SnapAtoms,
     LiveAtoms)` и строго `timeout=None`, возврат пары словарей, `RuntimeError`
     при `status != Atom("ok")`).
   - `eel/repl.escript`:
-    - в `-record(st, {...})` добавляются поля `snapshots = #{}` и `cell_id = <<>>`
-      (для текущего запуска в `busy`); `list_to_atom` на новых ключах снимка не
-      вызывается никогда;
-    - `handle_call_idle` принимает 6- и 7-элементные кадры `cell` и `compile_cell`
-      (при 6-элементном `CellIdBin = <<>>`; при 7-элементном guard
-      `is_binary(CellIdBin)` — иначе `error` `bad request` без запуска);
-      `compile_cell` пишет в `Slots` `{Mod, Args, Removals, Commit, CellIdBin}`;
-      `run_cell` достаёт 5-элементную запись `{Mod, Args, Removals, Commit,
-      CellIdBin}` из `Slots` и передаёт `Mod, Args, Removals, Commit, CellIdBin`
+    - в `-record(st, {...})` добавляются поля `snapshots = #{}`, `cell_id = <<>>` и
+      `snap_names = []` (последние два — для текущего запуска в `busy`); `list_to_atom`
+      на новых ключах снимка не вызывается никогда;
+    - `handle_call_idle` принимает 6-, 7- и 8-элементные кадры `cell` и `compile_cell`
+      (при 6-элементном `CellIdBin = <<>>` и `SnapNames = []`; при 7-элементном
+      `SnapNames = []`; при 8-элементном guard `is_binary(CellIdBin), is_list(SnapNames)`
+      — иначе `error` `bad request` без запуска; `handle_cell`/`handle_compile_cell`
+      дополнительно проверяют `lists:all(fun is_atom/1, SnapNames)` до компиляции);
+      `compile_cell` пишет в `Slots` `{Mod, Args, Removals, Commit, CellIdBin, SnapNames}`;
+      `run_cell` достаёт 6-элементную запись `{Mod, Args, Removals, Commit,
+      CellIdBin, SnapNames}` из `Slots` и передаёт `Mod, Args, Removals, Commit, CellIdBin, SnapNames`
       в `start_cell_worker`; `start_cell_worker(St, CellReqId, Mod, Args,
-      Removals, Commit, CellIdBin)` кладёт в `St2` поле `cell_id = CellIdBin`;
-      оба вызова `start_cell_worker` (из `cell` и из `run_cell`) передают этот
-      дополнительный аргумент `CellIdBin` (`<<>>` для `cell` без `cell_id`); при
-      успешном `compile_cell` в `Slots` всегда пишется только 5-элементный
-      кортеж `{Mod, Args, Removals, Commit, CellIdBin}` (`<<>>` при отсутствии
-      `cell_id`); `clear_busy` сбрасывает `cell_id = <<>>` вместе с прежними
-      busy-полями (`snapshots` не трогает);
+      Removals, Commit, CellIdBin, SnapNames)` кладёт в `St2` поля `cell_id = CellIdBin` и
+      `snap_names = SnapNames`; `clear_busy` сбрасывает `cell_id = <<>>` и `snap_names = []`
+      вместе с прежними busy-полями (`snapshots` не трогает);
     - `cell_worker` нормализует успешный результат `erlang:apply(Mod, run, ArgValues)`:
-      `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P, []}`;
-      `{eel_cell, V, P, InP}` при `is_list(P), is_list(InP)` → `{ok_value, V, P, InP}`;
-      иной успешный терм `Other` → `{ok_value, Other, [], []}` (соответствует
-      прежнему fallback `Other -> {ok_value, Other, []}`). Исключение по-прежнему
-      даёт `{error_value, Mod, Class, Reason, Stack}`. Сообщение worker → session
+      `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P}`; иной успешный терм
+      `Other` → `{ok_value, Other, []}`. Исключение по-прежнему даёт
+      `{error_value, Mod, Class, Reason, Stack}`. Сообщение worker → session
       `{cell_done, Pid, ReqId, Result}` остаётся 4-элементным;
-    - клауза `finish_cell_result(St, {ok_value, Value, Pairs, InputPairs}, Printed)`
-      в одном `let` до `send_reply` вычисляет `NewBindings` (прежний `case
-      St#st.commit of true -> apply_bindings(Bindings, St#st.removals, Pairs);
-      false -> Bindings end`), `NewSnapshots` (`case {St#st.commit, St#st.cell_id}
+    - клауза `finish_cell_result(St, {ok_value, Value, Pairs}, Printed)`
+      в одном `let` до `send_reply` вычисляет из `BindingsBefore = St#st.bindings` `NewBindings` (`case
+      St#st.commit of true -> apply_bindings(BindingsBefore, St#st.removals, Pairs);
+      false -> BindingsBefore end`), `NewSnapshots` (`case {St#st.commit, St#st.cell_id}
       of {true, CellIdBin} when is_binary(CellIdBin), CellIdBin =/= <<>> ->
-      maps:put(CellIdBin, maps:from_list(InputPairs), St#st.snapshots); _ ->
+      maps:put(CellIdBin, snapshot_input_map(St#st.snap_names, BindingsBefore), St#st.snapshots); _ ->
       St#st.snapshots end`) и `ReprBin` (прежний `try eel_rt:repr(Value) catch
       _:_ -> <<"undefined">> end`), затем вызывает `send_reply(St, {reply,
       CellReqId, ok, ReprBin, Printed})` и `idle_loop((clear_busy(St))#st{bindings =
       NewBindings, snapshots = NewSnapshots})`. Внешний кадр ответа прежний.
       Ветки `{error_value, ...}` и нераспознанного результата вызывают
-      `idle_loop(clear_busy(St))` и `snapshots` не меняют;
+      `idle_loop(clear_busy(St))` и `snapshots` не меняют; хелпер `snapshot_input_map(Names, Bindings)`
+      строит через `maps:from_list/1` пары `{N, V}` для `erl_eval:binding(N, Bindings)`
+      равного `{value, V}` (без `list_to_atom`, только существующие атомы из `snap_names`);
     - новая клауза `handle_call_idle(St, {ReqId, inspect_cell, CellIdBin, SnapNames, LiveNames})
       when is_binary(CellIdBin), is_list(SnapNames), is_list(LiveNames)` стоит
       перед общей клаузой `handle_call_idle(St, Term)`. В начале тела проверяется
@@ -4142,11 +4171,12 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
       буква `n`) и обрезкой до `511` кодпоинтов плюс `16#2026` (многоточие) при длине
       больше `512`, результат кодируется `unicode:characters_to_binary/1`.
   - `eel/kernel.py`:
-    - `Runner` передаёт `cell_id=prepared.target` в обычный вызов
+    - `Runner` передаёт `cell_id=prepared.target` и `snap_names` (список строк имён
+      атомов `sorted(str(variable_name(n)) for n in compiled.input_names)`) в обычный вызов
       `self.repl.eval_cell(compiled.forms, prepared.removals, True,
-      cell_id=prepared.target)` и в Debug-вызов `self.repl.compile_cell(...,
-      cell_id=prepared.target)`; `run_service` (`commit=False`) и
-      `eval_user_expressions` (`commit=False`) `cell_id` не передают;
+      cell_id=prepared.target, snap_names=snap_atoms)` и в Debug-вызов `self.repl.compile_cell(...,
+      cell_id=prepared.target, snap_names=snap_atoms)`; `run_service` (`commit=False`) и
+      `eval_user_expressions` (`commit=False`) `cell_id` и `snap_names` не передают;
     - чистая логика подсказки вынесена в отдельную синхронную функцию (метод
       ядра `_compute_inspect_hint(code, cursor_pos, cell_id=None) -> dict` или
       функция в отдельном модуле `eel/hover.py`, принимающая `runner`/`session`
@@ -5006,10 +5036,12 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
     - прямой тест протокола REPL: после старта `ErlangRepl` (в `idle`) кадр
       `{ReqId1, inspect_cell, CellIdBin, SnapNames, LiveNames}` (с валидными
       guard'ами и атомами) возвращает `{reply, ReqId1, ok, {SnapPairs, LivePairs}, <<>>}`;
-      некорректные кадры (`CellIdBin` не binary, `SnapNames` не список или
-      содержит неатом — каждый в отдельном запросе со своим `ReqId`) дают
+      некорректные кадры (`inspect_cell` с `CellIdBin` не binary, `SnapNames`/`LiveNames`
+      не список или содержит неатом, а также 8-элементные `cell`/`compile_cell` с
+      не-binary `CellIdBin`, не-списком `SnapNames` или неатомом в `SnapNames` —
+      каждый в отдельном запросе со своим `ReqId`) дают
       `{reply, ReqId, error, <<"bad request">>, <<>>}` без падения `escript` и
-      без изменения `Bindings`/`snapshots`; следующий сразу за этим обычный
+      без изменения `Bindings`/`snapshots`/`Slots`; следующий сразу за этим обычный
       запуск ячейки получает ответ по своему новому `ReqId` без сдвига ответов.
       На пути `inspect_cell` и записи `snapshots` в `repl.escript` отсутствуют
       вызовы `list_to_atom` и `binary_to_atom` (проверяется статически по
@@ -5019,8 +5051,9 @@ declares it`, `name 'x' is not defined`, `cannot identify the executed cell`,
       ослабления утверждений и без изменения их таймаутов (`inspect_values`
       вызывает `_rpc` строго с `timeout=None`, поэтому таймаут ожидания
       `FrameClient` с `_mark_closed(kill=True)` на пути подсказки никогда не
-      срабатывает); прежние вызовы `eval_cell`/`compile_cell` и `cell_form` без
-      `input_hint_names` дают прежние формы `{eel_cell, Value, Pairs}`.
+      срабатывает); прежние вызовы `eval_cell`/`compile_cell` без `cell_id` и `snap_names`
+      шлют прежние 6-элементные кадры, а `cell_form` всегда возвращает прежние формы
+      `{eel_cell, Value, Pairs}`.
 
 66. **PyCharm плагин: `DocumentationProvider` и безопасность интеграции.** JUnit
     тесты в плагине:
@@ -5091,12 +5124,18 @@ Documentation (`inspect_request` / `do_inspect` в Jupyter и `DocumentationProv
     процесса session в `repl.escript` под ключом `CellIdBin` (UTF-8 binary
     `cell_id`). Map этого снимка хранит пары `{NameAtom => ValueTerm}` **только
     для пользовательских входных имён** этого запуска: ключи map — ровно атомы
-    `variable_name(name)` для `name ∈ input_hint_names` (это подмножество
-    параметров синтетической функции, поэтому `maps:from_list(InputPairs)` даёт
-    ровно эти ключи). Внутренние параметры ссылок результатов `_eel_result_<count>`
-    в снимок не входят. Хранение находится **вне** `erl_eval` `Bindings`: снимок
-    не виден ячейкам как переменные и не меняет живые привязки. Экспорты `D(C)`
-    и копии значений экспортов в снимке **не хранятся**;
+    `variable_name(name)` для `name ∈ compiled.input_names` (`snap_names` кадра,
+    атомы имён Erlang-переменных параметров, уже существующих в формах модуля — при
+    чтении `erl_eval:binding(N, BindingsBefore)` каждый такой ключ найден в `Bindings`
+    до коммита, поэтому `snapshot_input_map` даёт ровно эти ключи). Значения в map
+    снимка — те же самые термы в куче session, что и в `Bindings` до коммита
+    (указатели на термы, без физического копирования значений ни из worker'а, ни внутри
+    session). Внутренние параметры ссылок результатов `_eel_result_<count>`
+    в снимок не входят. Хранение map находится **вне** `erl_eval` `Bindings` как
+    структуры: снимок не виден ячейкам как переменные и не меняет живые привязки,
+    хотя значения-термы физически разделяются с `Bindings` (неизменяемые термы BEAM
+    допускают совместное владение указателями из разных структур одного процесса).
+    Экспорты `D(C)` и копии значений экспортов в снимке **не хранятся**;
   - **метаданные снимка в Python `NotebookSession`** (`self.input_snapshots`
     под ключом `cell_id` цели — строкой `origin`): запись `InputSnapshot` с полями:
     - `source: str` — полный исполненный код запуска (`prepared.source`);
@@ -5118,8 +5157,9 @@ Documentation (`inspect_request` / `do_inspect` в Jupyter и `DocumentationProv
   `Commit == true`** коммитящего запуска цели с непустым `cell_id`. Все
   фиксирующие пути `Runner.run` (обычный не-silent запуск, `silent=True` с
   непустым `cellId` и Debug Cell через `compile_cell` + `run_cell`) идут через
-  один общий код: в `Runner.run` передаётся `cell_id=prepared.target` в
-  `eval_cell`/`compile_cell`, в `repl.escript` запуск идёт через
+  один общий код: в `Runner.run` передаётся `cell_id=prepared.target` и `snap_names`
+  (имена атомов для `compiled.input_names`) в `eval_cell`/`compile_cell`, в `repl.escript`
+  запуск идёт через
   `start_cell_worker` → `finish_cell_result` с `Commit == true` и непустым
   `CellIdBin` (из кадра `cell` или из записи слота `Slots[SlotIndex]`), а в
   Python после получения `ok` вызывается `session.commit(prepared, compiled)`
@@ -5141,7 +5181,7 @@ Documentation (`inspect_request` / `do_inspect` в Jupyter и `DocumentationProv
   пользовательских входов, запись снимка этой ячейки всё равно существует как
   снимок последнего успешного запуска — с пустыми `input_names` и пустой map
   `#{}` под ключом `CellIdBin` в `snapshots` (`maps:put` вызывается и для
-  пустого `InputPairs == []`, записывая `#{}`, а не пропуская ключ).
+  пустого `snap_names == []` / пустого `InputMap`, записывая `#{}`, а не пропуская ключ).
 - **Живой рантайм для объявлений `D(C)` и собственных импортов.** Для имён,
   объявленных самой ячейкой при последнем успешном запуске (`name ∈ declarations`),
   значение на момент этого успешного запуска читается из живого рантайма (живой
@@ -5180,46 +5220,54 @@ Documentation (`inspect_request` / `do_inspect` в Jupyter и `DocumentationProv
   коммитившую ячейку с непустым `CellIdBin` в этом рантайме (при перезаписи
   прежние значения отпускаются сборщику мусора BEAM).
 
-### 27.2. Сбор `InputPairs`, запись снимка и форматирование значений на BEAM
+### 27.2. Сбор снимка из `Bindings` session (без копий из worker), запись снимка и форматирование значений на BEAM
 
-- **Сбор значений входов в `cell_form` (`eel/cell.py`).** Когда вызывающий код
-  передаёт в `cell_form` `input_hint_names` (не `None`), `cell_form` формирует
-  `input_pairs` — список форм `tuple_(last_line, [atom(last_line, variable_name(name)), var(last_line, variable_name(name))])`
-  для каждого `name` из `input_hint_names` — и последним элементом `wrapped`
-  возвращает 4-элементный кортеж
-  `tuple_(last_line, [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs), list_(last_line, input_pairs)])`
-  (то есть `{eel_cell, result, Pairs, InputPairs}`) вместо прежнего 3-элементного.
-  Переменные параметров `var(...)` в Erlang однократно связаны параметрами
-  вызова функции и неизменны на всём пути выполнения функции, а кортеж стоит
-  после `match_(last_line, var(last_line, result), body[-1])` — то есть
-  достигается только при нормальном завершении тела ячейки. Если код ячейки упал
-  раньше или был прерван, 4-кортеж не возвращается, worker ловит исключение и
-  передаёт `{error_value, ...}`, и `finish_cell_result` идёт по ветке ошибки —
-  снимок не трогается. При `input_hint_names=None` (умолчание для всех старых
-  вызовов, `compile_cell` совместимости, `compile_service` и `compile_expression`)
-  форма `cell_form` и кортеж `{eel_cell, Value, Pairs}` остаются прежними.
-- **Обработка в `cell_worker` и `finish_cell_result` (`repl.escript`).** В
-  `cell_worker` после `erlang:apply(Mod, run, ArgValues)` результаты нормализуются:
-  `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P, []}`;
-  `{eel_cell, V, P, InP}` при `is_list(P), is_list(InP)` → `{ok_value, V, P, InP}`;
-  прочий успешный терм `Other` → `{ok_value, Other, [], []}`; исключение
-  `Class:Reason:Stack` по-прежнему даёт `{error_value, Mod, Class, Reason, Stack}`.
-  Сообщение worker → session `{cell_done, Pid, ReqId, Result}` остаётся
-  4-элементным, кадры сокета с Python не меняются. В `finish_cell_result`
-  запись `{ok_value, Value, Pairs, InputPairs}` обрабатывается по §25 (ориентир)
-  и нормативно §15.3/§27.1: `NewBindings` и `NewSnapshots` вычисляются в одном
-  `let` до `send_reply` из `St#st.commit`, `St#st.cell_id`, `St#st.bindings`,
-  `St#st.snapshots`, `St#st.removals` и `Pairs`/`InputPairs`, после чего session
-  вызывает `send_reply` с прежним `{reply, CellReqId, ok, ReprBin, Printed}` и
-  переходит в `idle_loop((clear_busy(St))#st{bindings = NewBindings, snapshots = NewSnapshots})`.
-- **Запись слотов Debug Cell.** При `compile_cell` в `Slots` записывается
-  `{Mod, Args, Removals, Commit, CellIdBin}` (`CellIdBin` — из 7-элементного
-  кадра `compile_cell` или `<<>>` из 6-элементного). `run_cell` достаёт эту
-  5-элементную запись и передаёт `Commit` и `CellIdBin` в `start_cell_worker`,
-  поэтому `run_cell(slot_index)` идёт тем же `finish_cell_result` и обновляет
-  снимок при успехе и `Commit == true` точно так же, как обычный путь. В `St`
-  поле `cell_id` обновляется только в `start_cell_worker` (перед `busy_loop`)
-  и сбрасывается в `clear_busy`.
+- **Отсутствие изменений в формах ячейки и в возвращаемом worker'ом значении (`eel/cell.py`).**
+  `cell_form` всегда возвращает прежний 3-элементный кортеж
+  `tuple_(last_line, [atom(last_line, "eel_cell"), var(last_line, result), list_(last_line, pairs)])`
+  (`{eel_cell, result, Pairs}`), внешняя форма вызова `{call, _, {'fun', _, {clauses, [Clause]}}, Args}`
+  и `extract_cell_parts` не меняются. Никаких `input_hint_names` в `cell_form` и никакого
+  4-кортежа `InputPairs` нет: значения параметров ячейки равны значениям ключей входов в
+  `Bindings` до коммита (`Args` в `cell_form` — те же `var` формы имён параметров, что и `Params`,
+  а `start_cell_worker` передаёт worker'у слепок `St#st.bindings` без изменений до завершения
+  запуска), поэтому session может прочитать значения входов у себя без пересылки их из worker'а.
+  Если код ячейки падает или прерывается, worker возвращает `{error_value, ...}`, `finish_cell_result`
+  идёт по ветке ошибки, и снимок не трогается. При `Commit == false` `snapshot_input_map` не вызывается.
+- **Сбор map снимка в `finish_cell_result` (`repl.escript`) — разделение термов с `Bindings`.**
+  В `cell_worker` после `erlang:apply(Mod, run, ArgValues)` результаты нормализуются:
+  `{eel_cell, V, P}` при `is_list(P)` → `{ok_value, V, P}`; прочий успешный терм `Other` →
+  `{ok_value, Other, []}`; исключение `Class:Reason:Stack` по-прежнему даёт
+  `{error_value, Mod, Class, Reason, Stack}`. В сообщении `cell_done` от worker'а передаются
+  только `Value` и экспорты `Pairs` (те же данные, что передавались до введения снимков), без
+  значений входов. В `finish_cell_result(St, {ok_value, Value, Pairs}, Printed)` при
+  `Commit == true` и непустом бинарном `St#st.cell_id` session вычисляет
+  `InputMap = snapshot_input_map(St#st.snap_names, St#st.bindings)` **до** применения
+  `apply_bindings` (то есть по неизменным `BindingsBefore`), где `snapshot_input_map` берёт
+  для каждого атома `N` из `St#st.snap_names` результат `erl_eval:binding(N, BindingsBefore)`:
+  при `{value, V}` добавляет пару `{N, V}` (при ином результате — пропускает) и собирает
+  `maps:from_list/1`. Затем `NewSnapshots = maps:put(CellIdBin, InputMap, St#st.snapshots)`,
+  `NewBindings` применяется штатно, и session шлёт прежний `{reply, CellReqId, ok, ReprBin, Printed}`
+  и переходит в `idle_loop((clear_busy(St))#st{bindings = NewBindings, snapshots = NewSnapshots})`.
+  **Памятная модель (нормативно):** поскольку `erl_eval:binding/2` возвращает существующий терм из
+  `BindingsBefore`, а `maps:from_list/1` и `maps:put/3` внутри одного процесса сохраняют указатели
+  на термы без копирования их значений, то: (а) значение снимка физически разделяется в куче session
+  с живым `Bindings`, пока это имя не переприсвоено новым термом; (б) разные снимки разных ячеек,
+  записанные при неизменном значении входа, указывают на **один и тот же терм** в куче session
+  (не создают по отдельной физической копии на ячейку); (в) после переприсвоения входа все снимки,
+  читавшие прежнее значение, совместно удерживают одну прежнюю копию терма до вытеснения их новыми
+  коммитами или перезапуска рантайма; (г) `snap_names` содержит только атомы уже существующих
+  параметров (`variable_name(name)` для `name ∈ compiled.input_names`), `list_to_atom` и
+  `binary_to_atom` на путях снимка не вызываются, `Bindings` и `snapshots` как структуры привязок
+  разделены (снимок не попадает в окружение `erl_eval` ячеек).
+- **Запись слотов Debug Cell и контекст запуска в `St`.** При `compile_cell` в `Slots` записывается
+  6-элементный кортеж `{Mod, Args, Removals, Commit, CellIdBin, SnapNames}` (`CellIdBin` и
+  `SnapNames` — из 8-элементного кадра `compile_cell`, `SnapNames = []` из 6- или 7-элементного,
+  `CellIdBin = <<>>` из 6-элементного). `run_cell` достаёт эту 6-элементную запись и передаёт
+  `Mod, Args, Removals, Commit, CellIdBin, SnapNames` в `start_cell_worker`, поэтому `run_cell(slot_index)`
+  идёт тем же `finish_cell_result` и обновляет снимок при успехе и `Commit == true` точно так же,
+  как обычный путь `cell`. В `St` поля `cell_id` и `snap_names` обновляются только в `start_cell_worker`
+  (перед `busy_loop`) и сбрасываются в `clear_busy` (`cell_id = <<>>`, `snap_names = []`), не затрагивая
+  `snapshots`.
 - **Форматирование одного значения (`format_inspect_value(V)` на BEAM).**
   Возвращается UTF-8 `binary`, представляющий ровно одну строку без символов LF
   (`10`) и CR (`13`):

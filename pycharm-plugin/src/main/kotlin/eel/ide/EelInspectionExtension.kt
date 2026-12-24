@@ -1,6 +1,7 @@
 package eel.ide
 
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiReference
 import com.intellij.psi.util.PsiTreeUtil
 import com.jetbrains.python.inspections.PyInspectionExtension
@@ -14,12 +15,18 @@ import com.jetbrains.python.psi.types.TypeEvalContext
 /**
  * What the Python inspections read wrong in eel.
  *
- * Python resolves, and eel names a few things nothing in the file defines: the atoms, the runtime
- * functions, and the imports (they name Erlang modules, `from lists import reverse`, or eel ones).
+ * Python resolves names by its own scope and module rules, so its unresolved-reference inspection
+ * flags what eel accepts (atoms, builtins, Erlang imports and modules, eel's stdlib methods and
+ * notebook cell results) and uses Python's module scope rather than eel's rules. `EelAnalysis`
+ * checks every name itself (in notebooks top to bottom over cells) and reports eel's own messages,
+ * so Python's unresolved-reference inspection is disabled.
  * Python also lints what eel does not: a discarded value, an unused binding, a rebinding — the
  * compiler compiles with `nowarn_unused_vars` and says nothing about either.
  */
 class EelInspectionExtension : PyInspectionExtension() {
+    override fun overrideUnresolvedReferenceInspection(file: PsiFile): Boolean? =
+        if (file.isEel()) false else null
+
     override fun ignoreUnresolvedReference(element: PyElement, reference: PsiReference, context: TypeEvalContext): Boolean {
         val file = element.containingFile ?: return false
         if (!file.isEel()) return false

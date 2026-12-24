@@ -967,10 +967,7 @@ def _compile_nodes(
         if capture_inputs else None
     )
     return CompiledCell(
-        cell_form(
-            body_nodes, fn, module, params, value_names, save_result=save_result,
-            input_hint_names=hint_input_names,
-        ),
+        cell_form(body_nodes, fn, module, params, value_names, save_result=save_result),
         only_definitions, declarations, own_imports, fun_arities,
         input_names=frozenset(hint_input_names or ()),
     )

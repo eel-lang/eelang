@@ -865,6 +865,30 @@ class EelHighlightingTest : BasePlatformTestCase() {
 
     // ---- plain Python is left alone ------------------------------------------------------------
 
+    fun test_python_unresolved_reference_inspection_is_off_for_eel_files() {
+        myFixture.configureByText(
+            EelFileType,
+            """
+            def f():
+                Ok
+                missing_call(1)
+                missing_value
+            """.trimIndent(),
+        )
+        assertEquals(
+            emptyList<String>(),
+            pythonUnresolvedReferenceMessages(myFixture.file, testRootDisposable),
+        )
+    }
+
+    fun test_python_unresolved_reference_inspection_stays_on_for_python_files() {
+        myFixture.configureByText(PythonFileType.INSTANCE, "missing_value\n")
+        assertEquals(
+            listOf("Unresolved reference 'missing_value'"),
+            pythonUnresolvedReferenceMessages(myFixture.file, testRootDisposable),
+        )
+    }
+
     fun test_python_file_keeps_python_rules() {
         myFixture.configureByText(
             PythonFileType.INSTANCE,

@@ -385,45 +385,31 @@ private class EelAnalyzer(private val file: PyFile) {
             }
             local
         }
-        val allImports = LinkedHashMap<String, ImportInfo>()
-        for (local in cellImports) {
-            for ((name, entry) in local) if (name !in allImports) allImports[name] = entry
-        }
-        // Any cell may have been executed, so the union of all cells' imports is potentially
-        // visible.  Duplicate imports in different cells are an execution-time ownership
-        // conflict, not a language error of either cell.
-        imports.clear()
-        imports.putAll(allImports)
-
-        // The IDE approximates possibly live names by the union of D(C) across document cells;
-        // kernel ownership and last/freeze checks are not IDE diagnostics (P2=A).
         val exports = cells.mapIndexed { index, cell -> cellExports(cell, cellImports[index]) }
-        val allBound = mutableSetOf<String>()
-        val arities = mutableMapOf<String, Int>()
-        val conflictingArities = mutableSetOf<String>()
-        for (export in exports) {
-            allBound += export.bound
-            for ((name, arity) in export.arities) {
-                val previous = arities[name]
-                if (previous == null) arities[name] = arity
-                else if (previous != arity) conflictingArities += name
-            }
-        }
-        for (name in conflictingArities) arities.remove(name)
+
+        // Cross-cell visibility follows document order top to bottom, as in a Python notebook:
+        // a cell sees D(C) and import aliases of the cells above it (regardless of whether those
+        // cells have actually run — that and ownership conflicts stay with the kernel).
+        val earlierBound = mutableSetOf<String>()
+        val earlierArities = mutableMapOf<String, MutableSet<Int>>()
+        val earlierImports = LinkedHashMap<String, ImportInfo>()
+        imports.clear()
 
         for ((index, cell) in cells.withIndex()) {
             val own = exports[index]
             val ownImports = cellImports[index]
             val ownNames = own.bound + ownImports.keys
-            // local scope of this cell: union of D(C) below is only an approximation of possibly live names
             val scope = Scope(null, isCellBody = true)
-            for (name in allBound) if (name !in ownNames) scope.bound += name
-            for ((name, arity) in arities) if (name !in ownNames) scope.funArities[name] = arity
+            for (name in earlierBound) if (name !in ownNames) scope.bound += name
+            for ((name, arities) in earlierArities) {
+                if (name in ownNames || arities.size != 1) continue
+                scope.funArities[name] = arities.first()
+            }
 
             // The current cell's own declarations are fresh; its own imports are language
             // aliases. Cross-cell ownership conflicts are left to the kernel (P2=A).
             imports.clear()
-            for ((name, entry) in allImports) {
+            for ((name, entry) in earlierImports) {
                 if (name !in own.bound) imports[name] = entry
             }
             for ((name, entry) in ownImports) imports[name] = entry
@@ -447,6 +433,10 @@ private class EelAnalyzer(private val file: PyFile) {
             for ((statementIndex, statement) in body.withIndex()) {
                 analyzeStmt(statement, scope, statementIndex == body.lastIndex)
             }
+
+            earlierBound += own.bound
+            for ((name, arity) in own.arities) earlierArities.getOrPut(name) { mutableSetOf() } += arity
+            for ((name, entry) in ownImports) if (name !in earlierImports) earlierImports[name] = entry
         }
     }
 
