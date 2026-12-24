@@ -124,17 +124,15 @@ def _start_jupyter_runner(nb, tmp_path, monkeypatch):
     return km, kc, collect, run_with_metadata
 
 
-def test_last_cost_read_only_cell_freezes_previous_cell(tmp_path, start_runner):
+def test_read_only_cell_becomes_last_without_blocking_owner_rerun(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("A", "x = 1"), ("B", "x"), ("C", "x"))
     runner = start_runner(nb)
     assert run_cell(runner, nb, "A") == ("ok", "", "1") and runner.session.last == "A"
     assert run_cell(runner, nb, "B") == ("ok", "", "1") and runner.session.last == "B"
     nb.put("A", "x = 2")
-    status, _p, value = runner.run("x = 2", cell_id="A")
-    assert status == "error"
-    assert "no longer the last executed cell" in value and "restart the kernel" in value
-    assert runner.session.last == "B" and runner.session.values["x"].origin == "A"
-    assert runner.run("x", cell_id="C") == ("ok", "", "1")
+    assert runner.run("x = 2", cell_id="A") == ("ok", "", "2")
+    assert runner.session.last == "A" and runner.session.values["x"].origin == "A"
+    assert run_cell(runner, nb, "C") == ("ok", "", "2")
 
 
 def _model_snapshot(session):
@@ -206,7 +204,7 @@ def test_silent_without_cell_id_is_service_only(tmp_path):
 
 
 def test_silent_with_cell_id_commits_by_ownership_rules(tmp_path, start_runner):
-    nb = _notebook(tmp_path, ("a", "x = 1"))
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("h", "1 + 1"))
     runner = start_runner(nb)
     k = _kernel_with(runner)
     sent = k._test_sent
@@ -217,8 +215,68 @@ def test_silent_with_cell_id_commits_by_ownership_rules(tmp_path, start_runner):
     reply = k.do_execute("1 + 1", silent=True, cell_id="h")
     assert reply["status"] == "ok" and runner.session.last == "h"
     assert k.execution_count == 5 and sent == []
-    reply2 = k.do_execute("x = 2", silent=False, cell_id="a")
-    assert reply2["status"] == "error" and "no longer the last executed cell" in reply2["evalue"]
+
+    # Non-silent run makes `a` not last; `silent=True` with cellId on the non-last owner
+    # still reassigns its own live `x`, commits and makes `a` `last` (§15.2, §15.3).
+    sent.clear()
+    k.execution_count = 7
+    reply_ok = k.do_execute("x = 3", silent=True, cell_id="a")
+    assert reply_ok["status"] == "ok"
+    assert runner.session.last == "a" and k.execution_count == 7 and sent == []
+    ue = k.do_execute("1 + 1", silent=False, cell_id="h", user_expressions={"v": "x"})
+    assert ue["status"] == "ok" and ue["user_expressions"]["v"]["data"]["text/plain"] == "3"
+
+    # Another cell's live name is still rejected with the exact ownership message.
+    reply_err = k.do_execute("x = 2", silent=True, cell_id="h")
+    assert reply_err["status"] == "error"
+    assert reply_err["evalue"] == (
+        "eel: name 'x' is already defined in cell 7 (id a); "
+        "change it in that cell or use another name"
+    )
+    assert runner.session.values["x"].origin == "a"
+    assert runner.eval_user_expressions({"v": "x"})["v"]["data"]["text/plain"] == "3"
+
+
+def test_s55_no_cell_id_matches_saved_owner_and_reassigns(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b"
+
+    # Edit saved on disk and run without cellId by exact unique code while `a` is not last.
+    nb.put("a", "x = 2")
+    assert runner.run("x", cell_id="c0", execution_count=50, save_wait=0) == ("ok", "", "1")
+    result = runner.run("x = 2", cell_id=None, save_wait=0)
+    assert result == ("ok", "", "2"), result
+    assert runner.session.last == "a"
+    assert runner.session.values["x"].origin == "a"
+    assert runner.session.numbers["b"] == 2
+
+
+def test_s55_run_notebook_cli_still_enforces_unique_owner(tmp_path):
+    ok_nb = tmp_path / "ok_unique.ipynb"
+    Notebook(ok_nb, (("c1", "u1 = 1"), ("c2", "u2 = u1 + 1")))
+    raw_before = ok_nb.read_bytes()
+    proc_ok = subprocess.run(
+        [sys.executable, "-m", "eel", "run-notebook", str(ok_nb)],
+        cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+    assert proc_ok.returncode == 0, (proc_ok.stdout, proc_ok.stderr)
+    assert ok_nb.read_bytes() == raw_before
+    assert "2" in proc_ok.stdout.splitlines()
+
+    dup_nb = tmp_path / "dup_owner.ipynb"
+    Notebook(dup_nb, (("c1", "x = 1"), ("c2", "x = 2")))
+    raw_dup = dup_nb.read_bytes()
+    proc_dup = subprocess.run(
+        [sys.executable, "-m", "eel", "run-notebook", str(dup_nb)],
+        cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+    assert proc_dup.returncode == 1, (proc_dup.stdout, proc_dup.stderr)
+    assert "already defined in cell" in proc_dup.stderr
+    assert "change it in that cell or use another name" in proc_dup.stderr
+    assert dup_nb.read_bytes() == raw_dup
 
 
 def test_user_expressions_success_error_and_no_commit(tmp_path, start_runner):

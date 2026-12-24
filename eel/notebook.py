@@ -11,16 +11,17 @@ This module implements the model of part II of `spec.md` (§13–§26):
 * `D(C)` — the names a cell definitely exports on every path — is computed by a
   binding-only pass that does not resolve names or run the language checks;
 * declarations are fresh bindings: a cell never reads the old value of a name it
-  declares.  A new cell cannot declare a name that another executed cell already owns;
-* only the **last successfully executed cell** may be executed again with its own
-  declarations: re-executing it replaces its record as a whole.  A variable declared by
-  any earlier cell cannot be declared again (or dropped) without restarting the kernel;
-  the error says so;
-* a successful execution removes the cell's old names that its new code no longer
-  declares and adds the new ones.  A failed or interrupted execution leaves the runtime
-  exactly as it was.  Deleting a cell from the notebook does not remove its names:
-  only re-executing the owning cell while it is the last executed cell (or restarting
-  the kernel) does.
+  declares.  A live name has at most one owner (`origin`): a cell cannot declare a
+  name held by another executed cell, regardless of `last`;
+* an owning cell may re-run at any time, whether or not it is currently `last`: it can
+  reassign names declared by this same cell's previous successful version (`origin ==
+  target`), add new free names, and drop its old names that its new `D(C)` omits;
+* a successful execution replaces the cell's record with its new `D(C)` and makes the
+  target `last`.  A failed, interrupted or ownership-rejected execution leaves the
+  REPL `Bindings` and the model entries exactly as they were (`numbers[target]` still
+  records the run's number).  Deleting a cell from the notebook does not remove its
+  names: they go only when its owner re-runs without them or the kernel restarts.
+  Derived values of other cells are never recomputed and can go stale.
 
 The language itself (syntax, values, scopes, branches, functions, imports) is in
 part I of `spec.md`; cells only add the ownership and freshness rules on top of it.
@@ -401,8 +402,9 @@ class NotebookSession:
     """The runtime state of one notebook kernel.
 
     The document is used only to resolve a target `cell_id` when the frontend did not
-    send one.  Everything about names, owners and their values is kept here and is
-    changed only by successful executions.
+    send one.  Everything about names, owners and their values is kept here; ownership
+    and live bindings change only on a successful execution (a run's `numbers` entry
+    is recorded when its attempt starts).
     """
 
     def __init__(self, notebook: str | None = None):
@@ -414,9 +416,9 @@ class NotebookSession:
         #: cell_id -> execution_count of its last run (successful or not).  This is the
         #: user-facing cell number in diagnostics, like Jupyter's In [n].
         self.numbers: dict[str, int] = {}
-        #: The cell whose successful execution was the most recent one.  Only this cell
-        #: may be executed again with its own declarations: every earlier cell is frozen
-        #: until the kernel is restarted (see spec.md §13, §16).
+        #: The cell whose successful execution was the most recent one.  Tracked by
+        #: `cell_id` and updated by every successful commit, but it does not restrict
+        #: ownership or re-execution of an owner's own names (see spec.md §13, §15.3).
         self.last: str | None = None
         #: Execution counts of successful committing runs in chronological order.  Each
         #: run's cell result lives in the REPL `Bindings` under its own variable atom
@@ -546,25 +548,9 @@ class NotebookSession:
     def _taken_name_conflict(self, name: str, origin: str) -> str:
         """The message for a name of another cell that the target wants to declare."""
         owner = self._owner_text(origin)
-        if origin == self.last:
-            # The owner is the last cell: it can be edited and executed again right now,
-            # so sending the user to a kernel restart would be wrong.
-            return (
-                f"name {name!r} is already defined in {owner}, the last executed cell; "
-                "change it there or use another name"
-            )
         return (
-            f"name {name!r} is already defined in {owner}; use another name, or remove "
-            "the declaration from that cell and restart the kernel"
-        )
-
-    @staticmethod
-    def _frozen_cell_conflict(name: str) -> str:
-        # No cell number: numbers[target] was just set to this invocation, and pointing
-        # at it would read as if the name had been defined by this very run.
-        return (
-            f"name {name!r} belongs to this cell, which is no longer the last executed "
-            "cell; restart the kernel to run it again"
+            f"name {name!r} is already defined in {owner}; "
+            "change it in that cell or use another name"
         )
 
     def prepare(self, code: str, cell_id: str | None,
@@ -576,17 +562,8 @@ class NotebookSession:
         conflicts: list[str] = []
         for name in sorted(scan.names):
             binding = self.values.get(name) or self.imports.get(name)
-            if binding is None:
-                continue
-            if binding.origin != target:
+            if binding is not None and binding.origin != target:
                 conflicts.append(self._taken_name_conflict(name, binding.origin))
-            elif target != self.last:
-                conflicts.append(self._frozen_cell_conflict(name))
-        if target != self.last:
-            # A cell that is not the last one cannot drop its old names either: otherwise
-            # editing an old cell and re-running it would be a way around the rule above.
-            for name in sorted(self._owned_live_names(target) - scan.names):
-                conflicts.append(self._frozen_cell_conflict(name))
         if conflicts:
             raise EelError("; ".join(conflicts))
         old_values = {

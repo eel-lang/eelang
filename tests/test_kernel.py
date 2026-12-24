@@ -516,15 +516,17 @@ def test_a_real_pass_cell_becomes_the_last_cell_through_the_kernel(
     assert runner.session.last == "a"
     assert kernel.do_execute("pass", silent=False, cell_id="p")["status"] == "ok"
     assert runner.session.last == "p"
+    # `pass` became last, but `a` still reassigns its own live `x` without restart.
     reply = kernel.do_execute("x = 2", silent=False, cell_id="a")
-    assert reply["status"] == "error"
-    assert "no longer the last executed cell" in reply["evalue"]
+    assert reply["status"] == "ok"
+    assert runner.session.last == "a"
+    assert runner.run_service("x") == ("ok", "", "2")
 
 
 @needs_erl
 def test_silent_with_cell_id_is_fixed_and_follows_ownership_rules(tmp_path, start_runner):
-    """silent=True with cellId commits by the normal ownership/last rules, suppresses
-    IOPub and never increments kernel execution_count (§15.2)."""
+    """silent=True with cellId commits by the ownership rules (independent of last),
+    suppresses IOPub and never increments kernel execution_count (§15.2)."""
     nb = _notebook(tmp_path, ("a", "x = 1"))
     runner = start_runner(nb)
     kernel = _kernel_with(runner)
@@ -537,9 +539,26 @@ def test_silent_with_cell_id_is_fixed_and_follows_ownership_rules(tmp_path, star
     assert runner.session.last == "h"
     assert kernel.execution_count == 5
     assert sent == []
-    reply = kernel.do_execute("x = 2", silent=False, cell_id="a")
-    assert reply["status"] == "error"
-    assert "no longer the last executed cell" in reply["evalue"]
+
+    # `a` is not last (`h` is), yet `silent=True` with `a`'s cellId reassigns `a`'s own x.
+    reply = kernel.do_execute("x = 2", silent=True, cell_id="a")
+    assert reply["status"] == "ok"
+    assert runner.session.last == "a" and kernel.execution_count == 5 and sent == []
+    assert runner.run_service("x") == ("ok", "", "2")
+
+    # And for non-silent on a not-last owner:
+    assert kernel.do_execute("x = 3", silent=False, cell_id="a")["status"] == "ok"
+    assert runner.session.values["x"].origin == "a"
+
+    # A different cell's live `x` is still a conflict with the exact ownership text:
+    sent.clear()
+    conflict = kernel.do_execute("x = 9", silent=True, cell_id="h")
+    assert conflict["status"] == "error"
+    expected = (
+        "eel: name 'x' is already defined in cell "
+        f"{runner.session.numbers['a']} (id a); change it in that cell or use another name"
+    )
+    assert conflict["evalue"] == expected and sent == []
 
 
 @needs_erl
@@ -1031,3 +1050,80 @@ def test_cell_result_wildcard_and_reserved_names(tmp_path, start_runner):
         assert status == "error", code
         assert "reserved" in err, (code, err)
     assert runner.run("_", cell_id="check-last")[2] == "124"
+
+
+
+@needs_erl
+def test_s52_non_last_owner_debug_cell_and_silent_with_cell_id(tmp_path, start_runner):
+    """Scenario §26 (52): Debug Cell and silent=True with cellId obey §15.3 step 4."""
+    from types import SimpleNamespace
+
+    class FakeBridge:
+        def __init__(self, cells_dir):
+            self.cells_dir = cells_dir
+            self.cells_dir.mkdir(parents=True, exist_ok=True)
+            self.paths = []
+
+        def retarget_source(self, old_path, new_path):
+            pass
+
+        def apply_breakpoints(self, path):
+            self.paths.append(path)
+
+    code_a1 = "x = 1\ndef f(y):\n    x + y"
+    code_a2 = "x = 2\ndef f(y):\n    x + 2"
+    nb = _notebook(tmp_path, ("a", code_a1), ("b", "1"), ("z", "q = 5"))
+    runner = start_runner(nb)
+    kernel = _kernel_with(runner)
+    sent = []
+    kernel.send_response = lambda socket, kind, content: sent.append(kind)
+
+    bridge = FakeBridge(tmp_path / "s52_cells")
+    source_path = str(tmp_path / "eel_cell_1.eel")
+    r1 = runner.run_debug(code_a1, (0, "eel_cell_1.eel", source_path), bridge, cell_id="a")
+    assert r1[0] == "ok" and runner.session.last == "a"
+    r_b = runner.run("1", cell_id="b", execution_count=2)
+    assert r_b[0] == "ok" and runner.session.last == "b"
+
+    # Debug Cell on non-last `a` reassigns `x` and `f` and commits both stores.
+    r2 = runner.run_debug(code_a2, (0, "eel_cell_1.eel", source_path), bridge, cell_id="a")
+    assert r2[0] == "ok"
+    assert runner.session.last == "a" and runner.session.values["x"].origin == "a"
+    assert runner.run_service("x") == ("ok", "", "2")
+    assert runner.run_service("f(1)") == ("ok", "", "4")
+
+    # silent=True with cellId on non-last owner re-runs and commits without IOPub.
+    run_cell(runner, nb, "b")  # b runs again: `a` is not last again
+    assert runner.session.last == "b"
+    kernel.execution_count = 20
+    sent.clear()
+    code_a3 = "x = 10\ndef f(y):\n    x + 2"
+    reply = kernel.do_execute(code_a3, silent=True, cell_id="a")
+    assert reply["status"] == "ok"
+    assert runner.session.last == "a"
+    assert runner.session.values["x"].origin == "a"
+    assert kernel.execution_count == 20 and runner.session.numbers["a"] == 20
+    assert sent == []
+    assert runner.run_service("x") == ("ok", "", "10")
+    assert runner.session.last == "a"
+
+    # Ownership conflict on `silent=True` with cellId matches non-silent error text
+    # and changes nothing (and emits no IOPub stream on the silent request).
+    assert kernel.do_execute("q = 5", silent=False, cell_id="z")["status"] == "ok"
+    assert runner.session.last == "z"
+    bad_a = code_a3 + "\nq = 1"
+    kernel.execution_count = 25
+    sent.clear()
+    silent_reply = kernel.do_execute(bad_a, silent=True, cell_id="a")
+    assert silent_reply["status"] == "error" and sent == []
+    assert silent_reply["evalue"] == silent_reply["traceback"][0]
+    plain_reply = kernel.do_execute(bad_a, silent=False, cell_id="a")
+    assert plain_reply["status"] == "error"
+    assert silent_reply["evalue"] == plain_reply["evalue"]
+    assert "name 'q'" in silent_reply["evalue"]
+    assert "change it in that cell or use another name" in silent_reply["evalue"]
+    assert runner.session.values["x"].origin == "a"
+    assert runner.run_service("x") == ("ok", "", "10")
+    assert runner.session.values["q"].origin == "z" and runner.session.values["q"] is not None
+    assert runner.run_service("q") == ("ok", "", "5")
+    assert runner.session.last == "z" and kernel.execution_count == 25

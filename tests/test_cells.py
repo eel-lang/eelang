@@ -1,11 +1,10 @@
 """Notebook cells through the real `Runner` (new era).
 
 The runtime's successfully executed cells are the source of truth; a cell sees every
-successfully executed cell regardless of position; declarations are fresh; a new cell
-cannot declare a name held by another executed cell.  Only the last successfully
-executed cell may be executed again with its own names: re-executing it replaces its
-record only after success, while every earlier cell is frozen until the kernel is
-restarted.  See `spec.md` part II.
+successfully executed cell regardless of position; declarations are fresh; a live
+name has one owner and a new cell cannot declare a name held by another executed cell.
+An owning cell may re-run at any time, whether or not it is `last`: re-executing it
+replaces its record with its new `D(C)` only after success.  See `spec.md` part II.
 """
 
 from __future__ import annotations
@@ -141,25 +140,24 @@ def test_new_cell_cannot_define_a_live_function_or_variable(tmp_path, start_runn
     _error(run_cell(runner, nb, "b"), "name 'f'", "already defined in cell 1", "id a")
 
 
-def test_only_the_last_cell_can_redeclare_its_names(tmp_path, start_runner):
+def test_any_owner_cell_can_redeclare_its_names(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "x + 1"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
-    run_ok(runner, nb, "b", "2")  # b is now the last cell; a is frozen
+    run_ok(runner, nb, "b", "2")  # b is now the last cell; a is not last
 
     nb.put("a", "x = 2")
-    message = _error(run_cell(runner, nb, "a"),
-                     "name 'x'", "belongs to this cell",
-                     "no longer the last executed cell", "restart the kernel")
-    # the number of this very run must not be presented as the owner's cell number
-    assert "cell 3" not in message
-    assert "already defined" not in message
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert runner.session.last == "a"
+    assert runner.session.values["x"].origin == "a"
+    assert runner.run_service("x") == ("ok", "", "2")
+    run_ok(runner, nb, "b", "3")  # explicit re-read sees the new x
 
     # the last cell itself can still be edited and executed with its names
     nb.put("b", "x + 2")
-    run_ok(runner, nb, "b", "3")
+    run_ok(runner, nb, "b", "4")
 
-    # after a kernel restart the frozen cell runs with its new code
+    # a kernel restart still starts from a clean runtime in document order
     restarted = start_runner(nb)
     run_ok(restarted, nb, "a", "2")
     run_ok(restarted, nb, "b", "4")
@@ -170,34 +168,39 @@ def test_a_new_cell_cannot_take_an_earlier_cells_name(tmp_path, start_runner):
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
     run_ok(runner, nb, "b", "2")
-    _error(run_cell(runner, nb, "c"),
-           "name 'x'", "already defined in cell 1", "id a",
-           "use another name", "remove the declaration from that cell",
-           "restart the kernel")
+    value = _error(run_cell(runner, nb, "c"),
+                   "name 'x' is already defined in cell 1 (id a); "
+                   "change it in that cell or use another name")
+    assert "restart the kernel" not in value
+    assert "the last executed cell" not in value
+    assert runner.session.last == "b"
+    assert runner.session.values["x"].origin == "a"
 
 
 def test_a_new_cell_cannot_take_the_last_cells_name(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("c", "x = 3"))
     runner = start_runner(nb)
-    run_ok(runner, nb, "a", "1")  # a is the last executed cell
+    run_ok(runner, nb, "a", "1")  # a is the last cell
     message = _error(run_cell(runner, nb, "c"),
-                     "name 'x'", "already defined in cell 1", "id a",
-                     "the last executed cell", "change it there or use another name")
-    # a restart is neither needed nor the best advice: changing the last cell works
+                     "name 'x' is already defined in cell 1 (id a); "
+                     "change it in that cell or use another name")
     assert "restart the kernel" not in message
+    assert "the last executed cell" not in message
     nb.put("a", "y = 1")
     run_ok(runner, nb, "a", "1")
     run_ok(runner, nb, "c", "3")
 
 
-def test_non_last_cell_cannot_drop_its_names(tmp_path, start_runner):
+def test_non_last_cell_can_drop_its_names(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
     run_ok(runner, nb, "b", "2")
-    nb.put("a", "y = 1")  # x is not redeclared, but it is still a change of a
-    _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the kernel")
+    nb.put("a", "y = 1")  # x is dropped while a is not the last cell
+    assert run_cell(runner, nb, "a") == ("ok", "", "1")
+    assert "x" not in runner.session.values and runner.session.values["y"].origin == "a"
+    assert not repl_has_binding(runner.repl, "x") and repl_has_binding(runner.repl, "y")
+    assert runner.session.last == "a"
 
 
 def test_failed_execution_does_not_change_the_last_cell(tmp_path, start_runner):
@@ -231,9 +234,10 @@ def test_compile_and_syntax_errors_do_not_change_the_last_cell(
 
     nb.put("b", "y = 4")
     run_ok(runner, nb, "b", "4")
-    # b stayed the last cell through both failed runs, so a is still frozen
+    # failed runs of b never blocked a either: a reassigns its own x without restart
     nb.put("a", "x = 2")
-    _error(run_cell(runner, nb, "a"), "no longer the last executed cell")
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert runner.session.last == "a"
 
 
 def test_empty_and_import_only_cells_become_the_last_cell(
@@ -251,21 +255,24 @@ def test_empty_and_import_only_cells_become_the_last_cell(
     assert run_cell(runner, nb, "e") == ("ok", "", "")
     assert runner.session.last == "e"
     nb.put("a", "x = 2")
-    _error(run_cell(runner, nb, "a"), "no longer the last executed cell")
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert runner.session.last == "a"
     run_ok(runner, nb, "i", "")  # imports only: no forms, but a successful cell
     assert runner.session.last == "i"
     assert run_cell(runner, nb, "w") == ("ok", "", "")
     assert runner.session.last == "w"
 
 
-def test_any_successful_cell_freezes_the_previous_last(tmp_path, start_runner):
+def test_any_successful_cell_becomes_last_without_freezing_owner(tmp_path, start_runner):
     nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"))
     runner = start_runner(nb)
     run_ok(runner, nb, "a", "1")
     run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b"
     nb.put("a", "x = 2")
-    _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the kernel")
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert runner.session.last == "a"
+    assert runner.run_service("x") == ("ok", "", "2")
 
 
 def test_non_last_cell_without_live_names_can_declare_fresh_names(
@@ -277,8 +284,9 @@ def test_non_last_cell_without_live_names_can_declare_fresh_names(
     run_ok(runner, nb, "b", "2")
     nb.put("a", "x = 1")
     run_ok(runner, nb, "a", "1")  # fresh name, so a may run and becomes last
-    _error(run_cell(runner, nb, "b"),
-           "name 'y'", "no longer the last executed cell", "restart the kernel")
+    # b is not last, but b owns its live y and re-runs its own declaration freely
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b" and runner.session.values["y"].origin == "b"
 
 
 def test_a_cell_that_dropped_all_its_names_can_run_new_ones_later(
@@ -295,8 +303,9 @@ def test_a_cell_that_dropped_all_its_names_can_run_new_ones_later(
     nb.put("a", "z = 3")
     run_ok(runner, nb, "a", "3")  # nothing to re-declare or drop: a may become last
     assert runner.session.last == "a"
-    _error(run_cell(runner, nb, "b"), "name 'y'",
-           "no longer the last executed cell")
+    nb.put("b", "y = 20")
+    run_ok(runner, nb, "b", "20")
+    assert runner.session.last == "b" and runner.session.values["y"].origin == "b"
 
 
 # --- 4. only definitely-bound names are declarations -----------------------------------------
@@ -365,11 +374,11 @@ def test_redeclaring_owner_is_fresh_and_replaces_other_cells_view(tmp_path, star
     nb.put("a", "x = 2")
     run_ok(runner, nb, "a", "2")  # a is still the last cell
     run_ok(runner, nb, "b", "2")
-    # once b has run, a is frozen: changing x needs a restart
+    # once b has run, a is not last, yet reassigning its own x works without restart
     nb.put("a", "x = 3")
-    _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the kernel")
-    run_ok(runner, nb, "b", "2")
+    run_ok(runner, nb, "a", "3")
+    assert runner.session.last == "a"
+    run_ok(runner, nb, "b", "3")
 
 
 def test_owner_cannot_read_its_old_value(tmp_path, start_runner):
@@ -422,10 +431,9 @@ def test_edit_without_execution_keeps_the_old_value(tmp_path, start_runner):
     run_ok(runner, nb, "a", "1")
     nb.put("a", "x = 2")  # saved, not executed
     run_ok(runner, nb, "b", "1")
-    # b has run, so the saved edit of a can only be applied after a restart
-    _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the kernel")
-    run_ok(runner, nb, "b", "1")
+    # b has run, so a is not last — yet executing the saved edit of a applies it directly
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    run_ok(runner, nb, "b", "2")
 
     restarted = start_runner(nb)
     run_ok(restarted, nb, "a", "2")
@@ -445,9 +453,10 @@ def test_removing_a_declaration_without_execution_keeps_it(tmp_path, start_runne
     run_ok(runner, nb, "b", "1")  # x is still live: runtime is the source of truth
     assert repl_has_binding(runner.repl, "x")
     assert not repl_has_binding(runner.repl, "y")
-    # a is no longer the last cell, so it cannot drop x without a restart
-    _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the kernel")
+    # a is no longer the last cell, yet its run without x drops x everywhere atomically
+    assert run_cell(runner, nb, "a") == ("ok", "", "1")
+    assert "x" not in runner.session.values and runner.session.values["y"].origin == "a"
+    assert not repl_has_binding(runner.repl, "x") and repl_has_binding(runner.repl, "y")
 
 
 def test_deleting_the_owner_keeps_its_names_until_reexecution(tmp_path, start_runner):
@@ -548,9 +557,9 @@ def test_import_target_edit_keeps_the_live_alias_until_execution(tmp_path, start
     nb.put("a", "from Lists import reverse as rev")
     run_ok(runner, nb, "b", "[2, 3]")
 
-    # b has run, so a is frozen: executing it to fix the new target needs a restart
-    _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the kernel")
+    # b has run (a is not last), yet executing a updates its own alias target
+    run_ok(runner, nb, "a", "")
+    assert run_cell(runner, nb, "c") == ("ok", "", "[3, 2, 1]")
     restarted = start_runner(nb)
     _error(run_cell(restarted, nb, "c"), "name 'rev' is not defined")
     run_ok(restarted, nb, "a", "")
@@ -635,9 +644,10 @@ def test_function_arity_is_replaced_only_by_successful_execution(tmp_path, start
     run_ok(runner, nb, "b")  # f/1 is still the old function value
     run_ok(runner, nb, "c", "1")
 
-    # a is now frozen; running it with the new arity needs a restart
-    _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the kernel")
+    # a is not last, but as the owner of f it replaces f/1 with f/2 on re-run
+    run_ok(runner, nb, "a", "")
+    _error(run_cell(runner, nb, "b"), "function f/1 is not defined")
+    _error(run_cell(runner, nb, "c"), "badarity")
 
     restarted = start_runner(nb)
     run_ok(restarted, nb, "a", "")
@@ -695,9 +705,10 @@ def test_builtin_is_shadowed_only_after_execution(tmp_path, start_runner):
 
     nb.put("a", "x = 1")  # the declaration of print disappeared, a not executed
     assert run_cell(runner, nb, "b") == ("ok", "", "6")
-    # b has run, so a is frozen: applying the edit needs a restart
-    _error(run_cell(runner, nb, "a"),
-           "no longer the last executed cell", "restart the kernel")
+    # b has run (a is not last), but re-running a drops its shadow and restores builtin
+    run_ok(runner, nb, "a", "1")
+    assert not repl_has_binding(runner.repl, "print")
+    assert run_cell(runner, nb, "b") == ("ok", "3\n", "")
 
 
 def test_builtin_returns_when_the_last_cell_drops_its_shadow(tmp_path, start_runner):
@@ -733,7 +744,7 @@ def test_map_and_reduce_can_be_shadowed_by_cells(tmp_path, start_runner):
 # --- 13. stale values -------------------------------------------------------------------------
 
 
-def test_an_earlier_cell_is_frozen_until_restart(tmp_path, start_runner):
+def test_earlier_cell_rerun_updates_x_but_derived_y_can_go_stale(tmp_path, start_runner):
     nb = _notebook(
         tmp_path,
         ("a", "x = 1"),
@@ -746,9 +757,15 @@ def test_an_earlier_cell_is_frozen_until_restart(tmp_path, start_runner):
     run_ok(runner, nb, "c", "2")
 
     nb.put("a", "x = 2")
-    _error(run_cell(runner, nb, "a"),
-           "name 'x'", "no longer the last executed cell", "restart the kernel")
-    run_ok(runner, nb, "c", "2")  # c still reads the live y = 2
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert runner.session.last == "a"
+    assert runner.session.values["x"].origin == "a"
+    assert runner.session.values["y"].origin == "b"
+    # derived y is not recomputed automatically: live x is 2 while live y stays 2
+    assert runner.run_service("(x, y)") == ("ok", "", "(2, 2)")
+    # explicit re-run of b updates y even though b is not last
+    run_ok(runner, nb, "b", "3")
+    assert run_cell(runner, nb, "c") == ("ok", "", "3")
 
     restarted = start_runner(nb)
     run_ok(restarted, nb, "a", "2")
@@ -1403,14 +1420,16 @@ def test_debug_path_also_gets_a_new_module_each_execution(tmp_path, start_runner
     nb.put("a", "x = 10\ndef f(y):\n    x * y")
     assert debug_run("a")[0] == "ok"
     assert debug_run("b")[0] == "ok"
-    # Debug Cell obeys the freeze rule like an ordinary execution: b is last now, so
-    # a, with its live names x and f, cannot be executed again with its declarations.
-    status, _printed, message = debug_run("a")
-    assert status == "error"
-    assert "no longer the last executed cell" in message
+    # Debug Cell follows the same ownership model: `a` is not `last` now, yet it can
+    # re-run and reassign its own live `x` and `f`.
+    nb.put("a", "x = 100\ndef f(y):\n    x + y")
+    assert debug_run("a")[0] == "ok"
+    assert runner.session.last == "a"
+    assert runner.run_service("f(1)") == ("ok", "", "101")
+    # `b`'s saved closure still runs its captured code and values
     assert run_cell(runner, nb, "c") == ("ok", "", "10")
     versions = [pathlib.Path(p).name for p in bridge.paths]
-    assert len(versions) == 3 and len(set(versions)) == 3 and all(v.endswith(".eel") for v in versions)
+    assert len(versions) == 4 and len(set(versions)) == 4 and all(v.endswith(".eel") for v in versions)
     # the IDE's breakpoints live on the stable path; each version gets its own
     assert [(old, pathlib.Path(new).name) for old, new in bridge.retargets] == [
         (source_path, name) for name in versions
@@ -1457,3 +1476,359 @@ def test_single_branch_match_in_cell_exports_and_case_clause_rollback(tmp_path, 
     assert runner.session.last == "b"
     assert "never_bound_q" not in runner.session.values
     assert repl_has_binding(runner.repl, "never_bound_q") is False
+
+
+
+# --- acceptance scenarios §26 (45)–(51), (53)–(54): reassignment by owner without freeze ---
+
+
+def test_s45_owner_reassignment_and_manual_stale_refresh(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", "x = 1"), ("b", "y = x + 1"), ("c", "x"),
+        ("d", "x"), ("e", "(x, y)"), ("f", "(x, y)"),
+    )
+    runner = start_runner(nb)
+    assert runner.run("x = 1", cell_id="a", execution_count=1) == ("ok", "", "1")
+    assert runner.run("y = x + 1", cell_id="b", execution_count=2) == ("ok", "", "2")
+    assert runner.run("x", cell_id="c", execution_count=3) == ("ok", "", "1")
+    assert runner.session.last == "c"
+
+    assert runner.run("x = 10", cell_id="a", execution_count=4) == ("ok", "", "10")
+    assert runner.session.last == "a" and runner.session.numbers["a"] == 4
+    assert runner.session.values["x"].origin == "a"
+    assert runner.session.values["y"].origin == "b"
+
+    assert runner.run("x", cell_id="d", execution_count=5) == ("ok", "", "10")
+    # b's derived y is still stale (2) until b itself is re-run
+    assert runner.run("(x, y)", cell_id="e", execution_count=6) == ("ok", "", "(10, 2)")
+    assert runner.session.last == "e"
+
+    # b is not last now, yet it owns its live y and updates it explicitly
+    assert runner.run("y = x + 1", cell_id="b", execution_count=7) == ("ok", "", "11")
+    assert runner.session.last == "b"
+    assert runner.run("(x, y)", cell_id="f", execution_count=8) == ("ok", "", "(10, 11)")
+
+
+def test_s46_identity_is_cell_id_not_position_or_number(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "1 + 1"), ("b", "x = 5"))
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "2")
+    run_ok(runner, nb, "b", "5")
+    assert runner.session.values["x"].origin == "b"
+
+    nb.put("b", "x = 7")
+    assert runner.run(nb.code("b"), cell_id="b", execution_count=50) == ("ok", "", "7")
+    assert runner.session.values["x"].origin == "b"
+    assert runner.session.numbers["b"] == 50
+
+    # same source or new source with a brand-new cell_id is a different cell
+    value = _error(runner.run("x = 2", cell_id="b2", execution_count=99),
+                   "name 'x' is already defined in cell ", "(id b); "
+                   "change it in that cell or use another name")
+    assert "restart the kernel" not in value
+    assert runner.session.values["x"].origin == "b"
+    assert runner.session._owned_live_names("b2") == set()
+    assert runner.session.names == {"x"}
+    assert runner.run_service("x") == ("ok", "", "7")
+
+
+def test_s47_taken_name_exact_message_and_sorted_conflicts(tmp_path, start_runner):
+    nb = _notebook(tmp_path, ("a", "x = 1"), ("b", "1 + 1"), ("c", "pass"))
+    runner = start_runner(nb)
+    assert runner.run("x = 1", cell_id="a", execution_count=1) == ("ok", "", "1")
+    assert runner.run("1 + 1", cell_id="b", execution_count=2) == ("ok", "", "2")
+    assert runner.run("pass", cell_id="c", execution_count=3) == ("ok", "", "")
+
+    # owner `a` is not last: exact Runner output text
+    assert runner.run("x = 3", cell_id="d", execution_count=4) == (
+        "error", "",
+        "eel: name 'x' is already defined in cell 1 (id a); "
+        "change it in that cell or use another name",
+    )
+    assert runner.session.last == "c" and runner.session.numbers["d"] == 4
+    assert runner.session.numbers["a"] == 1 and runner.session.numbers["b"] == 2
+
+    # owner `a` becomes last: still no "the last executed cell" branch
+    assert runner.run("x = 1", cell_id="a", execution_count=5) == ("ok", "", "1")
+    assert runner.session.last == "a" and runner.session.numbers["a"] == 5
+    assert runner.run("x = 3", cell_id="d", execution_count=6) == (
+        "error", "",
+        "eel: name 'x' is already defined in cell 5 (id a); "
+        "change it in that cell or use another name",
+    )
+
+    # multiple foreign names: sorted by name, joined with "; "
+    assert runner.run("y = 2", cell_id="y1", execution_count=10) == ("ok", "", "2")
+    assert runner.run("pass", cell_id="c", execution_count=11) == ("ok", "", "")
+    assert runner.run("y = 9\nx = 8", cell_id="d", execution_count=12) == (
+        "error", "",
+        "eel: name 'x' is already defined in cell 5 (id a); "
+        "change it in that cell or use another name; "
+        "name 'y' is already defined in cell 10 (id y1); "
+        "change it in that cell or use another name",
+    )
+
+
+def test_s48_non_last_owner_failures_keep_old_runtime(tmp_path, start_runner):
+    import threading
+    import time
+
+    nb = _notebook(
+        tmp_path, ("a", "x = 1\ny = 10"), ("b", "42"), ("z", "z = 77"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a")
+    run_ok(runner, nb, "b", "42")
+    run_ok(runner, nb, "z", "77")
+    assert runner.session.last == "z"
+    run_ok(runner, nb, "b", "42")  # b is last again
+
+    before_history = list(runner.session.result_history)
+    before_numbers_b = runner.session.numbers["b"]
+
+    def check_untouched(target_numbers_a):
+        assert runner.run_service("(x, y)") == ("ok", "", "(1, 10)")
+        assert runner.run_service("z") == ("ok", "", "77")
+        assert runner.session.last == "b"
+        assert runner.session.values["x"].origin == "a"
+        assert runner.session.values["y"].origin == "a"
+        assert runner.session.values["z"].origin == "z"
+        assert runner.session.numbers["b"] == before_numbers_b
+        assert runner.session.numbers["a"] == target_numbers_a
+        assert list(runner.session.result_history) == before_history
+
+    target_numbers_a = 5
+    cases = [
+        ("x = (", ("was never closed",)),
+        ("x = nosuch", ("name 'nosuch' is not defined",)),
+        ("x = x + 1", ("name 'x' cannot be read in the cell that declares it",)),
+        ("x = 2\n1 / 0", ("badarith",)),
+        ('print("MUST_NOT_PRINT")\nx = 2\nz = 3', ("name 'z'", "already defined in", "(id z)")),
+    ]
+    for code, fragments in cases:
+        target_numbers_a += 1
+        status, printed, value = runner.run(code, cell_id="a", execution_count=target_numbers_a)
+        assert status == "error" and printed == "", (status, printed, value)
+        for frag in fragments:
+            assert frag in value, (frag, value)
+        check_untouched(target_numbers_a)
+
+    # interrupt on non-last owner: old bindings survive and session stays usable
+    blocking = "x = 2\nmatch receive():\n    case 1:\n        1\n    case _:\n        0"
+    target_numbers_a += 1
+    box = {}
+
+    def evaluate():
+        box["reply"] = runner.run(blocking, cell_id="a", execution_count=target_numbers_a)
+
+    thread = threading.Thread(target=evaluate)
+    thread.start()
+    time.sleep(0.5)
+    runner.repl.interrupt()
+    thread.join(30)
+    assert not thread.is_alive() and "reply" in box
+    assert box["reply"][0] == "error" and "interrupted" in box["reply"][2]
+    assert runner.run_service("(x, y)") == ("ok", "", "(1, 10)")
+    assert runner.session.last == "b" and runner.session.numbers["a"] == target_numbers_a
+    assert list(runner.session.result_history) == before_history
+    assert runner.session.numbers["b"] == before_numbers_b
+    assert runner.run("21 * 2", cell_id="b") == ("ok", "", "42")
+
+
+def test_s49_last_and_result_history_after_non_last_rerun(tmp_path, start_runner):
+    runner = start_runner()
+    assert runner.run("10", cell_id="a", execution_count=1) == ("ok", "", "10")
+    assert runner.run("20", cell_id="b", execution_count=2) == ("ok", "", "20")
+    assert runner.session.last == "b" and runner.session.result_history == [1, 2]
+
+    assert runner.run("30", cell_id="a", execution_count=3) == ("ok", "", "30")
+    assert runner.session.last == "a" and runner.session.numbers["a"] == 3
+    assert runner.session.result_history == [1, 2, 3]
+    assert runner.run("(_, __, _1, _2, _3)", cell_id="c", execution_count=4) == (
+        "ok", "", "(30, 20, 10, 20, 30)"
+    )
+
+
+def test_s50_full_replace_drop_and_transfer_ownership_without_restart(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", "x = 1\ny = 10"), ("b", "1 + 1"), ("c", "w = 99"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "10")
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b"
+    assert runner.session._owned_live_names("a") == {"x", "y"}
+
+    # one run drops x and y and adds z while `a` is not last
+    nb.put("a", "z = 5")
+    assert run_cell(runner, nb, "a") == ("ok", "", "5")
+    assert runner.session.last == "a"
+    assert runner.session._owned_live_names("a") == {"z"}
+    assert "x" not in runner.session.names and "y" not in runner.session.names
+    assert not repl_has_binding(runner.repl, "x") and not repl_has_binding(runner.repl, "y")
+    assert repl_has_binding(runner.repl, "z")
+
+    # drop remaining live `z` via empty code while `a` is not last
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b" and runner.session._owned_live_names("a") == {"z"}
+    nb.put("a", "")
+    assert run_cell(runner, nb, "a") == ("ok", "", "")
+    assert runner.session._owned_live_names("a") == set() and not repl_has_binding(runner.repl, "z")
+
+    # ownership transfer in two runs without kernel restart: `pass` frees `w` at `a`
+    nb.put("a", "w = 1")
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "b", "2")
+    assert runner.session.last == "b"
+    nb.put("a", "pass")
+    assert run_cell(runner, nb, "a") == ("ok", "", "")
+    assert "w" not in runner.session.names and not repl_has_binding(runner.repl, "w")
+    run_ok(runner, nb, "c", "99")
+    assert runner.session.values["w"].origin == "c"
+    assert runner.run_service("w") == ("ok", "", "99")
+
+
+def test_s51_all_binding_kinds_and_kind_switch_for_non_last_owner(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path,
+        ("a", "def f(x):\n    x + 1"),
+        ("k", "0"),
+        ("n", "f(2, 3)"),
+        ("r", "rev([1, 2, 3])"),
+        ("x1", "x + 1"),
+        ("nx", "x()"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "")
+
+    def make_not_last():
+        run_ok(runner, nb, "k", "0")
+        assert runner.session.last == "k"
+
+    # step 1: function arity/body replacement in non-last `a`
+    make_not_last()
+    nb.put("a", "def f(x, y):\n    x + y")
+    run_ok(runner, nb, "a", "")
+    assert runner.session.values["f"].arity == 2
+    assert runner.session.values["f"].origin == "a"
+    run_ok(runner, nb, "n", "5")
+    make_not_last()
+
+    # step 2: import target change under same alias `rev` on cell `ai`
+    nb.put("ai", "from Lists import map as rev")
+    run_ok(runner, nb, "ai", "")
+    make_not_last()
+    nb.put("ai", "from Lists import reverse as rev")
+    run_ok(runner, nb, "ai", "")
+    entry = runner.session.imports["rev"].entry
+    assert runner.session.imports["rev"].origin == "ai"
+    assert entry.module == "lists" and entry.function == "reverse" and entry.alias == "rev"
+    assert "rev" not in runner.session.values
+    run_ok(runner, nb, "r", "[3, 2, 1]")
+
+    # step 3: value -> import on same name `x` (old f of `a` is dropped by full replace)
+    make_not_last()
+    nb.put("a", "x = 1")
+    run_ok(runner, nb, "a", "1")
+    make_not_last()
+    nb.put("a", "from Lists import map as x")
+    run_ok(runner, nb, "a", "")
+    assert "x" in runner.session.imports and runner.session.imports["x"].origin == "a"
+    assert "x" not in runner.session.values
+    assert not repl_has_binding(runner.repl, "x")
+
+    # step 4: import -> value on `x`
+    make_not_last()
+    nb.put("a", "x = 3")
+    run_ok(runner, nb, "a", "3")
+    assert "x" in runner.session.values and "x" not in runner.session.imports
+    assert runner.session.values["x"].arity is None
+    assert repl_has_binding(runner.repl, "x")
+    run_ok(runner, nb, "x1", "4")
+    make_not_last()
+
+    # step 5: variable -> function (arity 0) on `x` inside `values`
+    nb.put("a", "x = 1")
+    run_ok(runner, nb, "a", "1")
+    make_not_last()
+    nb.put("a", "def x():\n    9")
+    run_ok(runner, nb, "a", "")
+    assert "x" in runner.session.values and runner.session.values["x"].arity == 0
+    assert "x" not in runner.session.imports
+    run_ok(runner, nb, "nx", "9")
+
+
+def test_s53_builtins_and_imports_for_non_last_owner(tmp_path, start_runner):
+    nb = _notebook(
+        tmp_path, ("a", "print = 5"), ("b", "1"), ("p", 'print("hi")'), ("m2", "m"),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "5")
+    run_ok(runner, nb, "b", "1")
+    assert runner.session.last == "b"
+
+    nb.put("a", "print = 6")
+    run_ok(runner, nb, "a", "6")
+    assert runner.session.values["print"].origin == "a"
+
+    run_ok(runner, nb, "b", "1")
+    nb.put("a", "1 + 1")
+    assert run_cell(runner, nb, "a") == ("ok", "", "2")
+    assert "print" not in runner.session.names and not repl_has_binding(runner.repl, "print")
+    assert run_cell(runner, nb, "p") == ("ok", "hi\n", "")
+
+    nb.put("ai", "from Lists import map as m")
+    run_ok(runner, nb, "ai", "")
+    run_ok(runner, nb, "b", "1")
+    nb.put("ai", "from Lists import reverse as m")
+    run_ok(runner, nb, "ai", "")
+    assert runner.session.imports["m"].entry.function == "reverse"
+    nb.put("m3", "from Lists import map as m")
+    value = _error(run_cell(runner, nb, "m3"), "name 'm'", "already defined", "(id ai)")
+    assert "change it in that cell or use another name" in value
+
+
+def test_s54_process_and_closure_keep_snapshot_after_non_last_owner_rerun(tmp_path, start_runner):
+    process_a = (
+        "x = 1\n"
+        "def g():\n"
+        "    x\n"
+        "def worker():\n"
+        "    if whereis(SnapOwnerWorker) == None:\n"
+        "        self().register(SnapOwnerWorker)\n"
+        "    match receive():\n"
+        '        case (who, "get"):\n'
+        "            send(who, (Ok, x))\n"
+        "            worker()\n"
+        "        case _:\n"
+        "            worker()\n"
+        "pid = spawn(worker)\n"
+        "sleep(50)\n"
+        "x"
+    )
+    query_worker = (
+        'send(whereis(SnapOwnerWorker), (self(), "get"))\n'
+        "match receive():\n"
+        "    case (Ok, n):\n"
+        "        n"
+    )
+    nb = _notebook(
+        tmp_path, ("a", process_a), ("h_owner", "h = g"), ("b", "1"), ("w_q", query_worker),
+    )
+    runner = start_runner(nb)
+    run_ok(runner, nb, "a", "1")
+    run_ok(runner, nb, "h_owner")
+    run_ok(runner, nb, "w_q", "1")
+    run_ok(runner, nb, "b", "1")
+    assert runner.session.last == "b" and runner.session.last != "a"
+
+    new_a = process_a.replace("x = 1", "x = 2").replace("    x\n", "    x + 100\n")
+    nb.put("a", new_a)
+    run_ok(runner, nb, "a", "2")
+
+    # new `g` sees new x, old captured `h` and the old process keep their snapshot
+    assert runner.run_service("g()") == ("ok", "", "102")
+    assert runner.run_service("h()") == ("ok", "", "1")
+    run_ok(runner, nb, "w_q", "1")
+    assert runner.session.values["x"].origin == "a"
+    assert runner.run_service("x") == ("ok", "", "2")
